@@ -1,4 +1,5 @@
-"""T7: Standard Dataset 1 (MATLAB v7.3 HDF5) nucleus extractor, imaging parameters, and batch pipeline.
+"""T7 & R2: Standard Dataset 1 (MATLAB v7.3 HDF5) nucleus extractor, raw `.npz` archive,
+imaging parameters, and resilient batch download/extract pipeline.
 
 HDF5 internal paths (verified on WorkSpace_CellName.mat and WorkSpace_Dataset_1.mat):
 - WorkSpace_CellName.mat:
@@ -37,6 +38,13 @@ import pandas as pd
 from embryo4d.manifest import sha256_file
 
 EXPECTED_EMBRYOS_46: tuple[str, ...] = tuple(f"Sample{i:02d}" for i in range(4, 50))
+HDF5_MAGIC: bytes = b"\x89HDF\r\n\x1a\n"
+# Standard HDF5 superblock offsets: 0 for pure HDF5, 512 for MATLAB v7.3 (.mat 512-byte userblock)
+HDF5_SIGNATURE_OFFSETS: tuple[int, ...] = (0, 512)
+HDF5_HEADER_PROBE_BYTES: int = 512 + len(HDF5_MAGIC)
+DEFAULT_DRIVE_URL_TEMPLATE: str = (
+    "https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+)
 
 # Imaging groups per project-plan-v1.1 Section 4.1
 IMAGING_GROUP_RULES: dict[tuple[float, float], int] = {
@@ -44,6 +52,43 @@ IMAGING_GROUP_RULES: dict[tuple[float, float], int] = {
     (1.542, 1.01): 2,  # Samples 21-25, 34-39 (11 embryos)
     (1.408, 0.71): 3,  # Samples 26-33, 40-49 (18 embryos)
 }
+
+
+class DriveDownloadFormatError(RuntimeError):
+    """Non-retryable download format error (e.g. HTML confirmation page or invalid HDF5 header)."""
+
+
+def has_valid_hdf5_signature(header: bytes) -> bool:
+    """Return True if HDF5 magic appears at offset 0 (pure HDF5) or 512 (MATLAB v7.3 userblock)."""
+    return any(
+        header[off : off + len(HDF5_MAGIC)] == HDF5_MAGIC
+        for off in HDF5_SIGNATURE_OFFSETS
+    )
+
+
+def verify_hdf5_magic(path: str | Path) -> None:
+    """Verify the file has the 8-byte HDF5 signature at offset 0 or 512 (MATLAB v7.3)."""
+    p = Path(path)
+    with p.open("rb") as fh:
+        header = fh.read(HDF5_HEADER_PROBE_BYTES)
+    if not has_valid_hdf5_signature(header):
+        raise DriveDownloadFormatError(
+            f"Downloaded file {p} lacks HDF5 magic {HDF5_MAGIC!r} at offset 0 or 512; "
+            f"leading bytes={header[:32]!r}"
+        )
+
+
+def load_drive_file_id_map(json_path: str | Path) -> tuple[dict[int, str], str]:
+    """Load `{frame_idx: file_id}` and URL template from `configs/standard_ds1_drive_ids.json`."""
+    raw = json.loads(Path(json_path).read_text(encoding="utf-8"))
+    template = str(raw.get("download_url_template", DEFAULT_DRIVE_URL_TEMPLATE))
+    frames_block = raw["frames"] if "frames" in raw else raw
+    id_map: dict[int, str] = {}
+    for k, v in frames_block.items():
+        frame_idx = int(k)
+        file_id = str(v["file_id"]) if isinstance(v, dict) else str(v)
+        id_map[frame_idx] = file_id
+    return id_map, template
 
 
 def classify_imaging_group(dt_min: float, dz_um: float) -> int:
@@ -118,19 +163,26 @@ def read_cellname_templates(cellname_mat_path: str | Path) -> list[dict[tuple[in
     return tables
 
 
-def extract_standard_ds1_frame(
+def extract_raw_nuclei_arrays(
     dataset_mat_path: str | Path,
     cellname_mat_path: str | Path,
     frame_idx: int,
-    imaging_group_map: dict[str, int],
-) -> pd.DataFrame:
-    """Extract normalized nucleus positions from one `WorkSpace_Dataset_NN.mat` file.
+) -> dict[str, np.ndarray]:
+    """Losslessly extract raw nucleus coordinates, indices, and cell names from `/Dataset[0, 0]`.
 
     Strictly reads ONLY `/Dataset[0, 0]` (nuclei); never dereferences `/Dataset[0, 1]` (membranes).
-    Output columns: `embryo`, `frame_idx`, `imaging_group`, `cell`, `ap`, `lr`, `dv`.
+    Preserves raw MATLAB float64 `[dv, ap, lr]` vectors (including any non-finite values if present)
+    along with `(embryo_idx, embryo, slot_idx, row_idx, col_idx, cell)` for lossless `.npz` archiving.
     """
     cellname_tables = read_cellname_templates(cellname_mat_path)
-    rows: list[tuple[str, int, int, str, float, float, float]] = []
+
+    emb_indices: list[int] = []
+    emb_names: list[str] = []
+    slot_indices: list[int] = []
+    row_indices: list[int] = []
+    col_indices: list[int] = []
+    cell_names: list[str] = []
+    raw_coords: list[np.ndarray] = []
 
     with h5py.File(str(dataset_mat_path), "r") as f:
         ds_top = f["Dataset"][()]  # shape (1, 2); [0, 0] is nuclei, [0, 1] is membrane
@@ -142,7 +194,6 @@ def extract_standard_ds1_frame(
 
         for emb_idx in range(46):
             embryo = f"Sample{emb_idx + 4:02d}"
-            grp_id = int(imaging_group_map[embryo])
             emb_slots = f[nuc_embryos_refs.flat[emb_idx]][()]  # shape (1, 9)
             if emb_slots.size != len(cellname_tables):
                 raise ValueError(
@@ -157,10 +208,66 @@ def extract_standard_ds1_frame(
                     leaf = f[coord_grid[pos_idx]]
                     if leaf.size == 3:
                         raw = np.asarray(leaf, dtype=np.float64).ravel()
-                        # Raw MATLAB order: (dv, ap, lr) -> output order: (ap, lr, dv), no sign flips
-                        dv_val, ap_val, lr_val = float(raw[0]), float(raw[1]), float(raw[2])
-                        if np.all(np.isfinite([ap_val, lr_val, dv_val])):
-                            rows.append((embryo, int(frame_idx), grp_id, cell_name, ap_val, lr_val, dv_val))
+                        emb_indices.append(emb_idx)
+                        emb_names.append(embryo)
+                        slot_indices.append(slot_idx)
+                        row_indices.append(int(pos_idx[0]))
+                        col_indices.append(int(pos_idx[1]))
+                        cell_names.append(cell_name)
+                        raw_coords.append(raw)
+                    elif leaf.size not in (0, 1) and leaf.dtype != np.uint64:
+                        raise ValueError(
+                            f"Unexpected nucleus leaf shape={leaf.shape}, dtype={leaf.dtype} "
+                            f"at {embryo} slot={slot_idx} pos={pos_idx} cell={cell_name}"
+                        )
+
+    coords_arr = (
+        np.vstack(raw_coords).astype(np.float64)
+        if raw_coords
+        else np.empty((0, 3), dtype=np.float64)
+    )
+    return {
+        "frame_idx": np.array(int(frame_idx), dtype=np.int64),
+        "embryo_idx": np.asarray(emb_indices, dtype=np.int32),
+        "embryo": np.asarray(emb_names, dtype=str),
+        "slot_idx": np.asarray(slot_indices, dtype=np.int32),
+        "row_idx": np.asarray(row_indices, dtype=np.int32),
+        "col_idx": np.asarray(col_indices, dtype=np.int32),
+        "cell": np.asarray(cell_names, dtype=str),
+        "raw_coords": coords_arr,
+    }
+
+
+def save_raw_nuclei_npz(raw_arrays: dict[str, np.ndarray], npz_path: str | Path) -> Path:
+    """Atomically save lossless raw `/Dataset[0, 0]` nucleus arrays to a compressed `.npz` archive."""
+    dest = Path(npz_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.stem}.tmp.npz"
+    np.savez_compressed(tmp, **raw_arrays)
+    tmp.replace(dest)
+    return dest
+
+
+def dataframe_from_raw_nuclei(
+    raw_arrays: dict[str, np.ndarray],
+    imaging_group_map: dict[str, int],
+) -> pd.DataFrame:
+    """Convert raw `/Dataset[0, 0]` arrays into canonical Standard Dataset 1 CSV DataFrame.
+
+    Reorders MATLAB `[dv, ap, lr]` -> `[ap, lr, dv]` with no sign changes and drops non-finite entries.
+    Output columns: `embryo`, `frame_idx`, `imaging_group`, `cell`, `ap`, `lr`, `dv`.
+    """
+    frame_idx = int(np.asarray(raw_arrays["frame_idx"]).item())
+    embryos = raw_arrays["embryo"]
+    cells = raw_arrays["cell"]
+    coords = np.asarray(raw_arrays["raw_coords"], dtype=np.float64)
+
+    rows: list[tuple[str, int, int, str, float, float, float]] = []
+    for i in range(len(coords)):
+        dv_val, ap_val, lr_val = float(coords[i, 0]), float(coords[i, 1]), float(coords[i, 2])
+        if np.all(np.isfinite([ap_val, lr_val, dv_val])):
+            emb = str(embryos[i])
+            rows.append((emb, frame_idx, int(imaging_group_map[emb]), str(cells[i]), ap_val, lr_val, dv_val))
 
     df = pd.DataFrame(
         rows,
@@ -168,6 +275,35 @@ def extract_standard_ds1_frame(
     )
     df = df.sort_values(["embryo", "cell"], kind="mergesort").reset_index(drop=True)
     return df
+
+
+def extract_frame_from_raw_npz(
+    npz_path: str | Path,
+    imaging_group_map: dict[str, int],
+) -> pd.DataFrame:
+    """Re-extract a canonical Standard Dataset 1 frame DataFrame from a saved `.npz` raw archive."""
+    with np.load(str(npz_path), allow_pickle=False) as data:
+        raw_arrays = {k: data[k] for k in data.files}
+    return dataframe_from_raw_nuclei(raw_arrays, imaging_group_map=imaging_group_map)
+
+
+def extract_standard_ds1_frame(
+    dataset_mat_path: str | Path,
+    cellname_mat_path: str | Path,
+    frame_idx: int,
+    imaging_group_map: dict[str, int],
+) -> pd.DataFrame:
+    """Extract normalized nucleus positions from one `WorkSpace_Dataset_NN.mat` file.
+
+    Strictly reads ONLY `/Dataset[0, 0]` (nuclei); never dereferences `/Dataset[0, 1]` (membranes).
+    Output columns: `embryo`, `frame_idx`, `imaging_group`, `cell`, `ap`, `lr`, `dv`.
+    """
+    raw_arrays = extract_raw_nuclei_arrays(
+        dataset_mat_path=dataset_mat_path,
+        cellname_mat_path=cellname_mat_path,
+        frame_idx=frame_idx,
+    )
+    return dataframe_from_raw_nuclei(raw_arrays, imaging_group_map=imaging_group_map)
 
 
 def validate_sd1_frame_df(df: pd.DataFrame, frame_idx: int) -> dict[str, Any]:
@@ -212,8 +348,10 @@ class BatchFrameRecord:
     """Audit record for one frame processed by the SD1 batch pipeline."""
 
     frame_idx: int
-    status: str  # "processed" | "skipped_existing"
+    status: str  # "processed" | "skipped_existing" | "reextracted_from_npz"
     mat_sha256: str | None
+    npz_path: str | None
+    npz_sha256: str | None
     csv_path: str
     csv_sha256: str
     n_rows: int
@@ -227,21 +365,29 @@ def run_sd1_batch_pipeline(
     imaging_group_map: dict[str, int],
     download_fn: Callable[[int, Path], Path],
     staging_dir: str | Path,
+    raw_archive_dir: str | Path | None = None,
     ledger_path: str | Path | None = None,
     max_retries: int = 3,
     retry_backoff_sec: float = 2.0,
     delete_mat_after_extract: bool = True,
 ) -> list[BatchFrameRecord]:
-    """Download -> hash -> extract -> validate -> delete `.mat` one frame at a time with resume.
+    """Download -> verify HDF5 header -> hash `.mat` -> archive lossless raw `.npz` ->
+    extract & validate CSV -> record SHA256 ledger -> delete `.mat`, with resume support.
 
-    Resume behavior:
-    - If `frame_NN.csv` already exists AND passes `validate_sd1_frame_df`, skip downloading it.
-    - Every processed `.mat` has its SHA256 recorded BEFORE deletion alongside the output CSV SHA256.
+    Non-retryable `DriveDownloadFormatError` (e.g. HTML confirmation page or invalid HDF5 magic)
+    fails immediately without burning retries.
     """
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(staging_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
+
+    archive_dir = (
+        Path(raw_archive_dir)
+        if raw_archive_dir is not None
+        else (out_dir.parent.parent / "raw_archive" / "standard_ds1")
+    )
+    archive_dir.mkdir(parents=True, exist_ok=True)
 
     ledger_file = Path(ledger_path) if ledger_path is not None else (out_dir / "batch_sha256_ledger.json")
     ledger: dict[str, dict[str, Any]] = {}
@@ -251,19 +397,23 @@ def run_sd1_batch_pipeline(
     records: list[BatchFrameRecord] = []
     for frame_idx in frame_indices:
         csv_path = out_dir / f"frame_{frame_idx:02d}.csv"
+        npz_path = archive_dir / f"raw_nuclei_frame_{frame_idx:02d}.npz"
         key = f"frame_{frame_idx:02d}"
 
-        # Resume check: skip if CSV exists and passes validation
-        if csv_path.is_file():
+        # Resume check: skip if CSV exists and passes validation AND raw .npz archive exists
+        if csv_path.is_file() and npz_path.is_file():
             try:
                 existing_df = pd.read_csv(csv_path)
                 val_info = validate_sd1_frame_df(existing_df, frame_idx=frame_idx)
                 csv_hash = sha256_file(csv_path)
+                npz_hash = sha256_file(npz_path)
                 mat_hash = ledger.get(key, {}).get("mat_sha256")
                 rec = BatchFrameRecord(
                     frame_idx=frame_idx,
                     status="skipped_existing",
                     mat_sha256=mat_hash,
+                    npz_path=str(npz_path),
+                    npz_sha256=npz_hash,
                     csv_path=str(csv_path),
                     csv_sha256=csv_hash,
                     n_rows=val_info["n_rows"],
@@ -272,10 +422,9 @@ def run_sd1_batch_pipeline(
                 records.append(rec)
                 continue
             except Exception:
-                # Corrupted/incomplete CSV -> re-download and overwrite
                 csv_path.unlink(missing_ok=True)
 
-        # Download with retry backoff
+        # Download with retry backoff (DO NOT retry DriveDownloadFormatError)
         mat_dest = stage_dir / f"WorkSpace_Dataset_{frame_idx}.mat"
         last_err: Exception | None = None
         downloaded_path: Path | None = None
@@ -284,9 +433,17 @@ def run_sd1_batch_pipeline(
                 downloaded_path = Path(download_fn(frame_idx, mat_dest))
                 if not downloaded_path.is_file():
                     raise FileNotFoundError(f"Downloader did not produce {downloaded_path}")
+                verify_hdf5_magic(downloaded_path)
                 break
+            except DriveDownloadFormatError:
+                if mat_dest.is_file():
+                    mat_dest.unlink(missing_ok=True)
+                if downloaded_path is not None and downloaded_path.is_file():
+                    downloaded_path.unlink(missing_ok=True)
+                raise
             except Exception as exc:
                 last_err = exc
+                downloaded_path = None
                 if attempt < max_retries:
                     time.sleep(retry_backoff_sec * attempt)
         if downloaded_path is None:
@@ -294,12 +451,16 @@ def run_sd1_batch_pipeline(
 
         try:
             mat_hash = sha256_file(downloaded_path)
-            df = extract_standard_ds1_frame(
+            raw_arrays = extract_raw_nuclei_arrays(
                 dataset_mat_path=downloaded_path,
                 cellname_mat_path=cellname_mat_path,
                 frame_idx=frame_idx,
-                imaging_group_map=imaging_group_map,
             )
+            # R2 #1: Save lossless raw nucleus archive BEFORE deleting .mat
+            save_raw_nuclei_npz(raw_arrays, npz_path)
+            npz_hash = sha256_file(npz_path)
+
+            df = dataframe_from_raw_nuclei(raw_arrays, imaging_group_map=imaging_group_map)
             val_info = validate_sd1_frame_df(df, frame_idx=frame_idx)
 
             tmp_csv = out_dir / f".frame_{frame_idx:02d}.csv.tmp"
@@ -310,10 +471,13 @@ def run_sd1_batch_pipeline(
             ledger[key] = {
                 "frame_idx": frame_idx,
                 "mat_sha256": mat_hash,
+                "npz_path": str(npz_path),
+                "npz_sha256": npz_hash,
                 "csv_path": str(csv_path),
                 "csv_sha256": csv_hash,
                 "n_rows": val_info["n_rows"],
                 "n_embryos": val_info["n_embryos"],
+                "n_unique_cells": val_info["n_unique_cells"],
             }
             ledger_file.write_text(
                 json.dumps(ledger, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -323,6 +487,8 @@ def run_sd1_batch_pipeline(
                     frame_idx=frame_idx,
                     status="processed",
                     mat_sha256=mat_hash,
+                    npz_path=str(npz_path),
+                    npz_sha256=npz_hash,
                     csv_path=str(csv_path),
                     csv_sha256=csv_hash,
                     n_rows=val_info["n_rows"],
