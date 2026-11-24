@@ -17,16 +17,29 @@ import numpy as np
 import pandas as pd
 
 from embryo4d.config import load_config
-from embryo4d.manifest import create_run_dir, hash_paths, write_manifest
+from embryo4d.manifest import create_run_dir, get_git_info, hash_paths, write_manifest
 from embryo4d.registration.affine import CELL_COUNT_BINS, cell_count_bin_label
 
 
-def _find_latest_frame_residuals(runs_dir: Path) -> Path | None:
+def find_latest_frame_residuals(
+    runs_dir: Path, required_embryos: set[str] | list[str] | tuple[str, ...]
+) -> Path | None:
+    """Search `runs/run_registration/*/frame_residuals.csv` newest-to-oldest and return
+    the first file containing all `required_embryos`.
+    """
     reg_dir = runs_dir / "run_registration"
     if not reg_dir.is_dir():
         return None
-    candidates = sorted(reg_dir.glob("*/frame_residuals.csv"))
-    return candidates[-1] if candidates else None
+    req = set(required_embryos)
+    candidates = sorted(reg_dir.glob("*/frame_residuals.csv"), reverse=True)
+    for cand in candidates:
+        try:
+            present = set(pd.read_csv(cand, usecols=["embryo"])["embryo"].astype(str).unique())
+        except Exception:
+            continue
+        if req.issubset(present):
+            return cand
+    return None
 
 
 def compute_step_displacements(traj_df: pd.DataFrame) -> pd.DataFrame:
@@ -149,11 +162,23 @@ def main() -> None:
     args = parser.parse_args()
 
     cfg = load_config(args.config)
+    # R3: capture git status BEFORE writing the tracked QC markdown report
+    git_info = get_git_info(cfg.repo_root)
+
     traj_csv = cfg.derived_dir / "trajectories.csv"
     traj_df = pd.read_csv(traj_csv)
+    embryos = sorted(traj_df["embryo"].unique().tolist())
 
-    res_csv = Path(args.frame_residuals).resolve() if args.frame_residuals else _find_latest_frame_residuals(cfg.runs_dir)
-    frame_res_df = pd.read_csv(res_csv) if res_csv is not None and res_csv.is_file() else pd.DataFrame()
+    res_csv = (
+        Path(args.frame_residuals).resolve()
+        if args.frame_residuals
+        else find_latest_frame_residuals(cfg.runs_dir, required_embryos=embryos)
+    )
+    if res_csv is None or not res_csv.is_file():
+        raise FileNotFoundError(
+            f"No frame_residuals.csv covering all {len(embryos)} embryos found under {cfg.runs_dir / 'run_registration'}"
+        )
+    frame_res_df = pd.read_csv(res_csv)
 
     steps_df = compute_step_displacements(traj_df)
 
@@ -165,10 +190,7 @@ def main() -> None:
     fig_dir = run_dir / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
 
-    embryos = sorted(traj_df["embryo"].unique().tolist())
-    input_files: list[Path] = [traj_csv]
-    if res_csv is not None and res_csv.is_file():
-        input_files.append(res_csv)
+    input_files: list[Path] = [traj_csv, res_csv]
     output_files: list[Path] = []
 
     qc_records: list[dict[str, Any]] = []
@@ -353,11 +375,13 @@ def main() -> None:
         run_dir=run_dir,
         script_name="run_qc",
         repo_root=cfg.repo_root,
-        params={"report_path": str(report_path)},
+        params={"report_path": str(report_path), "frame_residuals": str(res_csv)},
         input_hashes=hash_paths(input_files),
         output_hashes=hash_paths(output_files),
         extra={"n_embryos": len(embryos), "total_jumps_gt5": int(len(jumps_gt5))},
+        git_info=git_info,
     )
+    print(f"Used frame residuals: {res_csv}")
     print(f"Wrote QC report: {report_path}")
     print(f"Generated {len(embryos)} QC figures in {fig_dir}")
     print(f"Total jumps > 5 um: {len(jumps_gt5)}")

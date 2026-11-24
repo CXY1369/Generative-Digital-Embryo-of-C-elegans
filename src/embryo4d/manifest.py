@@ -82,13 +82,14 @@ def write_manifest(
     input_hashes: dict[str, str],
     output_hashes: dict[str, str],
     extra: dict[str, Any] | None = None,
+    git_info: dict[str, Any] | None = None,
 ) -> Path:
     """Write `manifest.json` inside `run_dir`."""
     payload: dict[str, Any] = {
         "script": script_name,
         "timestamp": run_dir.name,
         "created_at": datetime.now().isoformat(timespec="seconds"),
-        "git": get_git_info(repo_root),
+        "git": git_info if git_info is not None else get_git_info(repo_root),
         "params": params,
         "inputs": input_hashes,
         "outputs": output_hashes,
