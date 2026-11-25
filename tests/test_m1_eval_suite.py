@@ -29,7 +29,7 @@ from embryo4d.eval.anonymize import (
     build_b1_causal_stream,
     is_valid_b1_key,
 )
-from embryo4d.eval.matching import solve_b1_tree_dp
+from embryo4d.eval.matching import compute_b1_padded_cost, pooled_coverage, solve_b1_tree_dp
 from embryo4d.baselines.base import build_b2_test_inputs, prepare_train_tables
 from embryo4d.baselines.reference_r import ReferenceRGenerator
 from embryo4d.eval.constants import STAGES_MIN, select_eval_frames
@@ -718,3 +718,86 @@ def test_10_reference_r_fixed_frame_exact_other_16_no_self_leakage() -> None:
     assert sorted(samples["sample_id"].unique().tolist()) == list(range(16))
     expected_rows_per_sample = sum(len(active) for _, _, _, active in test_inputs.eval_schedule)
     assert all(len(g) == expected_rows_per_sample for _, g in samples.groupby("sample_id"))
+
+
+def test_11_b1_leaf_vs_internal_subtree_penalty_and_cost_consistency() -> None:
+    """T4 unit test #11: true descendants are penalized when the sample subtree is absent."""
+    stages = (10, 20)
+    rs_by_stage = {10: 2.0, 20: 2.0}
+    roots = ("ABp", "EMS", "P2")
+    true_children = {"ABa": ("ABal", "ABar"), "ABal": ("ABala", "ABalp")}
+    anon_children = {
+        "ABa": ("ABa.c0", "ABa.c1"),
+        "ABa.c0": ("ABa.c0.c0", "ABa.c0.c1"),
+    }
+    anon_to_true = {
+        "ABa": "ABa", "ABa.c0": "ABal", "ABa.c1": "ABar",
+        "ABa.c0.c0": "ABala", "ABa.c0.c1": "ABalp",
+        "ABp": "ABp", "EMS": "EMS", "P2": "P2",
+    }
+    true_by_stage = {
+        10: {
+            **{c: np.zeros(3) for c in roots},
+            "ABal": np.array([0.0, 0.0, 0.0]),
+            "ABar": np.array([2.0, 0.0, 0.0]),
+        },
+        20: {
+            **{c: np.zeros(3) for c in roots},
+            "ABar": np.array([2.0, 0.0, 0.0]),
+            "ABala": np.array([0.0, 0.0, 0.0]),
+            "ABalp": np.array([0.0, 1.0, 0.0]),
+        },
+    }
+    sample_by_stage = {
+        10: {
+            **{c: np.zeros(3) for c in roots},
+            "ABa.c0": np.array([2.0, 0.0, 0.0]),
+            "ABa.c1": np.array([0.0, 0.0, 0.0]),
+        },
+        20: {
+            **{c: np.zeros(3) for c in roots},
+            "ABa.c1": np.array([-2.0, 0.0, 0.0]),
+            "ABa.c0.c0": np.array([2.0, 0.0, 0.0]),
+            "ABa.c0.c1": np.array([2.0, 1.0, 0.0]),
+        },
+    }
+    kwargs = dict(
+        sample_by_stage=sample_by_stage,
+        true_by_stage=true_by_stage,
+        anon_children=anon_children,
+        true_children=true_children,
+        swappable_true_mothers=frozenset({"ABa", "ABal"}),
+        anon_to_true_orig=anon_to_true,
+        stages=stages,
+        rs_by_stage=rs_by_stage,
+    )
+    res = solve_b1_tree_dp(**kwargs)
+    assert res.n_swaps == 0
+    assert res.total_sq_err_centered == pytest.approx(32.0)
+
+    no_swap_pi = anon_to_true
+    only_al_swap_pi = {
+        **no_swap_pi,
+        "ABa.c0.c0": "ABalp",
+        "ABa.c0.c1": "ABala",
+    }
+    only_ab_a_swap_pi = {
+        "ABa": "ABa", "ABa.c0": "ABar", "ABa.c1": "ABal",
+        "ABp": "ABp", "EMS": "EMS", "P2": "P2",
+    }
+    enumerated = [
+        compute_b1_padded_cost(sample_by_stage, true_by_stage, pi, rs_by_stage, stages)
+        for pi in (no_swap_pi, only_al_swap_pi, only_ab_a_swap_pi)
+    ]
+    assert enumerated == [(32.0, 11), (34.0, 11), (48.0, 8)]
+    assert res.total_sq_err_centered == pytest.approx(min(cost for cost, _ in enumerated))
+    assert res.anon_to_true == no_swap_pi
+    assert res.dynamic_programming_coverage_pooled == pytest.approx(res.matched_fraction)
+
+
+def test_12_pooled_coverage_differs_from_stage_macro() -> None:
+    """T4 unit test #12: pooled coverage uses pooled numerators and denominators."""
+    pooled = pooled_coverage({10: 4, 20: 6}, {10: 4, 20: 12})
+    stage_macro = (4 / 4 + 6 / 12) / 2
+    assert pooled == pytest.approx(10 / 16)
+    assert pooled != pytest.approx(stage_macro)

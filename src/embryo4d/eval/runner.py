@@ -659,6 +659,8 @@ def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
         p3_full_s: dict[int, float] = {}
         p3_pair_s: dict[int, float] = {}
         p3_coverage_s: dict[int, float] = {}
+        p3_common_n_s: dict[int, int] = {}
+        p3_true_n_s: dict[int, int] = {}
         p4_f1_by_thr: dict[str, dict[int, float]] = {f"{t:.1f}": {} for t in p4_thresholds}
         p4_jac_by_thr: dict[str, dict[int, float]] = {f"{t:.1f}": {} for t in p4_thresholds}
 
@@ -691,6 +693,8 @@ def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
             for sd in sd_list:
                 common_p3 &= set(sd.keys())
             p3_coverage_s[s_i] = float(len(common_p3) / len(td)) if td else 1.0
+            p3_common_n_s[s_i] = len(common_p3)
+            p3_true_n_s[s_i] = len(td)
 
             p3_loc_s[s_i] = compute_local_knn_p3_stage(sd_list, td, p3_knn_edges_by_s[s_i], rs_val)
             p3_full_s[s_i] = compute_full_vector_p3_stage(sd_list, td, rs_val, frame=frame)
@@ -817,18 +821,43 @@ def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
                 int(s): float(np.mean([mr.dynamic_programming_coverage_by_stage[int(s)] for mr in mrs]))
                 for s in stages
             }
-            dp_cov_all = float(np.mean(list(dp_cov_by_stage.values())))
-            p3_cov_all = float(np.mean(list(p3_coverage_s.values())))
+            dp_matched_cell_stages_sum = sum(sum(mr.matched_true_cells_by_stage.values()) for mr in mrs)
+            dp_true_cell_stages_sum = sum(
+                sum(
+                    mr.matched_true_cells_by_stage[s] + mr.unmatched_true_cells_by_stage[s]
+                    for s in mr.matched_true_cells_by_stage
+                )
+                for mr in mrs
+            )
+            dynamic_programming_coverage_pooled = float(
+                dp_matched_cell_stages_sum / dp_true_cell_stages_sum
+                if dp_true_cell_stages_sum > 0 else 1.0
+            )
+            p3_common_cells_sum = sum(p3_common_n_s.values())
+            p3_true_cells_sum = sum(p3_true_n_s.values())
+            p3_coverage_pooled = float(
+                p3_common_cells_sum / p3_true_cells_sum
+                if p3_true_cells_sum > 0 else 1.0
+            )
+            dp_cov_stage_macro = float(np.mean(list(dp_cov_by_stage.values())))
+            p3_cov_stage_macro = float(np.mean(list(p3_coverage_s.values())))
             rec_out["b1_matching"] = {
                 "mean_n_swaps": float(np.mean([x.n_swaps for x in mrs])),
                 "mean_matched_fraction": float(np.mean([x.matched_fraction for x in mrs])),
                 "min_matched_fraction": float(np.min([x.matched_fraction for x in mrs])),
+                "dp_matched_cell_stages_sum": dp_matched_cell_stages_sum,
+                "dp_true_cell_stages_sum": dp_true_cell_stages_sum,
+                "dynamic_programming_coverage_pooled": dynamic_programming_coverage_pooled,
                 "dynamic_programming_coverage_by_stage": dp_cov_by_stage,
-                "dynamic_programming_coverage_all": dp_cov_all,
+                "dynamic_programming_coverage_stage_macro": dp_cov_stage_macro,
+                "p3_common_cells_sum": p3_common_cells_sum,
+                "p3_true_cells_sum": p3_true_cells_sum,
+                "p3_coverage_pooled": p3_coverage_pooled,
                 "p3_coverage_by_stage": p3_coverage_s,
-                "p3_coverage_all": p3_cov_all,
+                "p3_coverage_stage_macro": p3_cov_stage_macro,
                 "coverage_below_0p95": bool(
-                    dp_cov_all < B1_COVERAGE_THRESHOLD or p3_cov_all < B1_COVERAGE_THRESHOLD
+                    dynamic_programming_coverage_pooled < B1_COVERAGE_THRESHOLD
+                    or p3_coverage_pooled < B1_COVERAGE_THRESHOLD
                 ),
             }
         if do_sec:
@@ -1527,21 +1556,31 @@ def evaluate_all_baselines_m1(
                         int(s): float(np.mean([rec["p3_coverage_by_stage"][int(s)] for rec in b1_records]))
                         for s in stages
                     }
-                    dp_cov_all = float(np.mean([rec["dynamic_programming_coverage_all"] for rec in b1_records]))
-                    p3_cov_all = float(np.mean([rec["p3_coverage_all"] for rec in b1_records]))
+                    dp_pooled = float(
+                        sum(r["dp_matched_cell_stages_sum"] for r in b1_records)
+                        / sum(r["dp_true_cell_stages_sum"] for r in b1_records)
+                    )
+                    p3_pooled = float(
+                        sum(r["p3_common_cells_sum"] for r in b1_records)
+                        / sum(r["p3_true_cells_sum"] for r in b1_records)
+                    )
+                    dp_cov_stage_macro = float(np.mean([rec["dynamic_programming_coverage_stage_macro"] for rec in b1_records]))
+                    p3_cov_stage_macro = float(np.mean([rec["p3_coverage_stage_macro"] for rec in b1_records]))
                     sec_out["b1_matching_summary"] = {
                         "mean_n_swaps": float(np.mean([rec["mean_n_swaps"] for rec in b1_records])),
                         "mean_matched_fraction": float(np.mean([rec["mean_matched_fraction"] for rec in b1_records])),
                         "min_matched_fraction": float(np.min([rec["min_matched_fraction"] for rec in b1_records])),
-                        "dynamic_programming_coverage_all": dp_cov_all,
+                        "dynamic_programming_coverage_pooled": dp_pooled,
                         "dynamic_programming_coverage_by_stage": dp_cov_by_stage,
                         "dynamic_programming_coverage_min_stage": float(min(dp_cov_by_stage.values())),
-                        "p3_coverage_all": p3_cov_all,
+                        "dynamic_programming_coverage_stage_macro": dp_cov_stage_macro,
+                        "p3_coverage_pooled": p3_pooled,
                         "p3_coverage_by_stage": p3_cov_by_stage,
                         "p3_coverage_min_stage": float(min(p3_cov_by_stage.values())),
+                        "p3_coverage_stage_macro": p3_cov_stage_macro,
                         "coverage_below_0p95": bool(
-                            dp_cov_all < B1_COVERAGE_THRESHOLD
-                            or p3_cov_all < B1_COVERAGE_THRESHOLD
+                            dp_pooled < B1_COVERAGE_THRESHOLD
+                            or p3_pooled < B1_COVERAGE_THRESHOLD
                         ),
                     }
                 secondary_summary[g_name] = sec_out

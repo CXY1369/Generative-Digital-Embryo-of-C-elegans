@@ -474,7 +474,7 @@ def build_registration_dict(
             "primary": "centered",
             "sensitivity": "fixed",
             "rule": "Same-frame fitting and scoring for all baselines, numerator, and denominator R_s; translation only (no rotation).",
-            "p2_centering": "Each test subtree and its ancestor extrapolation are centered by the same fold/frame translation before C1/C2 scoring.",
+            "p2_centering": "P2 uses the same centering as P1: at each stage, the sample and the true embryo are each centered on the centroid of all cells present in both (B1: cells matched under pi); the error is then computed only on the held-out subtree descendants. The subtree's own cells are not used for centering.",
         },
         "stages": {
             "S_min": list(STAGES_MIN),

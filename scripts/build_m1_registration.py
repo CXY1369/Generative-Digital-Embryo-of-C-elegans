@@ -69,6 +69,14 @@ def main() -> None:
 
     baselines_json = Path(args.baselines_json).resolve() if args.baselines_json else _find_latest_baselines_json(cfg.runs_dir)
     data = json.loads(baselines_json.read_text(encoding="utf-8"))
+    source_manifest_path = baselines_json.parent / "manifest.json"
+    source_manifest = json.loads(source_manifest_path.read_text(encoding="utf-8"))
+    source_run_code_version = source_manifest["git"]
+    if source_run_code_version.get("dirty") is not False:
+        raise SystemExit(
+            "Source baseline run is not clean: "
+            f"run={baselines_json.parent} commit={source_run_code_version.get('commit')}"
+        )
 
     fc = data["eval_results"]["feasibility_checks"]
     if not fc["all_5_passed"] or fc["stop_for_author_decision"]:
@@ -139,6 +147,7 @@ def main() -> None:
     )
     # Record exact commit captured before writing YAML & full provenance (including v1.0.1 recheck if applicable)
     reg_dict["code_version"] = git_info
+    reg_dict["source_run_code_version"] = source_run_code_version
     if "source_baselines_json" in data:
         source_run = Path(data["source_baselines_json"])
         reg_dict["source_baselines_run"] = _repo_label(source_run, cfg.repo_root)

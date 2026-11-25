@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import math
 
 import numpy as np
 
@@ -33,6 +34,14 @@ class B1MatchResult:
             for s in self.matched_true_cells_by_stage
         }
 
+    @property
+    def dynamic_programming_coverage_pooled(self) -> float:
+        totals = {
+            s: self.matched_true_cells_by_stage[s] + self.unmatched_true_cells_by_stage[s]
+            for s in self.matched_true_cells_by_stage
+        }
+        return pooled_coverage(self.matched_true_cells_by_stage, totals)
+
 
 def _center_stage_dict(pos_by_cell: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
     if not pos_by_cell:
@@ -41,6 +50,42 @@ def _center_stage_dict(pos_by_cell: dict[str, np.ndarray]) -> dict[str, np.ndarr
     arr = np.array([pos_by_cell[k] for k in keys], dtype=np.float64)
     arr = arr - arr.mean(axis=0, keepdims=True)
     return {k: arr[i] for i, k in enumerate(keys)}
+
+
+def compute_b1_padded_cost(
+    sample_by_stage: dict[int, dict[str, np.ndarray]],
+    true_by_stage: dict[int, dict[str, np.ndarray]],
+    pi: dict[str, str],
+    rs_by_stage: dict[int, float],
+    stages: tuple[int, ...] | list[int],
+) -> tuple[float, int]:
+    """Independently recompute the padded cost of a B1 assignment ``pi``."""
+    inv = {true_name: anon_key for anon_key, true_name in pi.items()}
+    if len(inv) != len(pi):
+        raise ValueError("pi must be one-to-one")
+
+    total_cost = 0.0
+    n_matched = 0
+    for s in stages:
+        s_i = int(s)
+        sample_centered = _center_stage_dict(sample_by_stage.get(s_i, {}))
+        true_centered = _center_stage_dict(true_by_stage.get(s_i, {}))
+        sample_keys = set(sample_by_stage.get(s_i, {}))
+        for true_name, true_pos in true_centered.items():
+            anon_key = inv.get(true_name)
+            if anon_key is not None and anon_key in sample_keys:
+                d = sample_centered[anon_key] - true_pos
+                total_cost += float(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+                n_matched += 1
+            else:
+                total_cost += b1_missing_penalty(rs_by_stage[s_i])
+    return float(total_cost), int(n_matched)
+
+
+def pooled_coverage(matched_by_stage: dict[int, int], total_by_stage: dict[int, int]) -> float:
+    """Return total matched cell-stages divided by total true cell-stages."""
+    total = sum(total_by_stage.values())
+    return float(sum(matched_by_stage.values()) / total) if total > 0 else 1.0
 
 
 def solve_b1_tree_dp(
@@ -102,6 +147,17 @@ def solve_b1_tree_dp(
                 err += b1_missing_penalty(rs_map[int(s)])
         return err, matched
 
+    @lru_cache(maxsize=None)
+    def _true_subtree_penalty(v: str) -> float:
+        """Penalty for every true (cell, stage) in the subtree rooted at v, v included,
+        as if none of them is matched: sum of b1_missing_penalty(R_s(s))."""
+        total = 0.0
+        for s in true_per_node.get(v, {}):
+            total += b1_missing_penalty(rs_map[int(s)])
+        for c in true_children.get(v, ()):
+            total += _true_subtree_penalty(c)
+        return total
+
     def _ordered_true_children(u: str, v: str) -> tuple[str, str]:
         """Return `(v0, v1)` defining the 'no-swap' pairing with `(u0, u1)`.
 
@@ -125,12 +181,16 @@ def solve_b1_tree_dp(
         u_ch = anon_children.get(u)
         v_ch = true_children.get(v)
         if not u_ch or not v_ch:
-            return own_err, False, own_n
+            extra = 0.0
+            if v_ch and not u_ch:
+                extra = sum(_true_subtree_penalty(c) for c in v_ch)
+            return own_err + extra, False, own_n
 
         # Fixed-identity divisions (EMS->E/MS, P2->C/P3, P3->D/P4) never swap; match by exact name
         if v in FIXED_IDENTITY_DIVISIONS:
             # Both anon and true children have identical known names
             v_set = set(v_ch)
+            u_set = set(u_ch)
             tot_e = own_err
             tot_n = own_n
             for uk in u_ch:
@@ -138,6 +198,9 @@ def solve_b1_tree_dp(
                     ce, _, cn = _dp(uk, uk)
                     tot_e += ce
                     tot_n += cn
+            for vk in v_ch:
+                if vk not in u_set:
+                    tot_e += _true_subtree_penalty(vk)
             return tot_e, False, tot_n
 
         u0, u1 = u_ch
@@ -208,6 +271,12 @@ def solve_b1_tree_dp(
         total = len(true_by_stage.get(int(s), {}))
         matched_by_stage[int(s)] = int(matched)
         unmatched_by_stage[int(s)] = int(total - matched)
+
+    recomputed, n_match_re = compute_b1_padded_cost(sample_by_stage, true_by_stage, pi, rs_map, use_stages)
+    if not math.isclose(recomputed, total_err, rel_tol=1e-9, abs_tol=1e-9):
+        raise RuntimeError(f"B1 DP cost {total_err} != padded cost of its own pi {recomputed}")
+    if n_match_re != total_matched or n_match_re != sum(matched_by_stage.values()):
+        raise RuntimeError("B1 DP matched counts disagree")
 
     frac = float(total_matched / n_true_cs) if n_true_cs > 0 else 1.0
     return B1MatchResult(
