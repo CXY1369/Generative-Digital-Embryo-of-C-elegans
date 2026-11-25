@@ -66,13 +66,34 @@ def kaplan_meier_median(
             curve=(),
         )
 
-    event_times = np.unique(t[e])
+    # Cluster floating-point near-duplicate event times within `tol` so tied durations
+    # (e.g. 13.899999999999999 vs 13.900000000000002 from frame differences) are NEVER double-counted.
+    ev_sorted = np.sort(t[e])
+    distinct_times: list[float] = []
+    grp_start = float(ev_sorted[0])
+    grp_vals = [grp_start]
+    for val in ev_sorted[1:]:
+        vf = float(val)
+        if vf - grp_start <= tol:
+            grp_vals.append(vf)
+        else:
+            distinct_times.append(float(np.mean(grp_vals)))
+            grp_start = vf
+            grp_vals = [vf]
+    distinct_times.append(float(np.mean(grp_vals)))
+
+    # Assign each event observation to its unique nearest distinct time (prevents any double-counting)
+    dt_arr = np.asarray(distinct_times, dtype=np.float64)
     curve_list: list[tuple[float, float, int, int]] = []
     surv = 1.0
-    for tj in event_times:
+    for idx_j, tj in enumerate(dt_arr):
+        lo_bound = -np.inf if idx_j == 0 else 0.5 * (dt_arr[idx_j - 1] + tj)
+        hi_bound = np.inf if idx_j == len(dt_arr) - 1 else 0.5 * (tj + dt_arr[idx_j + 1])
+        # At risk: T_i >= tj - tol (tied censored observations remain at risk at tj)
         n_risk = int(np.sum(t >= tj - tol))
-        d_j = int(np.sum(e & (np.abs(t - tj) <= tol)))
-        if n_risk > 0:
+        # Events strictly assigned to cluster j
+        d_j = int(np.sum(e & (t > lo_bound) & (t <= hi_bound)))
+        if n_risk > 0 and d_j > 0:
             surv *= 1.0 - (d_j / n_risk)
         curve_list.append((float(tj), float(surv), n_risk, d_j))
 

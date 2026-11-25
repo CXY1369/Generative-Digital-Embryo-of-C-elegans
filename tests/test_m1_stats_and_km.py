@@ -123,6 +123,31 @@ def test_kaplan_meier_median_hand_checks() -> None:
     assert math.isnan(km_unreached.median)
     assert km_unreached.min_survival == pytest.approx(0.75)
 
+    # 4. Regression test: floating-point near-duplicate durations (like div_t - birth_t in cells.csv)
+    # Must NOT double-count tied events; uncensored KM median must match np.median identically!
+    vals_jitter = [
+        13.899999999999999,
+        13.9,
+        13.900000000000002,
+        13.9,
+        13.9,
+        15.29,
+        15.290000000000001,
+        15.289999999999999,
+        15.29,
+        15.29,
+        15.29,
+        15.29,
+        15.29,
+        16.68,
+        16.68,
+        16.68,
+        16.68,
+    ]
+    km_jit = kaplan_meier_median(vals_jitter, [1] * len(vals_jitter))
+    assert km_jit.median == pytest.approx(float(np.median(vals_jitter)), abs=1e-12)
+    assert km_jit.min_survival == pytest.approx(0.0, abs=1e-12)
+
 
 def test_bootstrap_ci_deterministic() -> None:
     vals = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
