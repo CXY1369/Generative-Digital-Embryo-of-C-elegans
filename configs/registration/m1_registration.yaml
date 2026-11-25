@@ -4,9 +4,9 @@ spec_reference: docs/plans/2026-11-24-M1-audit-baselines-eval-spec-v1.0-claude.m
 ruling_reference: docs/reviews/2026-11-24-M1-feasibility-1b-merge-claude.md
 status: candidate_for_review_before_freeze
 code_version:
-  commit: d82292e705ef5f74c42c6bedc287fc9ad7af793b
+  commit: f6526adf770204c9094691e126e43700619db53b
   branch: m1-baselines
-  dirty: true
+  dirty: false
 environment:
   python: 3.11.15
   numpy: 2.4.6

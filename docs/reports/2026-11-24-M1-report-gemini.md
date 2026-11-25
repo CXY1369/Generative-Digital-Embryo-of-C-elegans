@@ -9,7 +9,7 @@
   - `5d7bc7a`：KM 浮点近重复事件聚类修复与回归测试（T7 运行基线）
   - `22b25e0`：`d_b` 校准与 L1 kNN 向量化优化、多折并行与留出帧事件过滤修复（T3/T5/T6 全 17 折运行基线）
   - `f1c0bc1`：按 v1.0.1 落地第 1 条判定（1a / 1b-i / 1b-ii）、`raw_LOO_med` 输出及 R 自泄漏防护与单元测试（v1.0.1 复核与 `m1_registration.yaml` 生成基线）
-- **v1.0.2 续作提交**：`44e2dee`（先行原样记录任务与评审文件）；`d82292e`（B1 罚分、完整性、因果推送、覆盖率与测试修订）
+- **v1.0.2 续作提交**：`44e2dee`（先行原样记录任务与评审文件）；`d82292e`（B1 罚分、完整性、因果推送、覆盖率与测试修订）；`f6526ad`（登记与报告更新，登记重建时 `dirty=false`）
 - **依赖**：仅使用既有 M0 依赖与 `numpy`、`scipy`、`pandas`、`matplotlib`（无 PyTorch，无新增依赖，无数据下载）
 - **单元测试**：新环境 `pytest -q` **64 passed**（含 v1.0.2 第 5、7、8、9、10 条回归测试）
 - **独立复现抽查（规范 §6 #2）**：独立重跑 `Sample04`、`Sample05` 2 折（`--folds Sample04 Sample05 --workers 4 --skip-power`），对比全 17 折输出 `baselines_primary_per_embryo.csv`、`baselines_p2_per_embryo.csv` 与 `p4_fold_calibration.csv`，最大绝对误差均为 **`0.000e+00`**（逐比特一致）
@@ -63,7 +63,7 @@
 | **T7** | `scripts/run_m1_t7.py` | `5d7bc7a` (`false`) | `runs/run_m1_t7/20261124_170045/manifest.json` | `t7_summary.json`, `data/derived/m1/cycle_km.csv` |
 | **T3/T4/T5/T6** | `scripts/run_m1_baselines.py` | `d82292e` (`false` at implementation commit) | `runs/run_m1_baselines/20261125_012715/manifest.json` | `m1_baselines_and_power.json`, `data/derived/m1/rs_table.csv`, `baselines_primary_per_embryo.csv`, `baselines_p2_per_embryo.csv`, `baselines_stage_summary.csv`, `p4_fold_calibration.csv`, `l1_same_name_diagnostic.csv` |
 | **v1.0.1 第 1 条复核** | `scripts/recheck_m1_feasibility_v101.py` | `f1c0bc1` (`false`) | `runs/recheck_m1_feasibility_v101/20261124_195525/manifest.json` | `m1_baselines_and_power_v101.json`（基于 `20261124_174712` 不重跑 17 折）, `data/derived/m1/raw_loo_rs_ratios.csv` |
-| **T3/T6 登记文件** | `scripts/build_m1_registration.py` | `d82292e` | `runs/build_m1_registration/20261125_014213/manifest.json` | `configs/registration/m1_registration.yaml`（SHA256: `4c0b4e433dfd26fc45cab1d645cfb5175f87187eb0a987b122d849363a1ac9df`） |
+| **T3/T6 登记文件** | `scripts/build_m1_registration.py` | `f6526ad` (`dirty=false`) | `runs/build_m1_registration/20261125_014327/manifest.json` | `configs/registration/m1_registration.yaml`（SHA256: `4d655a26f8fb9738d4df2ef7d8cb4d751d312992d67497296b64bd874e4ed599`） |
 
 ---
 
@@ -240,7 +240,7 @@
 | D (+1) | 2 | `Da` | D | 18 | 226 (1.60%) | 1.12% | 113 (1.60%) |
 | **合计** | **48** | **8 棵** | AB 7.28% / MS 1.74% / E 1.68% / D 1.60% / C 1.47% | **162** (13.04%) | **1,950 (13.76%)** | **6,984 (14.79%)** | **975 (13.83%)** |
 
-完整候选列表、所有种子、17 折划分、L1 各世代 $\sigma$、P4 校准 $d_b$、T6 功效结果与输入文件 SHA256 已写入 `configs/registration/m1_registration.yaml`（SHA256: `4c0b4e433dfd26fc45cab1d645cfb5175f87187eb0a987b122d849363a1ac9df`）。
+完整候选列表、所有种子、17 折划分、L1 各世代 $\sigma$、P4 校准 $d_b$、T6 功效结果与输入文件 SHA256 已写入 `configs/registration/m1_registration.yaml`（SHA256: `4d655a26f8fb9738d4df2ef7d8cb4d751d312992d67497296b64bd874e4ed599`）。
 
 ---
 
@@ -430,7 +430,7 @@
 
 | 文件路径 | 大小 (bytes) | SHA256 |
 |---|---:|---|
-| `configs/registration/m1_registration.yaml` | 32,609 bytes / 1,253 行 | `4c0b4e433dfd26fc45cab1d645cfb5175f87187eb0a987b122d849363a1ac9df` |
+| `configs/registration/m1_registration.yaml` | 32,610 bytes / 1,253 行 | `4d655a26f8fb9738d4df2ef7d8cb4d751d312992d67497296b64bd874e4ed599` |
 
 ### 9.2 `data/derived/m1/` 下各派生表与包络文件（不入库，共 28 个文件）
 
