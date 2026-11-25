@@ -32,6 +32,7 @@ DELTA_SENSITIVITY: tuple[float, ...] = (0.10, 0.50)
 GUARDRAIL_MAX_STAGE_MEDIAN_EXCESS: float = 0.40
 B1_MISSING_PENALTY_MULTIPLIER: float = 4.0
 B1_COVERAGE_THRESHOLD: float = 0.95
+B1_UNMATCHED_PREFIX = "__b1_unmatched__"
 
 
 def b1_missing_penalty(r_s: float) -> float:
@@ -463,8 +464,8 @@ def build_registration_dict(
     }
 
     payload: dict[str, Any] = {
-        "schema_version": "m1_registration_v1.0.2",
-        "spec_reference": "docs/plans/2026-11-24-M1-audit-baselines-eval-spec-v1.0-claude.md (v1.0.2)",
+        "schema_version": "m1_registration_v1.0.3",
+        "spec_reference": "docs/plans/2026-11-24-M1-audit-baselines-eval-spec-v1.0-claude.md (v1.0.3)",
         "ruling_reference": "docs/reviews/2026-11-24-M1-feasibility-1b-merge-claude.md",
         "status": "candidate_for_review_before_freeze",
         "code_version": get_git_info(repo_root),
@@ -474,7 +475,7 @@ def build_registration_dict(
             "primary": "centered",
             "sensitivity": "fixed",
             "rule": "Same-frame fitting and scoring for all baselines, numerator, and denominator R_s; translation only (no rotation).",
-            "p2_centering": "P2 uses the same centering as P1: at each stage, the sample and the true embryo are each centered on the centroid of all cells present in both (B1: cells matched under pi); the error is then computed only on the held-out subtree descendants. The subtree's own cells are not used for centering.",
+            "p2_centering": "P2 uses the same centering as P1: at each stage, the sample and the true embryo are each centered on the centroid of all cells present in both; the error is then computed only on the held-out subtree descendants. Under B1 the centroid of each side is taken over all of its own cells (see b1_protocol.centering).",
         },
         "stages": {
             "S_min": list(STAGES_MIN),
@@ -545,11 +546,22 @@ def build_registration_dict(
             "swappable_divisions": "all directional divisions (a/p, l/r, d/v) and P4 -> Z2/Z3",
             "causal_reveal": True,
             "anonymous_key_format": "<known_ancestor>.c0/.c1... (e.g. ABa.c1.c0.c0)",
-            "matching_dp": "Bottom-up tree DP minimizing total squared position error across S in the selected frame; missing true cells incur 4*R_s(s)^2; tie -> no swap; single pi reused across P1, P2, P3, P4 and all secondary spatial metrics.",
-            "missing_true_cell_penalty": "4*R_s(s)^2 per missing true cell, with R_s from the selected frame",
+            "matching_dp": "Bottom-up tree DP over all stages in S, always on centered coordinates: at each stage the sample and the true embryo are each centered on all of their own cells (independent of pi). A true (cell, stage) with no counterpart under pi costs 4*R_s(s)^2 with R_s from r_s_centered_um, in both frames. Sample-only cells cost nothing. Tie -> no swap. One pi per (test embryo, sample), reused for P1-P4 and all secondary spatial metrics. The DP asserts that its optimal cost equals the independently recomputed padded cost of its own pi.",
+            "missing_true_cell_penalty": "4*R_s(s)^2 per missing true (cell, stage). DP: R_s from r_s_centered_um in both frames. P1/P2 scoring: R_s of the scoring frame. A sample with no matched cell at a stage (for P2: no matched held-out descendant) is scored as fully missing, RMSE = 2*R_s, and is not skipped.",
+            "centering": "Under B1, wherever centering applies (DP, P1, P2, full-vector P3, 90% interval, variance rank; centroid error in the fixed frame), the sample is centered on all of its generated cells and the true embryo on all of its true cells, each side separately and independent of pi. Under B2 output completeness makes this identical to the shared-cell centroid.",
+            "unmatched_generated_cells": "Generated cells not in pi are kept under the key prefix __b1_unmatched__; they enter the P4 Delaunay triangulation, overlap rate, envelope out-of-bounds rate and the all-cell centroid, but never P1/P2/P3 errors.",
+            "coverage_definition": {
+                "dp": "matched true (cell, stage) / all true (cell, stage)",
+                "p3": "true cells present in all M samples (strict intersection) / true cells, per stage",
+                "aggregation": "pooled: numerators and denominators are each summed over all stages, samples and folds, then divided",
+                "threshold_applies_to": "dp and p3 pooled values; either below 0.95 -> flagged, not compared side by side with B2",
+                "stage_macro_and_min_stage": "diagnostic only",
+                "p3_note": "local P3 scores an edge when >= 2 samples contain both ends, so its actual participation is higher; the strict-intersection p3 coverage is a conservative lower bound",
+            },
             "coverage_threshold": B1_COVERAGE_THRESHOLD,
-            "output_completeness": "Before B1 matching, every generator output must contain exactly the expected active-cell set at every evaluation time; missing or extra cells stop the run.",
-            "causal_push_interface": "start_b1(t0_state, t0_generations, M, seeds); handler.on_event(event)",
+            "output_completeness": "Before B1 matching, every generator output must contain exactly the expected active-cell set at every evaluation time, with finite coordinates, integer sample_id in 0..M-1, and no duplicate (sample_id, t_min rounded to 6 decimals, cell_key) rows; any violation stops the run.",
+            "causal_push_interface": "start_b1(t0_state, t0_generations, M, seeds); handler.on_event(event); t0_state and t0_generations are passed as copies. M2 implementation review must reject generators that use reflection (inspect, gc, sys._getframe) to reach evaluator state.",
+            "p2_b1": "B1 P2 uses the P2 generators (fitted with held-out descendants removed), outputs keyed by anonymous keys, one DP per sample over all stages, then the penalized P1 formula restricted to held-out descendants. M1 reports L2_pooled_B1 as a diagnostic only (not a feasibility check).",
         },
         "record_flags": {
             "late_unconfirmed_primary": "birth_frame >= last_frame - 1 (last 2 frames; 144 divisions)",
@@ -568,6 +580,7 @@ def build_registration_dict(
             "zero_method": "wilcox (drop exact zeros and report count)",
             "tie_rank_method": "average",
             "multiple_testing": "Holm-Bonferroni",
+            "holm_scope": "the 4 primary endpoints in the primary (centered) frame only; fixed-frame P1-P4 are secondary",
             "alpha": HOLM_ALPHA,
             "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
             "bootstrap_ci_level": 0.95,
@@ -581,6 +594,11 @@ def build_registration_dict(
         "seeds": {
             "master": used_seeds,
             "generator_indices": {"L0": 0, "L1": 1, "L2": 2, "ancestor": 3, "R": 4, "L0_mean": 5, "L2_pooled": 6},
+            "anonymization_seed_rules": {
+                "training_tables": "b1_anonymization_base + 1000 + fold_id",
+                "test_embryo": "b1_anonymization_base",
+            },
+            "new_generator_indices_rule": "M2 models take indices from 7 upward, assigned in the M2 task spec and added to this registration",
         },
         "artifacts": artifact_refs or {},
     }

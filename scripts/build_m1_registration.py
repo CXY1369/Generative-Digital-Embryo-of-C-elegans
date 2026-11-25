@@ -141,7 +141,7 @@ def main() -> None:
             for key in ("alpha", "n_sims", "seed", "mde_intervals")
             if key in data["power_results"]
         },
-        feasibility_checks=fc,
+        feasibility_checks={("rule_version" if k == "spec_version" else k): v for k, v in fc.items()},
         seeds=DEFAULT_SEEDS,
         artifact_refs=artifact_refs,
     )

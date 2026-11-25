@@ -13,8 +13,14 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import math
 import inspect
+import subprocess
+import sys
+import types
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -32,8 +38,16 @@ from embryo4d.eval.anonymize import (
 from embryo4d.eval.matching import compute_b1_padded_cost, pooled_coverage, solve_b1_tree_dp
 from embryo4d.baselines.base import build_b2_test_inputs, prepare_train_tables
 from embryo4d.baselines.reference_r import ReferenceRGenerator
-from embryo4d.eval.constants import STAGES_MIN, select_eval_frames
-from embryo4d.eval.runner import _run_b1_push_generator, _validate_sample_output_completeness, compute_p1_delta
+from embryo4d.eval.constants import B1_UNMATCHED_PREFIX, STAGES_MIN, select_eval_frames
+from embryo4d.eval.runner import (
+    _apply_b1_matching_to_samples,
+    _map_b1_sample_stage,
+    _run_b1_push_generator,
+    _samples_df_to_stage_dicts,
+    _validate_sample_output_completeness,
+    compute_p1_delta,
+)
+import embryo4d.eval.runner as runner_module
 from embryo4d.eval.metrics import (
     build_training_knn_graph,
     compute_stage_rmse_sample_vs_sample,
@@ -801,3 +815,216 @@ def test_12_pooled_coverage_differs_from_stage_macro() -> None:
     stage_macro = (4 / 4 + 6 / 12) / 2
     assert pooled == pytest.approx(10 / 16)
     assert pooled != pytest.approx(stage_macro)
+
+
+def test_13_b1_all_cell_centering_matches_dp_cost() -> None:
+    roots = ("ABp", "EMS", "P2")
+    true_children = {"ABa": ("ABal", "ABar"), "ABal": ("ABala", "ABalp")}
+    anon_children = {"ABa": ("ABa.c0", "ABa.c1")}
+    anon_to_true = {
+        "ABa": "ABa", "ABa.c0": "ABal", "ABa.c1": "ABar", "ABp": "ABp", "EMS": "EMS", "P2": "P2"
+    }
+    true_by_stage = {
+        10: {**{c: np.zeros(3) for c in roots}, "ABal": np.array([0.0, 0, 0]), "ABar": np.array([2.0, 0, 0])},
+        20: {**{c: np.zeros(3) for c in roots}, "ABar": np.array([2.0, 0, 0]),
+             "ABala": np.array([0.0, 0, 0]), "ABalp": np.array([0.0, 1, 0])},
+    }
+    sample_by_stage = {
+        10: {**{c: np.zeros(3) for c in roots}, "ABa.c0": np.array([0.5, 0, 0]), "ABa.c1": np.array([2.0, 0, 0])},
+        20: {**{c: np.zeros(3) for c in roots}, "ABa.c0": np.array([0.0, 4, 0]), "ABa.c1": np.array([2.0, 0, 0])},
+    }
+    rs = {10: 2.0, 20: 2.0}
+    res = solve_b1_tree_dp(
+        sample_by_stage=sample_by_stage, true_by_stage=true_by_stage, anon_children=anon_children,
+        true_children=true_children, swappable_true_mothers=frozenset({"ABa", "ABal"}),
+        anon_to_true_orig=anon_to_true, stages=(10, 20), rs_by_stage=rs,
+    )
+    assert res.n_swaps == 0
+    assert res.unmatched_true_cells_by_stage == {10: 0, 20: 2}
+    assert res.total_sq_err_centered == pytest.approx(33.82222222222222)
+
+    total = 0.0
+    for s in (10, 20):
+        mapped = _map_b1_sample_stage(sample_by_stage[s], res.anon_to_true)
+        r, _ = compute_stage_rmse_sample_vs_sample(
+            [mapped], true_by_stage[s], frame="centered", missing_penalty_r_s=2.0,
+            center_each_side_on_all_cells=True,
+        )
+        total += r ** 2 * len(true_by_stage[s])
+    assert total == pytest.approx(res.total_sq_err_centered, rel=1e-12)
+
+    old_total = 0.0
+    for s in (10, 20):
+        mapped = _map_b1_sample_stage(sample_by_stage[s], res.anon_to_true)
+        r, _ = compute_stage_rmse_sample_vs_sample(
+            [mapped], true_by_stage[s], frame="centered", missing_penalty_r_s=2.0,
+        )
+        old_total += r ** 2 * len(true_by_stage[s])
+    assert old_total == pytest.approx(32.2)
+    assert old_total != pytest.approx(res.total_sq_err_centered)
+
+
+def test_14_b1_zero_match_sample_counts_as_fully_missing() -> None:
+    r, _ = compute_stage_rmse_sample_vs_sample(
+        [{"x": np.zeros(3)}, {"A": np.zeros(3), "B": np.zeros(3)}],
+        {"A": np.zeros(3), "B": np.zeros(3)}, frame="fixed", missing_penalty_r_s=2.0,
+    )
+    assert r == pytest.approx(2.0)
+
+    r, _ = compute_stage_rmse_sample_vs_sample(
+        [{"A": np.zeros(3), "x": np.ones(3)}],
+        {"A": np.zeros(3), "Ea": np.zeros(3), "Ep": np.zeros(3)}, frame="centered",
+        subset_cells={"Ea", "Ep"}, missing_penalty_r_s=2.0, center_each_side_on_all_cells=True,
+    )
+    assert r == pytest.approx(4.0)
+    assert not np.isnan(r)
+
+    r, _ = compute_stage_rmse_sample_vs_sample(
+        [{"x": np.zeros(3)}, {"A": np.zeros(3), "B": np.zeros(3)}],
+        {"A": np.zeros(3), "B": np.zeros(3)}, frame="fixed",
+    )
+    assert r == pytest.approx(0.0)
+
+
+def test_15_fixed_identity_missing_true_child_penalized() -> None:
+    true_by_stage = {10: {"ABa": np.zeros(3), "ABp": np.zeros(3), "P2": np.zeros(3), "E": np.zeros(3), "MS": np.array([1.0, 0, 0])}}
+    sample_by_stage = {10: {"ABa": np.zeros(3), "ABp": np.zeros(3), "P2": np.zeros(3), "E": np.zeros(3)}}
+    kw = dict(
+        sample_by_stage=sample_by_stage, true_by_stage=true_by_stage, anon_children={"EMS": ("E",)},
+        true_children={"EMS": ("E", "MS")}, swappable_true_mothers=frozenset(),
+        anon_to_true_orig={"ABa": "ABa", "ABp": "ABp", "P2": "P2", "E": "E", "EMS": "EMS"}, stages=(10,),
+    )
+    res = solve_b1_tree_dp(**kw, rs_by_stage={10: 2.0})
+    assert res.total_sq_err_centered == pytest.approx(16.16)
+    assert res.unmatched_true_cells_by_stage == {10: 1}
+
+
+def test_16_b1_matching_uses_given_rs_and_runner_uses_centered_table() -> None:
+    true_by_stage = {10: {"ABa": np.zeros(3), "ABp": np.zeros(3), "P2": np.zeros(3), "E": np.zeros(3), "MS": np.array([1.0, 0, 0])}}
+    sample_by_stage = {10: {"ABa": np.zeros(3), "ABp": np.zeros(3), "P2": np.zeros(3), "E": np.zeros(3)}}
+    kw = dict(
+        sample_by_stage=sample_by_stage, true_by_stage=true_by_stage, anon_children={"EMS": ("E",)},
+        true_children={"EMS": ("E", "MS")}, swappable_true_mothers=frozenset(),
+        anon_to_true_orig={"ABa": "ABa", "ABp": "ABp", "P2": "P2", "E": "E", "EMS": "EMS"}, stages=(10,),
+    )
+    assert solve_b1_tree_dp(**kw, rs_by_stage={10: 3.0}).total_sq_err_centered == pytest.approx(36.16)
+    anon = types.SimpleNamespace(
+        anon_children={"EMS": ("E",)}, true_children={"EMS": ("E", "MS")},
+        swappable_true_mothers=frozenset(),
+        anon_to_true={"ABa": "ABa", "ABp": "ABp", "P2": "P2", "E": "E", "EMS": "EMS"},
+    )
+    raw_stage_dicts = {10: [sample_by_stage[10]]}
+    assert _apply_b1_matching_to_samples(raw_stage_dicts, true_by_stage, anon, stages=(10,), rs_by_stage={10: 2.0})[1][0].total_sq_err_centered == pytest.approx(16.16)
+    assert _apply_b1_matching_to_samples(raw_stage_dicts, true_by_stage, anon, stages=(10,), rs_by_stage={10: 3.0})[1][0].total_sq_err_centered == pytest.approx(36.16)
+    src = inspect.getsource(runner_module._run_single_fold_frame)
+    assert "rs_by_stage=rs_map" not in src
+    assert src.count('rs_by_stage=rs_tables["r_s_centered_um"]') == 3
+
+
+def test_17_unmatched_generated_cells_are_kept_with_sentinel() -> None:
+    true_by_stage = {10: {"ABa": np.zeros(3), "ABp": np.zeros(3), "P2": np.zeros(3), "E": np.zeros(3), "MS": np.array([1.0, 0, 0])}}
+    sample_stage = {"ABa": np.zeros(3), "ABp": np.zeros(3), "P2": np.zeros(3), "E": np.zeros(3), "EMS.extra": np.ones(3)}
+    anon = types.SimpleNamespace(
+        anon_children={"EMS": ("E",)}, true_children={"EMS": ("E", "MS")}, swappable_true_mothers=frozenset(),
+        anon_to_true={"ABa": "ABa", "ABp": "ABp", "P2": "P2", "E": "E", "EMS": "EMS"},
+    )
+    mapped, _ = _apply_b1_matching_to_samples(
+        {10: [sample_stage]}, true_by_stage, anon, stages=(10,), rs_by_stage={10: 2.0}
+    )
+    assert sorted(mapped[10][0]) == ["ABa", "ABp", "E", "P2", f"{B1_UNMATCHED_PREFIX}EMS.extra"]
+    assert set(_map_b1_sample_stage({"a": np.zeros(3), "b": np.ones(3)}, {"a": "ABa"})) == {
+        "ABa", f"{B1_UNMATCHED_PREFIX}b"
+    }
+
+
+def test_18_output_completeness_rejects_nan_bad_ids_and_duplicates() -> None:
+    expected = {10.0: ("A", "B")}
+    good = pd.DataFrame(
+        [(0, "A", 10.0, 0.0, 0.0, 0.0), (0, "B", 10.0, 0.0, 0.0, 0.0)],
+        columns=["sample_id", "cell_key", "t_min", "ap", "lr", "dv"],
+    )
+    bad = good.copy()
+    bad.loc[0, "ap"] = np.nan
+    with pytest.raises(ValueError, match="non_finite_coordinates"):
+        _validate_sample_output_completeness(bad, expected, generator="dummy", embryo="E", frame="centered", mode="B2")
+
+    bad = pd.concat([good, good.assign(sample_id=-1)], ignore_index=True)
+    with pytest.raises(ValueError, match="sample_id_out_of_range"):
+        _validate_sample_output_completeness(bad, expected, generator="dummy", embryo="E", frame="centered", mode="B2", n_samples=1)
+
+    bad = good.astype({"sample_id": float})
+    bad.loc[0, "sample_id"] = 0.5
+    with pytest.raises(ValueError, match="non_integer_sample_id"):
+        _validate_sample_output_completeness(bad, expected, generator="dummy", embryo="E", frame="centered", mode="B2")
+
+    bad = pd.concat([good, good.iloc[[0]]], ignore_index=True)
+    with pytest.raises(ValueError, match="duplicate_cell"):
+        _validate_sample_output_completeness(bad, expected, generator="dummy", embryo="E", frame="centered", mode="B2")
+
+    shifted = good.copy()
+    shifted["t_min"] = 10.0 + 1e-8
+    bad = pd.concat([good, shifted], ignore_index=True)
+    with pytest.raises(ValueError, match="duplicate_cell"):
+        _validate_sample_output_completeness(bad, expected, generator="dummy", embryo="E", frame="centered", mode="B2")
+
+    with pytest.raises(ValueError):
+        _samples_df_to_stage_dicts(good.assign(sample_id=-1), {10.0: 10}, 1)
+
+
+def test_19_b1_push_passes_t0_state_copy() -> None:
+    traj_df, cells_df, events_df = _make_synthetic_embryo_with_all_division_types()
+    t0_state, t0_generations, events = build_b1_causal_stream(
+        "Syn01", traj_df, cells_df, events_df,
+        [(10, 8, 7 * 1.39), (20, 15, 14 * 1.39), (30, 22, 21 * 1.39), (40, 30, 29 * 1.39)],
+        anonymize_embryo("Syn01", events_df, base_seed=123), frame="centered",
+    )
+    original_state = copy.deepcopy(t0_state)
+    original_generations = copy.deepcopy(t0_generations)
+
+    class MutatingHandler:
+        def on_event(self, ev):
+            return None
+
+    class MutatingGenerator:
+        def start_b1(self, state, generations, M, seeds):
+            next(iter(state.values()))[:] += 999
+            generations["unexpected"] = 1
+            return MutatingHandler()
+
+    _run_b1_push_generator(MutatingGenerator(), t0_state, t0_generations, events, 1, [1])
+    assert t0_state.keys() == original_state.keys()
+    assert all(np.array_equal(t0_state[k], original_state[k]) for k in t0_state)
+    assert t0_generations == original_generations
+
+
+def test_20_compare_script_exit_codes(tmp_path: Path) -> None:
+    base = {"eval_results": {"frames": {"centered": {"P1": {"L0": {"delta": 0.1, "flag": 0.0}, "L1": {"delta": 1.0}}}},
+                         "diagnostics": {"L1": {"x": 1.0}}}}
+    old_path = tmp_path / "old.json"
+    new_path = tmp_path / "new.json"
+    old_path.write_text(json.dumps(base), encoding="utf-8")
+    repo_root = Path(__file__).resolve().parents[1]
+
+    def run(payload: dict) -> int:
+        new_path.write_text(json.dumps(payload), encoding="utf-8")
+        return subprocess.run(
+            [sys.executable, "scripts/compare_m1_runs.py", str(old_path), str(new_path), "--b1-generators", "L1"],
+            cwd=repo_root,
+        ).returncode
+
+    assert run(base) == 0
+    changed = copy.deepcopy(base)
+    changed["eval_results"]["frames"]["centered"]["P1"]["L1"]["delta"] = 2.0
+    assert run(changed) == 0
+    changed = copy.deepcopy(base)
+    changed["eval_results"]["frames"]["centered"]["P1"]["L0"]["delta"] = 0.2
+    assert run(changed) == 1
+    changed = copy.deepcopy(base)
+    del changed["eval_results"]["frames"]["centered"]["P1"]["L0"]["flag"]
+    assert run(changed) == 1
+    changed = copy.deepcopy(base)
+    changed["eval_results"]["frames"]["centered"]["P1"]["L0"]["flag"] = False
+    assert run(changed) == 1
+    changed = copy.deepcopy(base)
+    changed["eval_results"]["diagnostics"]["L1"]["x"] = 2.0
+    assert run(changed) == 1

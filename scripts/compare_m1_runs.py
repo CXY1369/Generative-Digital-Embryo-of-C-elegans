@@ -33,6 +33,13 @@ def _group_path(path: tuple[str, ...], depth: int) -> str:
     return ".".join(path[:depth]) if path else "<root>"
 
 
+def _category(path: tuple[str, ...], b1_generators: list[str]) -> str:
+    """B1 only at the generator level: eval_results.frames.<frame>.<endpoint>.<generator>..."""
+    if len(path) > 4 and path[0] == "eval_results" and path[1] == "frames" and path[4] in b1_generators:
+        return "B1"
+    return "non-B1"
+
+
 def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
@@ -69,10 +76,10 @@ def main() -> int:
     non_b1_numeric_max = 0.0
 
     for path in shared:
-        category = "B1" if any(name in path for name in args.b1_generators) else "non-B1"
+        category = _category(path, args.b1_generators)
         diff = _numeric_diff(old[path], new[path])
         if diff is None:
-            if old[path] != new[path] and category == "non-B1":
+            if (type(old[path]) is not type(new[path]) or old[path] != new[path]) and category == "non-B1":
                 non_b1_nonnumeric.append((path, old[path], new[path]))
             diff_for_group = 0.0
         else:
@@ -104,10 +111,10 @@ def main() -> int:
 
     only_groups: dict[tuple[str, str, str], int] = defaultdict(int)
     for path in only_old:
-        category = "B1" if any(name in path for name in args.b1_generators) else "non-B1"
+        category = _category(path, args.b1_generators)
         only_groups[("old_only", category, _group_path(path, 4))] += 1
     for path in only_new:
-        category = "B1" if any(name in path for name in args.b1_generators) else "non-B1"
+        category = _category(path, args.b1_generators)
         only_groups[("new_only", category, _group_path(path, 4))] += 1
     print("one-sided paths:")
     if only_groups:
@@ -116,7 +123,9 @@ def main() -> int:
     else:
         print("  none")
 
-    exit_code = 1 if non_b1_numeric_max > 1e-12 or non_b1_nonnumeric else 0
+    non_b1_one_sided = [p for p in only_old + only_new if _category(p, args.b1_generators) == "non-B1"]
+    print(f"non-B1 one-sided count={len(non_b1_one_sided)}")
+    exit_code = 1 if non_b1_numeric_max > 1e-12 or non_b1_nonnumeric or non_b1_one_sided else 0
     print(f"non-B1 numeric max_abs_diff={non_b1_numeric_max:.17g}")
     print(f"exit_code={exit_code}")
     return exit_code

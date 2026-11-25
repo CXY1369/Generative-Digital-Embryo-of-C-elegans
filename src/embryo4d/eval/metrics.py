@@ -28,6 +28,10 @@ from embryo4d.registration.affine import CELL_COUNT_BINS, cell_count_bin_label
 # Fair Energy Score & P3 metrics
 # ---------------------------------------------------------------------------
 
+def _centroid_all_keys(d: dict[str, np.ndarray]) -> np.ndarray:
+    """Centroid over every key of one side (B1 all-cell centering, v1.0.3); sorted for determinism."""
+    return np.mean([d[k] for k in sorted(d)], axis=0)
+
 def fair_energy_score(samples: np.ndarray, obs: np.ndarray) -> float:
     """Fair (unbiased) Energy Score (Ferro 2014 / Gneiting & Raftery 2007):
 
@@ -115,6 +119,7 @@ def compute_full_vector_p3_stage(
     true_dict: dict[str, np.ndarray],
     r_s: float,
     frame: str = "centered",
+    center_each_side_on_all_cells: bool = False,
 ) -> float:
     """Compute secondary P3 full-vector fair energy score normalized by `R_s * sqrt(n_cells)`."""
     if not sample_dicts or not true_dict or not np.isfinite(r_s) or r_s <= 0.0:
@@ -129,14 +134,18 @@ def compute_full_vector_p3_stage(
         return float("nan")
 
     y_pts = np.array([true_dict[c] for c in cells], dtype=np.float64)
-    if frame == "centered":
+    if frame == "centered" and center_each_side_on_all_cells:
+        y_pts = y_pts - _centroid_all_keys(true_dict)
+    elif frame == "centered":
         y_pts = y_pts - y_pts.mean(axis=0, keepdims=True)
     y_vec = y_pts.ravel()
 
     x_vecs = np.empty((len(sample_dicts), 3 * n_c), dtype=np.float64)
     for m, sd in enumerate(sample_dicts):
         xm = np.array([sd[c] for c in cells], dtype=np.float64)
-        if frame == "centered":
+        if frame == "centered" and center_each_side_on_all_cells:
+            xm = xm - _centroid_all_keys(sd)
+        elif frame == "centered":
             xm = xm - xm.mean(axis=0, keepdims=True)
         x_vecs[m] = xm.ravel()
 
@@ -175,6 +184,7 @@ def compute_stage_rmse_sample_vs_sample(
     subset_cells: set[str] | None = None,
     center_on_all_cells: bool = True,
     missing_penalty_r_s: float | None = None,
+    center_each_side_on_all_cells: bool = False,
 ) -> tuple[float, float]:
     """Compute (sample-vs-sample mean RMSE, mean-vs-mean RMSE) for one stage.
 
@@ -195,18 +205,23 @@ def compute_stage_rmse_sample_vs_sample(
     cell_accum: dict[str, list[np.ndarray]] = {}
     true_ref_centered: dict[str, np.ndarray] = {}
 
+    expected_cells = set(true_dict.keys()) if subset_cells is None else set(true_dict.keys()) & set(subset_cells)
     for sd in sample_dicts:
-        all_shared = sorted(set(true_dict.keys()) & set(sd.keys()))
-        if not all_shared:
+        if not expected_cells:
             continue
-        if subset_cells is not None:
-            eval_cells = [c for c in all_shared if c in subset_cells]
-        else:
-            eval_cells = all_shared
+        all_shared = sorted(set(true_dict.keys()) & set(sd.keys()))
+        eval_cells = [c for c in all_shared if c in expected_cells]
         if not eval_cells:
+            if missing_penalty_r_s is None:
+                continue
+            # v1.0.3: a B1 sample with no matched cell counts as fully missing (RMSE = 2 R_s)
+            rmses.append(float(np.sqrt(missing_penalty_per_cell)))
             continue
 
-        if frame == "centered":
+        if frame == "centered" and center_each_side_on_all_cells:
+            ty_c = _centroid_all_keys(true_dict)
+            px_c = _centroid_all_keys(sd)
+        elif frame == "centered":
             cent_cells = all_shared if center_on_all_cells else eval_cells
             ty_c = np.mean([true_dict[c] for c in cent_cells], axis=0)
             px_c = np.mean([sd[c] for c in cent_cells], axis=0)
@@ -217,7 +232,6 @@ def compute_stage_rmse_sample_vs_sample(
         y_arr = np.array([true_dict[c] - ty_c for c in eval_cells], dtype=np.float64)
         x_arr = np.array([sd[c] - px_c for c in eval_cells], dtype=np.float64)
         sq_err = float(np.sum(np.sum((x_arr - y_arr) ** 2, axis=1)))
-        expected_cells = set(true_dict.keys()) if subset_cells is None else set(true_dict.keys()) & set(subset_cells)
         n_missing = len(expected_cells - set(eval_cells))
         denominator = len(expected_cells)
         rmses.append(float(np.sqrt((sq_err + float(missing_penalty_per_cell) * n_missing) / denominator)))
@@ -490,6 +504,7 @@ def compute_coverage_and_width_stage(
     sample_dicts: list[dict[str, np.ndarray]],
     true_dict: dict[str, np.ndarray],
     frame: str = "centered",
+    center_each_side_on_all_cells: bool = False,
 ) -> tuple[float, float]:
     """90% empirical interval coverage ([5%, 95%]) and interval width (um) per axis averaged over cells."""
     if len(sample_dicts) < 2 or not true_dict:
@@ -502,12 +517,16 @@ def compute_coverage_and_width_stage(
         return float("nan"), float("nan")
 
     y_arr = np.array([true_dict[c] for c in cells], dtype=np.float64)
-    if frame == "centered":
+    if frame == "centered" and center_each_side_on_all_cells:
+        y_arr = y_arr - _centroid_all_keys(true_dict)
+    elif frame == "centered":
         y_arr = y_arr - y_arr.mean(axis=0, keepdims=True)
     x_stack = np.empty((len(sample_dicts), len(cells), 3), dtype=np.float64)
     for m, sd in enumerate(sample_dicts):
         xm = np.array([sd[c] for c in cells], dtype=np.float64)
-        if frame == "centered":
+        if frame == "centered" and center_each_side_on_all_cells:
+            xm = xm - _centroid_all_keys(sd)
+        elif frame == "centered":
             xm = xm - xm.mean(axis=0, keepdims=True)
         x_stack[m] = xm
 
@@ -522,6 +541,7 @@ def compute_variance_rank_corr_stage(
     sample_dicts: list[dict[str, np.ndarray]],
     train_cell_vars: dict[str, float],
     frame: str = "centered",
+    center_each_side_on_all_cells: bool = False,
 ) -> float:
     """Spearman rank correlation between generated per-cell 3D variance and true training inter-embryo variance."""
     if len(sample_dicts) < 2 or not train_cell_vars:
@@ -536,7 +556,9 @@ def compute_variance_rank_corr_stage(
     x_stack = np.empty((len(sample_dicts), len(cells), 3), dtype=np.float64)
     for m, sd in enumerate(sample_dicts):
         xm = np.array([sd[c] for c in cells], dtype=np.float64)
-        if frame == "centered":
+        if frame == "centered" and center_each_side_on_all_cells:
+            xm = xm - _centroid_all_keys(sd)
+        elif frame == "centered":
             xm = xm - xm.mean(axis=0, keepdims=True)
         x_stack[m] = xm
 
@@ -578,12 +600,18 @@ def compute_chirality_pass_rate(sample_dicts_s10: list[dict[str, np.ndarray]]) -
 def compute_centroid_error_stage(
     sample_dicts_fixed: list[dict[str, np.ndarray]],
     true_dict_fixed: dict[str, np.ndarray],
+    center_each_side_on_all_cells: bool = False,
 ) -> float:
     """Fixed-origin embryo centroid trajectory error: mean_m ||mean(x_m) - mean(y)||_2 (um)."""
     if not sample_dicts_fixed or not true_dict_fixed:
         return float("nan")
     errs: list[float] = []
     for sd in sample_dicts_fixed:
+        if center_each_side_on_all_cells:
+            if not sd:
+                continue
+            errs.append(float(np.linalg.norm(_centroid_all_keys(sd) - _centroid_all_keys(true_dict_fixed))))
+            continue
         common = sorted(set(true_dict_fixed.keys()) & set(sd.keys()))
         if not common:
             continue
