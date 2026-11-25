@@ -17,3 +17,7 @@ build/
 
 # OS metadata
 .DS_Store
+
+# Documents (kept locally, not tracked)
+docs/
+*.docx
