@@ -1,0 +1,244 @@
+"""Unit tests for T1 sigma_loc_proxy, T2 solid ellipsoid envelope, 3D vMF, and all 6 baseline generators."""
+
+from __future__ import annotations
+
+import nibabel as nib
+import numpy as np
+import pandas as pd
+import pytest
+
+from embryo4d.audit.envelope import (
+    envelope_out_of_bounds,
+    envelope_signed_distance,
+    fit_ellipsoid_from_segcell,
+)
+from embryo4d.audit.stereotypy import compute_sigma_loc_proxy
+from embryo4d.baselines.ancestor import AncestorExtrapolationGenerator
+from embryo4d.baselines.base import (
+    SAMPLE_COLUMNS,
+    build_b2_test_inputs,
+    prepare_train_tables,
+)
+from embryo4d.baselines.l0 import L0Generator
+from embryo4d.baselines.l1 import L1Generator
+from embryo4d.baselines.l2 import L2Generator, a3_func, fit_vmf_3d, sample_vmf_3d
+from embryo4d.baselines.reference_r import ReferenceRGenerator
+from embryo4d.eval.anonymize import (
+    anonymize_embryo,
+    anonymize_training_tables,
+    build_b1_causal_session,
+)
+from embryo4d.audit.flags import flag_division_events
+
+
+def test_sigma_loc_proxy_exact_recovery_and_filtering() -> None:
+    """Linear drift + i.i.d. N(0, sigma^2) white noise -> 2nd diff annihilates drift and recovers sigma."""
+    rng = np.random.default_rng(101)
+    sigma_true = 0.25
+    traj_rows = []
+    cell_rows = []
+
+    # 30 trajectories of length 40 in gen 8 (with huge outlier on first/last 2 frames & seg_lost frame)
+    for idx in range(30):
+        cell = f"C{idx}"
+        n_f = 40
+        v = rng.uniform(-2.0, 2.0, size=3)  # linear drift
+        p0 = rng.uniform(-10.0, 10.0, size=3)
+        noise = rng.normal(0.0, sigma_true, size=(n_f, 3))
+        pts = p0[None, :] + np.arange(n_f)[:, None] * v[None, :] + noise
+        # Inject massive artifacts on trimmed ends (0, 1, 38, 39) and on seg_lost frame 20
+        pts[0] += 50.0
+        pts[1] -= 50.0
+        pts[38] += 50.0
+        pts[39] -= 50.0
+        pts[20] += 100.0
+        for fr in range(1, n_f + 1):
+            traj_rows.append(
+                {
+                    "embryo": "E1",
+                    "cell": cell,
+                    "frame": fr,
+                    "t_min": float(fr),
+                    "ap": pts[fr - 1, 0],
+                    "lr": pts[fr - 1, 1],
+                    "dv": pts[fr - 1, 2],
+                    "seg_lost": (fr == 21),
+                }
+            )
+        cell_rows.append({"embryo": "E1", "cell": cell, "generation": 8})
+
+    # Short trajectory (< 8 frames) with giant noise MUST be skipped by mid-trajectory filter
+    for fr in range(1, 7):
+        traj_rows.append(
+            {
+                "embryo": "E1",
+                "cell": "SHORT",
+                "frame": fr,
+                "t_min": float(fr),
+                "ap": fr * 100.0 * ((-1) ** fr),
+                "lr": 0.0,
+                "dv": 0.0,
+                "seg_lost": False,
+            }
+        )
+    cell_rows.append({"embryo": "E1", "cell": "SHORT", "generation": 8})
+
+    res = compute_sigma_loc_proxy(pd.DataFrame(traj_rows), pd.DataFrame(cell_rows))
+    mid = res["primary_mid_trajectory"]
+    assert mid["n_trajectories_skipped_short"] == 1
+    assert mid["n_frames_dropped_seg_lost"] == 30
+    steady = mid["steady_ge_gen7"]
+    assert abs(steady["sigma_loc_proxy_um"] - sigma_true) < 0.015
+    assert abs(steady["sigma_loc_proxy_mad_um"] - sigma_true) < 0.015
+
+
+def test_solid_ellipsoid_envelope_recovery(tmp_path) -> None:
+    """Voxelized uniform solid ellipsoid with semi-axes (15, 10, 6) um -> a_i = sqrt(5*lambda_i) recovers exact axes."""
+    voxel_um = 0.5
+    shape = (80, 60, 40)
+    center_vox = np.array([40.0, 30.0, 20.0])
+    semi_true = np.array([15.0, 10.0, 6.0])  # um
+
+    ii, jj, kk = np.indices(shape, dtype=np.float64)
+    dx = (ii - center_vox[0]) * voxel_um
+    dy = (jj - center_vox[1]) * voxel_um
+    dz = (kk - center_vox[2]) * voxel_um
+    mask = (dx / semi_true[0]) ** 2 + (dy / semi_true[1]) ** 2 + (dz / semi_true[2]) ** 2 <= 1.0
+    labels = mask.astype(np.int16)
+
+    nii_path = tmp_path / "test_segCell.nii.gz"
+    nib.save(nib.Nifti1Image(labels, affine=np.eye(4)), str(nii_path))
+
+    origin_um = center_vox * voxel_um
+    rot = np.eye(3, dtype=np.float64)
+    fit = fit_ellipsoid_from_segcell(nii_path, rot, origin_um, voxel_um=voxel_um)
+
+    np.testing.assert_allclose(fit["semi_axes_um"], semi_true, atol=0.2)
+    np.testing.assert_allclose(fit["center_body_um"], [0.0, 0.0, 0.0], atol=1e-6)
+
+    # Inside point, boundary outside point, signed distance check
+    pts = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [16.0, 0.0, 0.0]], dtype=np.float64)
+    oob = envelope_out_of_bounds(pts, {"t0": fit})
+    sdist = envelope_signed_distance(pts, {"t0": fit})
+    assert oob.tolist() == [False, False, True]
+    assert sdist[0] == pytest.approx(fit["mean_semi_axis_um"], abs=1e-6)
+    assert sdist[1] > 0.0
+    assert sdist[2] < 0.0
+
+
+def test_vmf_3d_fit_and_sample_exactness() -> None:
+    """Exact 3D vMF sampler reproduces mean direction and theoretical A_3(kappa) concentration."""
+    rng = np.random.default_rng(2026)
+    mu_true = np.array([0.6, -0.48, 0.64], dtype=np.float64)
+    mu_true /= np.linalg.norm(mu_true)
+    kappa_true = 15.0
+
+    samples = sample_vmf_3d(mu_true, kappa_true, rng, size=8000)
+    norms = np.linalg.norm(samples, axis=1)
+    np.testing.assert_allclose(norms, 1.0, atol=1e-12)
+
+    mu_hat, kappa_hat = fit_vmf_3d(samples)
+    assert float(np.dot(mu_hat, mu_true)) > 0.999
+    assert abs(a3_func(kappa_hat) - a3_func(kappa_true)) < 0.01
+    assert abs(kappa_hat - kappa_true) / kappa_true < 0.1
+
+
+def test_all_six_generators_conform_to_interface() -> None:
+    """Smoke-test all 6 generators (L0, L0_mean, L1, L2, ancestor, R) on synthetic multi-embryo dataset."""
+    import importlib.util
+    from pathlib import Path
+
+    helper_path = Path(__file__).parent / "test_m1_eval_suite.py"
+    spec = importlib.util.spec_from_file_location("test_m1_eval_suite_helper", helper_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _make_synthetic_embryo_with_all_division_types = mod._make_synthetic_embryo_with_all_division_types
+
+    base_traj, base_cells, base_events = _make_synthetic_embryo_with_all_division_types()
+    rng = np.random.default_rng(555)
+
+    # Create 7 synthetic embryos (6 train + 1 test) with slight jitter
+    trajs, cells_l, evs = [], [], []
+    for k in range(7):
+        emb = f"Emb{k:02d}"
+        t_k = base_traj.copy()
+        t_k["embryo"] = emb
+        noise = rng.normal(0.0, 0.3, size=(len(t_k), 3))
+        t_k[["ap", "lr", "dv"]] = t_k[["ap", "lr", "dv"]].to_numpy() + noise
+        trajs.append(t_k)
+
+        c_k = base_cells.copy()
+        c_k["embryo"] = emb
+        cells_l.append(c_k)
+
+        pos_idx = t_k.set_index(["cell", "frame"])[["ap", "lr", "dv"]]
+        e_k = base_events.copy()
+        e_k["embryo"] = emb
+        for idx, r in e_k.iterrows():
+            mp = pos_idx.loc[(r["mother"], int(r["mother_end_frame"]))].to_numpy()
+            p1 = pos_idx.loc[(r["daughter_1"], int(r["birth_frame"]))].to_numpy()
+            p2 = pos_idx.loc[(r["daughter_2"], int(r["birth_frame"]))].to_numpy()
+            e_k.loc[idx, ["mother_end_ap", "mother_end_lr", "mother_end_dv"]] = mp
+            e_k.loc[idx, ["d1_birth_ap", "d1_birth_lr", "d1_birth_dv"]] = p1
+            e_k.loc[idx, ["d2_birth_ap", "d2_birth_lr", "d2_birth_dv"]] = p2
+        evs.append(e_k)
+
+    traj_all = pd.concat(trajs, ignore_index=True)
+    cells_all = pd.concat(cells_l, ignore_index=True)
+    ev_all = pd.concat(evs, ignore_index=True)
+
+    train_embs = [f"Emb{k:02d}" for k in range(1, 7)]
+    test_emb = "Emb00"
+    et = traj_all[traj_all["embryo"] == test_emb]
+    ec = cells_all[cells_all["embryo"] == test_emb]
+    ee = ev_all[ev_all["embryo"] == test_emb]
+    eval_frames = [(10, 8, 7 * 1.39), (20, 15, 14 * 1.39), (30, 22, 21 * 1.39)]
+
+    train_b2 = prepare_train_tables(traj_all, cells_all, ev_all, train_embs, frame="centered", mode="B2")
+    b2_test = build_b2_test_inputs(test_emb, et, ec, ee, eval_frames, frame="centered")
+
+    # L0, L0_mean, L2
+    for gen in (L0Generator(False), L0Generator(True), L2Generator()):
+        gen.fit(train_b2, {}, mode="B2", frame="centered")
+        out1 = gen.sample(b2_test, M=4, seeds=[1, 2, 3, 4])
+        out2 = gen.sample(b2_test, M=4, seeds=[1, 2, 3, 4])
+        assert list(out1.columns) == list(SAMPLE_COLUMNS)
+        assert not out1[["ap", "lr", "dv"]].isna().any().any()
+        pd.testing.assert_frame_equal(out1, out2)
+        if gen.name == "L0_mean":
+            s0 = out1[out1["sample_id"] == 0][["ap", "lr", "dv"]].to_numpy()
+            s1 = out1[out1["sample_id"] == 1][["ap", "lr", "dv"]].to_numpy()
+            np.testing.assert_allclose(s0, s1)
+
+    # R (M == len(train_embs) == 6, no duplication)
+    gen_r = ReferenceRGenerator()
+    gen_r.fit(train_b2, {}, mode="B2", frame="centered")
+    out_r = gen_r.sample(b2_test, M=6, seeds=[0] * 6)
+    assert list(out_r.columns) == list(SAMPLE_COLUMNS)
+    assert out_r["sample_id"].nunique() == 6
+    with pytest.raises(ValueError):
+        gen_r.sample(b2_test, M=12, seeds=[0] * 12)  # refuses duplication!
+
+    # Ancestor extrapolation with holdout branch MS -> {MSa, MSp}
+    train_ho = prepare_train_tables(
+        traj_all, cells_all, ev_all, train_embs, frame="centered", mode="B2", drop_descendants={"MSa", "MSp"}
+    )
+    gen_anc = AncestorExtrapolationGenerator()
+    gen_anc.fit(train_ho, {}, mode="B2", frame="centered")
+    out_anc = gen_anc.sample(b2_test, M=4, seeds=[10, 11, 12, 13])
+    assert list(out_anc.columns) == list(SAMPLE_COLUMNS)
+    assert not out_anc[["ap", "lr", "dv"]].isna().any().any()
+    assert {"MSa", "MSp"}.issubset(set(out_anc["cell_key"].unique()))
+
+    # L1 (B1 mode with causal reveal)
+    b1_t, b1_c, b1_e, _ = anonymize_training_tables(train_b2.trajectories, train_b2.cells, train_b2.events, base_seed=99)
+    b1_e = flag_division_events(b1_e, train_b2.last_frames, last_n_frames=2)
+    train_b1 = prepare_train_tables(b1_t, b1_c, b1_e, train_embs, frame="fixed", mode="B1")
+    anon_test = anonymize_embryo(test_emb, ee, base_seed=99)
+    b1_test = build_b1_causal_session(test_emb, et, ec, ee, eval_frames, anon_test, frame="centered")
+    gen_l1 = L1Generator(k=4)
+    gen_l1.fit(train_b1, {}, mode="B1", frame="centered")
+    out_l1 = gen_l1.sample(b1_test, M=4, seeds=[21, 22, 23, 24])
+    assert list(out_l1.columns) == list(SAMPLE_COLUMNS)
+    assert not out_l1[["ap", "lr", "dv"]].isna().any().any()

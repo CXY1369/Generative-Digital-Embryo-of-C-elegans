@@ -1,0 +1,188 @@
+"""§2.5 [审查新增]: Bottom-up tree DP optimal swap matching pi for B1 evaluation."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+
+import numpy as np
+
+from embryo4d.eval.anonymize import FIXED_IDENTITY_DIVISIONS, T0_FOUNDERS
+
+
+@dataclass(frozen=True)
+class B1MatchResult:
+    """Result of bottom-up tree DP matching for one `(test_embryo, sample)` in B1 mode."""
+
+    anon_to_true: dict[str, str]  # global bijection pi reused across P1, P2, P3, P4 and all secondary metrics
+    total_sq_err_centered: float
+    n_swaps: int
+    swapped_true_mothers: tuple[str, ...]
+    n_matched_cell_stages: int
+    n_true_cell_stages: int
+    matched_fraction: float
+
+
+def _center_stage_dict(pos_by_cell: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    if not pos_by_cell:
+        return {}
+    keys = list(pos_by_cell.keys())
+    arr = np.array([pos_by_cell[k] for k in keys], dtype=np.float64)
+    arr = arr - arr.mean(axis=0, keepdims=True)
+    return {k: arr[i] for i, k in enumerate(keys)}
+
+
+def solve_b1_tree_dp(
+    sample_by_stage: dict[int, dict[str, np.ndarray]],
+    true_by_stage: dict[int, dict[str, np.ndarray]],
+    anon_children: dict[str, tuple[str, str]],
+    true_children: dict[str, tuple[str, str]],
+    swappable_true_mothers: frozenset[str],
+    anon_to_true_orig: dict[str, str] | None = None,
+    stages: tuple[int, ...] | list[int] | None = None,
+) -> B1MatchResult:
+    """Find the unique tree-consistent swap assignment `pi: anon_key -> true_cell_name` minimizing total
+    squared position error across all stages in `S` under the primary centered coordinate frame.
+
+    Spec v1.0 §2.5 `[审查新增：细则]`:
+      - Swaps allowed ONLY at anonymous divisions (`swappable_true_mothers`, i.e., directional + P4->Z2/Z3).
+      - Bottom-up DP minimizing total squared error summed over all `(cell, stage)` in the subtree.
+      - One swap decision per division applies permanently to all descendants and all stages.
+      - Exact tie -> choose "no swap".
+      - Censored descendants contribute error only at stages where they are recorded.
+      - The resulting single `pi` is reused across P1, P2, P3, P4 and all secondary spatial metrics.
+    """
+    use_stages = sorted(true_by_stage.keys()) if stages is None else list(stages)
+    orig_map = anon_to_true_orig or {}
+
+    # Center each stage once (centroid over all active cells at stage s is permutation-invariant)
+    pred_per_node: dict[str, dict[int, np.ndarray]] = {}
+    true_per_node: dict[str, dict[int, np.ndarray]] = {}
+    n_true_cs = 0
+
+    for s in use_stages:
+        sc = _center_stage_dict(sample_by_stage.get(s, {}))
+        tc = _center_stage_dict(true_by_stage.get(s, {}))
+        for k, p in sc.items():
+            pred_per_node.setdefault(k, {})[s] = p
+        for c, p in tc.items():
+            true_per_node.setdefault(c, {})[s] = p
+            n_true_cs += 1
+
+    def _self_cost(u: str, v: str) -> tuple[float, int]:
+        su = pred_per_node.get(u)
+        sv = true_per_node.get(v)
+        if not su or not sv:
+            return 0.0, 0
+        common = set(su.keys()) & set(sv.keys())
+        if not common:
+            return 0.0, 0
+        err = 0.0
+        for s in common:
+            d = su[s] - sv[s]
+            err += float(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+        return err, len(common)
+
+    def _ordered_true_children(u: str, v: str) -> tuple[str, str]:
+        """Return `(v0, v1)` defining the 'no-swap' pairing with `(u0, u1)`.
+
+        When `v == orig_map.get(u)` and `orig_map.get(u0)` is a child of `v`, align `(v0, v1)`
+        with `(orig_map[u0], orig_map[u1])` so 'no-swap' literally preserves the original identity.
+        Otherwise use canonical alphabetical `(daughter_1, daughter_2)`.
+        """
+        v_ch = true_children[v]
+        u_ch = anon_children[u]
+        if orig_map.get(u) == v:
+            o0 = orig_map.get(u_ch[0])
+            o1 = orig_map.get(u_ch[1])
+            if o0 is not None and o1 is not None and {o0, o1} == set(v_ch):
+                return (o0, o1)
+        return (v_ch[0], v_ch[1]) if v_ch[0] <= v_ch[1] else (v_ch[1], v_ch[0])
+
+    @lru_cache(maxsize=None)
+    def _dp(u: str, v: str) -> tuple[float, bool, int]:
+        """Returns `(best_subtree_sq_err, chose_swap, matched_cell_stages)`."""
+        own_err, own_n = _self_cost(u, v)
+        u_ch = anon_children.get(u)
+        v_ch = true_children.get(v)
+        if not u_ch or not v_ch:
+            return own_err, False, own_n
+
+        # Fixed-identity divisions (EMS->E/MS, P2->C/P3, P3->D/P4) never swap; match by exact name
+        if v in FIXED_IDENTITY_DIVISIONS:
+            # Both anon and true children have identical known names
+            v_set = set(v_ch)
+            tot_e = own_err
+            tot_n = own_n
+            for uk in u_ch:
+                if uk in v_set:
+                    ce, _, cn = _dp(uk, uk)
+                    tot_e += ce
+                    tot_n += cn
+            return tot_e, False, tot_n
+
+        u0, u1 = u_ch
+        v0, v1 = _ordered_true_children(u, v)
+
+        e00, _, n00 = _dp(u0, v0)
+        e11, _, n11 = _dp(u1, v1)
+        cost_no_swap = own_err + e00 + e11
+        n_no_swap = own_n + n00 + n11
+
+        if v not in swappable_true_mothers:
+            return cost_no_swap, False, n_no_swap
+
+        e01, _, n01 = _dp(u0, v1)
+        e10, _, n10 = _dp(u1, v0)
+        cost_swap = own_err + e01 + e10
+        n_swap = own_n + n01 + n10
+
+        # Exact tie -> no swap (require strictly smaller cost to swap, guarded by 1e-12 numerical tie tol)
+        if cost_swap < cost_no_swap - 1e-12:
+            return cost_swap, True, n_swap
+        return cost_no_swap, False, n_no_swap
+
+    pi: dict[str, str] = {}
+    swapped_mothers: list[str] = []
+
+    def _reconstruct(u: str, v: str) -> None:
+        pi[u] = v
+        u_ch = anon_children.get(u)
+        v_ch = true_children.get(v)
+        if not u_ch or not v_ch:
+            return
+        if v in FIXED_IDENTITY_DIVISIONS:
+            v_set = set(v_ch)
+            for uk in u_ch:
+                if uk in v_set:
+                    _reconstruct(uk, uk)
+            return
+        _, did_swap, _ = _dp(u, v)
+        u0, u1 = u_ch
+        v0, v1 = _ordered_true_children(u, v)
+        if did_swap:
+            swapped_mothers.append(v)
+            _reconstruct(u0, v1)
+            _reconstruct(u1, v0)
+        else:
+            _reconstruct(u0, v0)
+            _reconstruct(u1, v1)
+
+    total_err = 0.0
+    total_matched = 0
+    for root in T0_FOUNDERS:
+        e_r, _, n_r = _dp(root, root)
+        total_err += e_r
+        total_matched += n_r
+        _reconstruct(root, root)
+
+    frac = float(total_matched / n_true_cs) if n_true_cs > 0 else 1.0
+    return B1MatchResult(
+        anon_to_true=pi,
+        total_sq_err_centered=float(total_err),
+        n_swaps=len(swapped_mothers),
+        swapped_true_mothers=tuple(sorted(swapped_mothers)),
+        n_matched_cell_stages=int(total_matched),
+        n_true_cell_stages=int(n_true_cs),
+        matched_fraction=frac,
+    )

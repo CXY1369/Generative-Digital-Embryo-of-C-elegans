@@ -1,0 +1,506 @@
+"""T4 mandatory known-answer unit tests (#1-#6):
+1. Fair energy score (analytical expectation, translation increase, M=16 vs M=32 invariance, mean-collapse penalty);
+2. B1 tree DP matching (artificial swaps on a/p, l/r, d/v, and P4->Z2/Z3 -> exact 0 error, no cross-frame label switch, tie->no swap);
+3. B1 non-leakage (only §2.5 known names + c0/c1; no future t_div > t in causal stream);
+4. Basic functions (F1, Jaccard, k-NN graph excluding missing training cells, held-out spline exactness);
+5. P1 degenerate case (model == R -> Delta == 0);
+6. P4 operation order (Delaunay on ALL cells -> filter d_b -> restrict to V_eval vs wrong order delete-then-Delaunay).
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from embryo4d.eval.anonymize import (
+    CausalDivisionEvent,
+    CausalEvalQuery,
+    anonymize_embryo,
+    anonymize_training_tables,
+    build_b1_causal_session,
+    is_valid_b1_key,
+)
+from embryo4d.eval.matching import solve_b1_tree_dp
+from embryo4d.eval.metrics import (
+    build_training_knn_graph,
+    compute_stage_rmse_sample_vs_sample,
+    contact_f1_jaccard,
+    delaunay_contact_edges,
+    evaluate_heldout_frames,
+    fair_energy_score,
+)
+
+
+def test_1_fair_energy_score_properties() -> None:
+    """T4 unit test #1:
+    - Samples and obs from N(0, I_3) match analytical expectation E[ES] = 2 / sqrt(pi) ~= 1.128379;
+    - Shifting samples strictly increases expected ES;
+    - M=16 and M=32 have identical expectation;
+    - Point-mass mean collapse scores strictly worse than true distribution.
+    """
+    rng = np.random.default_rng(20261124)
+    n_trials = 2500
+    d = 3
+    # Analytical E[ES(N(0, I_3), N(0, I_3))] = Gamma((d+1)/2) / Gamma(d/2) = 2 / sqrt(pi)
+    expected_es = 2.0 / math.sqrt(math.pi)
+
+    es_m16 = []
+    es_m32 = []
+    es_shifted = []
+    es_mean_collapse = []
+    shift = np.array([1.5, 0.0, 0.0])
+    for _ in range(n_trials):
+        y = rng.standard_normal(d)
+        x16 = rng.standard_normal((16, d))
+        x32 = rng.standard_normal((32, d))
+        es_m16.append(fair_energy_score(x16, y))
+        es_m32.append(fair_energy_score(x32, y))
+        es_shifted.append(fair_energy_score(x32 + shift, y))
+        es_mean_collapse.append(fair_energy_score(np.zeros((32, d)), y))
+
+    m16 = float(np.mean(es_m16))
+    m32 = float(np.mean(es_m32))
+    m_sh = float(np.mean(es_shifted))
+    m_mc = float(np.mean(es_mean_collapse))
+
+    assert abs(m16 - expected_es) < 0.03
+    assert abs(m32 - expected_es) < 0.03
+    assert abs(m16 - m32) < 0.03  # Unbiased across M=16 and M=32
+    assert m_sh > m32 + 0.4       # Translation strictly increases ES
+    assert m_mc > m32 + 0.35      # Mean collapse strictly penalized (E[||Y||] = 2*sqrt(2/pi) ~= 1.596 > 1.128)
+
+
+def _make_synthetic_embryo_with_all_division_types() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Synthetic embryo starting at t0={ABa, ABp, EMS, P2} containing:
+      - Fixed divisions: EMS->(E, MS), P2->(C, P3), P3->(D, P4)
+      - Directional divisions of EVERY axis:
+          * l/r: ABa -> (ABal, ABar)
+          * a/p: ABal -> (ABala, ABalp), ABar -> (ABara, ABarp), MS -> (MSa, MSp)
+          * d/v: ABala -> (ABalad, ABalav) [synthetic d/v test], plus P4 -> (Z2, Z3)!
+    """
+    # Tree of divisions (mother, d1, d2, axis, t_div, mother_end_f, birth_f)
+    divs = [
+        ("ABa", "ABal", "ABar", "lr", 2.0, 1, 2),
+        ("EMS", "E", "MS", "none", 4.0, 3, 4),
+        ("P2", "C", "P3", "none", 6.0, 5, 6),
+        ("P3", "D", "P4", "none", 8.0, 7, 8),
+        ("ABal", "ABala", "ABalp", "ap", 15.0, 11, 12),
+        ("ABar", "ABara", "ABarp", "ap", 15.0, 11, 12),
+        ("MS", "MSa", "MSp", "ap", 16.0, 12, 13),
+        ("ABala", "ABalad", "ABalav", "dv", 25.0, 18, 19),
+        ("P4", "Z2", "Z3", "none", 26.0, 19, 20),
+    ]
+    # Assign distinct non-symmetric positions to every cell so swaps are strictly identifiable
+    rng = np.random.default_rng(777)
+    all_cells = ["ABa", "ABp", "EMS", "P2"]
+    for _, d1, d2, _, _, _, _ in divs:
+        all_cells.extend([d1, d2])
+    base_pos = {c: rng.uniform(-15.0, 15.0, size=3) for c in all_cells}
+    vel = {c: rng.uniform(-0.05, 0.05, size=3) for c in all_cells}
+
+    # Build frame ranges (frames 1..30, frame_t0=1, dt=1.39)
+    dt = 1.39
+    birth_f_map = {"ABa": 1, "ABp": 1, "EMS": 1, "P2": 1}
+    end_f_map = {c: 30 for c in all_cells}
+    mother_map = {c: "" for c in all_cells}
+    birth_t_map = {c: np.nan for c in all_cells}
+    div_t_map = {c: np.nan for c in all_cells}
+    gen_map = {"ABa": 2, "ABp": 2, "EMS": 2, "P2": 2}
+    founder_map = {"ABa": "AB", "ABp": "AB", "EMS": "", "P2": ""}
+    axis_map = {c: "none" for c in all_cells}
+
+    for mom, d1, d2, ax, td, mef, bf in divs:
+        end_f_map[mom] = mef
+        div_t_map[mom] = (mef + 0.5 - 1) * dt
+        for d in (d1, d2):
+            birth_f_map[d] = bf
+            mother_map[d] = mom
+            birth_t_map[d] = div_t_map[mom]
+            gen_map[d] = gen_map[mom] + 1
+            axis_map[d] = ax
+            if d in ("MS", "E", "C", "D", "P4"):
+                founder_map[d] = d
+            elif d in ("Z2", "Z3"):
+                founder_map[d] = "P4"
+            elif d == "P3":
+                founder_map[d] = ""
+            else:
+                founder_map[d] = founder_map[mom]
+
+    traj_rows = []
+    for c in all_cells:
+        for fr in range(birth_f_map[c], end_f_map[c] + 1):
+            t_min = (fr - 1) * dt
+            pos = base_pos[c] + vel[c] * t_min
+            traj_rows.append(
+                {
+                    "embryo": "Syn01",
+                    "cell": c,
+                    "frame": fr,
+                    "t_min": t_min,
+                    "ap": pos[0],
+                    "lr": pos[1],
+                    "dv": pos[2],
+                    "cd_x": 0.0,
+                    "cd_y": 0.0,
+                    "cd_z": 0.0,
+                    "seg_lost": False,
+                    "in_seg": True,
+                }
+            )
+    traj_df = pd.DataFrame(traj_rows)
+
+    cell_rows = []
+    for c in all_cells:
+        cyc = div_t_map[c] - birth_t_map[c] if (np.isfinite(div_t_map[c]) and np.isfinite(birth_t_map[c])) else np.nan
+        cell_rows.append(
+            {
+                "embryo": "Syn01",
+                "cell": c,
+                "mother": mother_map[c],
+                "founder": founder_map[c],
+                "generation": gen_map[c],
+                "birth_axis": axis_map[c],
+                "birth_frame": birth_f_map[c],
+                "end_frame": end_f_map[c],
+                "birth_t_min": birth_t_map[c],
+                "div_t_min": div_t_map[c],
+                "cycle_min": cyc,
+                "end_reason": "divided" if np.isfinite(div_t_map[c]) else "recording_end",
+            }
+        )
+    cells_df = pd.DataFrame(cell_rows)
+
+    ev_rows = []
+    pos_idx = traj_df.set_index(["cell", "frame"])[["ap", "lr", "dv"]]
+    for mom, d1, d2, ax, _, mef, bf in divs:
+        mp = pos_idx.loc[(mom, mef)].to_numpy()
+        p1 = pos_idx.loc[(d1, bf)].to_numpy()
+        p2 = pos_idx.loc[(d2, bf)].to_numpy()
+        ev_rows.append(
+            {
+                "embryo": "Syn01",
+                "mother": mom,
+                "daughter_1": d1,
+                "daughter_2": d2,
+                "letter_axis": ax,
+                "mother_end_frame": mef,
+                "birth_frame": bf,
+                "t_div_min": (mef + 0.5 - 1) * dt,
+                "mother_end_ap": mp[0],
+                "mother_end_lr": mp[1],
+                "mother_end_dv": mp[2],
+                "d1_birth_ap": p1[0],
+                "d1_birth_lr": p1[1],
+                "d1_birth_dv": p1[2],
+                "d2_birth_ap": p2[0],
+                "d2_birth_lr": p2[1],
+                "d2_birth_dv": p2[2],
+            }
+        )
+    events_df = pd.DataFrame(ev_rows)
+    return traj_df, cells_df, events_df
+
+
+def test_2_b1_tree_dp_recovers_all_swappable_classes_zero_error() -> None:
+    """T4 unit test #2: artificially swap l/r (ABa), a/p (ABal, MS), d/v (ABala), and P4->Z2/Z3
+    simultaneously on the true trajectory -> DP recovers exact 0.0 error and global time-consistent pi."""
+    traj_df, _, events_df = _make_synthetic_embryo_with_all_division_types()
+    anon = anonymize_embryo("Syn01", events_df, base_seed=42)
+
+    stages = [10, 20, 30, 40]  # frames 8, 15, 22, 30
+    stage_frames = {10: 8, 20: 15, 30: 22, 40: 30}
+
+    # Build true stage dicts
+    true_by_s: dict[int, dict[str, np.ndarray]] = {}
+    for s, fr in stage_frames.items():
+        sub = traj_df[traj_df["frame"] == fr]
+        true_by_s[s] = {
+            str(r.cell): np.array([r.ap, r.lr, r.dv], dtype=np.float64)
+            for r in sub.itertuples(index=False)
+        }
+
+    # Artificially swap at 4 divisions covering ALL swappable classes:
+    # lr: ABa, ap: ABal & MS, dv: ABala, and P4 -> Z2/Z3!
+    swap_mothers_true = {"ABa", "ABal", "MS", "ABala", "P4"}
+    swap_mothers_anon = {anon.true_to_anon[m] for m in swap_mothers_true}
+
+    def _corrupt_anon_key(ak: str) -> str:
+        # Walk prefixes of ak; flip the next .c0/.c1 whenever prefix is in swap_mothers_anon
+        parts = ak.split(".")
+        cur = parts[0]
+        for step in parts[1:]:
+            if cur in swap_mothers_anon:
+                step = "c1" if step == "c0" else "c0"
+            cur = f"{cur}.{step}"
+        return cur
+
+    # Build artificially swapped sample (also add arbitrary per-stage translation to verify centering!)
+    sample_by_s: dict[int, dict[str, np.ndarray]] = {}
+    for s, tdict in true_by_s.items():
+        shift = np.array([3.0 * s, -2.0 * s, 1.0 * s], dtype=np.float64)
+        sample_by_s[s] = {
+            _corrupt_anon_key(anon.true_to_anon[c]): (p + shift) for c, p in tdict.items()
+        }
+
+    # Reconstruct corrupted anon_children matching the swapped sample's tree
+    corrupted_anon_children = {}
+    for m_a, (c0, c1) in anon.anon_children.items():
+        cm = _corrupt_anon_key(m_a)
+        corrupted_anon_children[cm] = tuple(sorted((_corrupt_anon_key(c0), _corrupt_anon_key(c1))))
+
+    res = solve_b1_tree_dp(
+        sample_by_stage=sample_by_s,
+        true_by_stage=true_by_s,
+        anon_children=corrupted_anon_children,
+        true_children=anon.true_children,
+        swappable_true_mothers=anon.swappable_true_mothers,
+        anon_to_true_orig=anon.anon_to_true,
+        stages=stages,
+    )
+
+    assert res.total_sq_err_centered == pytest.approx(0.0, abs=1e-10)
+    assert res.matched_fraction == pytest.approx(1.0)
+    # Check global label consistency: each anonymous key maps to ONE unique true name across all frames
+    for s in stages:
+        for ak, pos in sample_by_s[s].items():
+            true_c = res.anon_to_true[ak]
+            assert true_c in true_by_s[s]
+
+    # Fixed-identity divisions MUST NEVER be swapped even if coordinates were swapped
+    assert res.anon_to_true["E"] == "E"
+    assert res.anon_to_true["MS"] == "MS"
+    assert res.anon_to_true["C"] == "C"
+    assert res.anon_to_true["P3"] == "P3"
+    assert res.anon_to_true["D"] == "D"
+    assert res.anon_to_true["P4"] == "P4"
+
+    # Tie-breaking test: identical daughter positions -> DP MUST choose "no swap" (0 swaps)
+    zero_sample = {s: {anon.true_to_anon[c]: np.zeros(3) for c in td} for s, td in true_by_s.items()}
+    zero_true = {s: {c: np.zeros(3) for c in td} for s, td in true_by_s.items()}
+    res_tie = solve_b1_tree_dp(
+        sample_by_stage=zero_sample,
+        true_by_stage=zero_true,
+        anon_children=anon.anon_children,
+        true_children=anon.true_children,
+        swappable_true_mothers=anon.swappable_true_mothers,
+        anon_to_true_orig=anon.anon_to_true,
+        stages=stages,
+    )
+    assert res_tie.n_swaps == 0
+    assert res_tie.anon_to_true == anon.anon_to_true
+
+
+def test_3_b1_no_leakage_keys_and_causal_stream() -> None:
+    """T4 unit test #3:
+    - B1 inputs contain ONLY §2.5 known names and c0/c1 suffixes (zero direction letters or Z2/Z3);
+    - At every moment t in CausalRevealSession, yielded event exposes zero future division times > t.
+    """
+    traj_df, cells_df, events_df = _make_synthetic_embryo_with_all_division_types()
+
+    # Check B1 training tables anonymization
+    b1_traj, b1_cells, b1_events, anon_maps = anonymize_training_tables(
+        traj_df, cells_df, events_df, base_seed=123
+    )
+    for col_vals in (
+        b1_traj["cell"].unique(),
+        b1_cells["cell"].unique(),
+        b1_events["mother"].unique(),
+        b1_events["daughter_1"].unique(),
+        b1_events["daughter_2"].unique(),
+    ):
+        for k in col_vals:
+            assert is_valid_b1_key(str(k)), f"Forbidden B1 key leaked: {k!r}"
+
+    # Direction letter columns stripped
+    assert set(b1_cells["birth_axis"].unique()) == {"anonymous"}
+    assert set(b1_events["letter_axis"].unique()).issubset({"fixed", "anonymous"})
+
+    # Check CausalRevealSession strict causality & key validity
+    eval_frames = [(10, 8, 7 * 1.39), (20, 15, 14 * 1.39), (30, 22, 21 * 1.39), (40, 30, 29 * 1.39)]
+    session = build_b1_causal_session(
+        "Syn01", traj_df, cells_df, events_df, eval_frames, anon_maps["Syn01"], frame="centered"
+    )
+    for k in session.t0_state:
+        assert is_valid_b1_key(k)
+    # No public future schedule attribute
+    assert not hasattr(session, "lineage_events")
+    assert not hasattr(session, "cell_lifespans")
+
+    prev_t = 0.0
+    for ev in session.iter_events():
+        assert ev.t_min >= prev_t - 1e-12
+        prev_t = ev.t_min
+        if isinstance(ev, CausalDivisionEvent):
+            assert is_valid_b1_key(ev.mother_key)
+            for dk in ev.daughter_keys:
+                assert is_valid_b1_key(dk)
+            # Event contains NO future timestamps beyond ev.t_min
+            for field_val in ev.__dict__.values():
+                if isinstance(field_val, (int, float)):
+                    assert field_val <= max(ev.t_min, 20)  # generation <= 20, timestamp == ev.t_min
+        elif isinstance(ev, CausalEvalQuery):
+            for ak in ev.active_keys:
+                assert is_valid_b1_key(ak)
+
+
+def test_4_basic_metrics_f1_jaccard_knn_and_heldout_spline() -> None:
+    """T4 unit test #4: hand-checked F1, Jaccard, k-NN graph exclusion rule, and held-out cubic spline."""
+    pred = {("A", "B"), ("B", "C"), ("C", "D")}
+    ref = {("A", "B"), ("B", "C"), ("A", "D"), ("D", "E")}
+    # tp=2, fp=1, fn=2 -> F1 = 4/7, Jaccard = 2/5
+    f1, jac, tp, fp, fn = contact_f1_jaccard(pred, ref)
+    assert (tp, fp, fn) == (2, 1, 2)
+    assert f1 == pytest.approx(4.0 / 7.0)
+    assert jac == pytest.approx(2.0 / 5.0)
+
+    # k-NN graph: cell "MISSING" absent from training mean coords MUST be excluded
+    train_means = {
+        "A": np.array([0.0, 0.0, 0.0]),
+        "B": np.array([1.0, 0.0, 0.0]),
+        "C": np.array([5.0, 0.0, 0.0]),
+    }
+    edges = build_training_knn_graph(train_means, ["A", "B", "C", "MISSING"], k=1)
+    assert edges == [("A", "B"), ("B", "C")]
+    assert all("MISSING" not in e for e in edges)
+
+    # Held-out frames spline: exact cubic trajectory -> spline RMSE == 0.0
+    frames = np.arange(1, 17)
+    t_vals = (frames - 1) * 1.39
+    rows = []
+    for c_idx, cell in enumerate(["C0", "C1"]):
+        for fr, t in zip(frames, t_vals):
+            ap = (c_idx + 1) * (0.01 * t**3 - 0.1 * t**2 + t)
+            lr = 0.5 * t + c_idx * 5.0
+            dv = -0.2 * t**2 + c_idx * 3.0
+            rows.append({"embryo": "E1", "cell": cell, "frame": int(fr), "t_min": float(t), "ap": ap, "lr": lr, "dv": dv})
+    traj = pd.DataFrame(rows)
+    # Perfect generator prediction on held-out frames
+    ho = traj[(traj["frame"] > 1) & (((traj["frame"] - 1) % 4) == 2)]
+    pred_df = pd.DataFrame(
+        {
+            "sample_id": 0,
+            "cell_key": ho["cell"].to_numpy(),
+            "t_min": ho["t_min"].to_numpy(),
+            "ap": ho["ap"].to_numpy(),
+            "lr": ho["lr"].to_numpy(),
+            "dv": ho["dv"].to_numpy(),
+        }
+    )
+    res = evaluate_heldout_frames(traj, frame_t0=1, pred_samples_df=pred_df, frame="fixed")
+    assert res["n_heldout_frames_evaluated"] == 4
+    assert res["spline_mean_rmse_um"] == pytest.approx(0.0, abs=1e-10)
+    assert res["generator_mean_rmse_um"] == pytest.approx(0.0, abs=1e-10)
+
+
+def test_5_p1_degenerate_model_equals_r_delta_is_zero() -> None:
+    """T4 unit test #5: when model == R, P1 Delta(e) == 0 identically."""
+    rng = np.random.default_rng(11)
+    true_d = {f"c{i}": rng.normal(size=3) for i in range(10)}
+    samples = [{f"c{i}": rng.normal(size=3) for i in range(10)} for _ in range(16)]
+    rmse_m, _ = compute_stage_rmse_sample_vs_sample(samples, true_d, frame="centered")
+    rmse_r, _ = compute_stage_rmse_sample_vs_sample(samples, true_d, frame="centered")
+    delta = (rmse_m - rmse_r) / 3.0
+    assert delta == 0.0
+
+
+def test_6_p4_delaunay_order_prevents_cross_hole_spurious_edge() -> None:
+    """T4 unit test #6: missing central nucleus separates two opposite nuclei (`L` and `R`).
+    - Correct order (Delaunay on ALL cells -> filter d_b -> restrict to V_eval): NO edge (L, R);
+    - Wrong order (drop missing cell first -> Delaunay): creates spurious cross-hole edge (L, R)!
+    """
+    # Octahedron + central nucleus M at (0,0,0) blocking L=(-2,0,0) from R=(+2,0,0)
+    pts_all = np.array(
+        [
+            [0.0, 0.0, 0.0],   # M (missing from V_eval, e.g., seg_lost)
+            [-2.0, 0.0, 0.0],  # L
+            [2.0, 0.0, 0.0],   # R
+            [0.0, 2.0, 0.0],   # A
+            [0.0, -2.0, 0.0],  # B
+            [0.0, 0.0, 2.0],   # C
+            [0.0, 0.0, -2.0],  # D
+        ],
+        dtype=np.float64,
+    )
+    names_all = ["M", "L", "R", "A", "B", "C", "D"]
+    v_eval = {"L", "R", "A", "B", "C", "D"}  # M is excluded from V_eval
+    d_b = 5.0  # > distance(L, R) = 4.0
+
+    # Correct order implemented by suite: M blocks the (L, R) edge in 3D Delaunay!
+    edges_correct = delaunay_contact_edges(pts_all, names_all, d_b=d_b, v_eval=v_eval)
+    assert ("L", "R") not in edges_correct
+
+    # Wrong order (deleting M BEFORE Delaunay): creates a cross-hole edge across the cavity!
+    # Perturb slightly along x so the L-R diagonal is strictly shortest across the octahedron
+    pts_all_2 = pts_all.copy()
+    pts_all_2[1, 0] = -1.5  # L closer to origin
+    pts_all_2[2, 0] = 1.5   # R closer to origin (L-R = 3.0 < A-B = 4.0 and C-D = 4.0)
+    edges_correct_2 = delaunay_contact_edges(pts_all_2, names_all, d_b=d_b, v_eval=v_eval)
+    edges_wrong_order = delaunay_contact_edges(pts_all_2[1:], names_all[1:], d_b=d_b, v_eval=v_eval)
+
+    assert ("L", "R") not in edges_correct_2
+    assert ("L", "R") in edges_wrong_order
+    assert edges_correct_2 != edges_wrong_order
+
+
+def test_b1_non_leakage_and_dp_on_real_sample04() -> None:
+    """Real-data verification on Sample04 (skipped in fresh clone without derived CSVs)."""
+    from pathlib import Path
+    from embryo4d.eval.constants import STAGES_MIN, select_eval_frames
+
+    traj_p = Path("data/derived/trajectories.csv")
+    if not traj_p.is_file():
+        pytest.skip("Derived M0 tables not generated yet")
+
+    traj = pd.read_csv(traj_p)
+    cells = pd.read_csv("data/derived/cells.csv")
+    events = pd.read_csv("data/derived/events.csv")
+
+    et = traj[traj["embryo"] == "Sample04"]
+    ec = cells[cells["embryo"] == "Sample04"]
+    ee = events[events["embryo"] == "Sample04"]
+    ef = select_eval_frames(et, stages=STAGES_MIN)
+    eval_frames = [(int(r.stage_min), int(r.frame), float(r.t_min)) for r in ef.itertuples(index=False)]
+
+    anon = anonymize_embryo("Sample04", ee, base_seed=20261125)
+    session = build_b1_causal_session("Sample04", et, ec, ee, eval_frames, anon, frame="centered")
+
+    prev_t = 0.0
+    for ev in session.iter_events():
+        assert ev.t_min >= prev_t - 1e-12
+        prev_t = ev.t_min
+        if isinstance(ev, CausalDivisionEvent):
+            assert is_valid_b1_key(ev.mother_key)
+            for dk in ev.daughter_keys:
+                assert is_valid_b1_key(dk)
+        elif isinstance(ev, CausalEvalQuery):
+            for ak in ev.active_keys:
+                assert is_valid_b1_key(ak)
+
+    # Verify DP on uncorrupted real Sample04 trajectory gives exact 0 error and 0 swaps
+    true_by_s = {}
+    sample_by_s = {}
+    for s, fr, _ in eval_frames:
+        sub = et[et["frame"] == fr]
+        true_by_s[s] = {
+            str(r.cell): np.array([r.ap, r.lr, r.dv], dtype=np.float64)
+            for r in sub.itertuples(index=False)
+        }
+        sample_by_s[s] = {
+            anon.true_to_anon[c]: p.copy() for c, p in true_by_s[s].items()
+        }
+    res = solve_b1_tree_dp(
+        sample_by_stage=sample_by_s,
+        true_by_stage=true_by_s,
+        anon_children=anon.anon_children,
+        true_children=anon.true_children,
+        swappable_true_mothers=anon.swappable_true_mothers,
+        anon_to_true_orig=anon.anon_to_true,
+        stages=STAGES_MIN,
+    )
+    assert res.total_sq_err_centered == pytest.approx(0.0, abs=1e-9)
+    assert res.n_swaps == 0
+    assert res.matched_fraction == pytest.approx(1.0)
