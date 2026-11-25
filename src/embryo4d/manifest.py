@@ -57,12 +57,22 @@ def get_git_info(repo_root: Path) -> dict[str, Any]:
     return info
 
 
-def hash_paths(paths: Iterable[str | Path]) -> dict[str, str]:
-    """Hash a collection of file paths, returning {str(path): sha256}."""
+def _path_label(path: Path, repo_root: Path | None = None) -> str:
+    """Return a stable, non-machine-local label for a hashed path."""
+    if repo_root is not None:
+        try:
+            return str(path.resolve().relative_to(repo_root.resolve()))
+        except ValueError:
+            pass
+    return f"external/{path.parent.name}/{path.name}"
+
+
+def hash_paths(paths: Iterable[str | Path], repo_root: Path | None = None) -> dict[str, str]:
+    """Hash paths, using repository-relative labels and stable external aliases."""
     out: dict[str, str] = {}
     for p in sorted({Path(x) for x in paths}, key=lambda x: str(x)):
         if p.is_file():
-            out[str(p)] = sha256_file(p)
+            out[_path_label(p, repo_root)] = sha256_file(p)
     return out
 
 

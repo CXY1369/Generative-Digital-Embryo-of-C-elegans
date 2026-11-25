@@ -256,46 +256,7 @@ class CausalDisappearEvent:
 CausalEvent = CausalDivisionEvent | CausalEvalQuery | CausalDisappearEvent
 
 
-class CausalRevealSession:
-    """Strictly causal B1 event stream for one test embryo.
-
-    Encapsulates all future events privately so a B1 generator can ONLY observe events at
-    non-decreasing times `t` as simulation progresses, with zero access to future `t_div_min`
-    or descendant subtree shapes.
-    """
-
-    def __init__(
-        self,
-        embryo_id: str,
-        t0_state: dict[str, np.ndarray],
-        t0_generations: dict[str, int],
-        events: list[CausalEvent],
-    ) -> None:
-        self.embryo_id = str(embryo_id)
-        self._t0_state = {str(k): np.asarray(v, dtype=np.float64).copy() for k, v in t0_state.items()}
-        self._t0_generations = {str(k): int(g) for k, g in t0_generations.items()}
-        # Store privately as immutable tuple sorted by (t_min, event_priority)
-        self.__private_events: tuple[CausalEvent, ...] = tuple(events)
-
-    @property
-    def t0_state(self) -> dict[str, np.ndarray]:
-        return {k: v.copy() for k, v in self._t0_state.items()}
-
-    @property
-    def t0_generations(self) -> dict[str, int]:
-        return dict(self._t0_generations)
-
-    def iter_events(self) -> Iterator[CausalEvent]:
-        """Yield events one at a time in strictly non-decreasing chronological order."""
-        last_t = 0.0
-        for ev in self.__private_events:
-            if ev.t_min < last_t - 1e-12:
-                raise RuntimeError(f"Non-monotonic causal event stream: {ev.t_min} < {last_t}")
-            last_t = ev.t_min
-            yield ev
-
-
-def build_b1_causal_session(
+def build_b1_causal_stream(
     embryo: str,
     embryo_traj_df: pd.DataFrame,
     embryo_cells_df: pd.DataFrame,
@@ -303,11 +264,12 @@ def build_b1_causal_session(
     eval_frames: list[tuple[int | None, int, float]],  # (stage_min_or_None, frame, t_min)
     anon_map: EmbryoAnonymization,
     frame: str = "centered",
-) -> CausalRevealSession:
-    """Construct a `CausalRevealSession` for a test embryo in B1 mode.
+) -> tuple[dict[str, np.ndarray], dict[str, int], tuple[CausalEvent, ...]]:
+    """Construct evaluator-owned B1 state and an ordered event stream.
 
     `t0_state` contains ONLY the 4 founder positions at `t_min == 0.0` (in `centered` or `fixed` frame).
-    No coordinates after `t0` are ever stored in the session.
+    The returned event tuple remains in the evaluator; it must be pushed one event at a time to
+    `BaseGenerator.start_b1(...).on_event(...)` and is never passed to a generator or handler.
     """
     t2a = anon_map.true_to_anon
 
@@ -387,9 +349,8 @@ def build_b1_causal_session(
     scheduled.sort(key=lambda item: (item[0], item[1], item[2]))
     events_only = [item[3] for item in scheduled]
 
-    return CausalRevealSession(
-        embryo_id=embryo,
-        t0_state=t0_state,
-        t0_generations=t0_gens,
-        events=events_only,
+    return (
+        {k: v.copy() for k, v in t0_state.items()},
+        dict(t0_gens),
+        tuple(events_only),
     )

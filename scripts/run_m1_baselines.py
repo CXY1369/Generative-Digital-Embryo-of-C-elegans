@@ -283,6 +283,21 @@ def main() -> None:
     l1_csv = m1_dir / "l1_same_name_diagnostic.csv"
     pd.DataFrame(l1_rows).to_csv(l1_csv, index=False)
 
+    # 6) Fixed-frame centroid error by stage (the trajectory-level secondary check)
+    centroid_rows: list[dict[str, Any]] = []
+    for generator, summary in eval_out["frames"]["fixed"]["secondary"].items():
+        for stage_min, error_um in summary["centroid_error_by_stage_mean"].items():
+            centroid_rows.append(
+                {
+                    "frame": "fixed",
+                    "generator": generator,
+                    "stage_min": int(stage_min),
+                    "centroid_error_um_mean": float(error_um),
+                }
+            )
+    centroid_csv = m1_dir / "centroid_error_fixed_by_stage.csv"
+    pd.DataFrame(centroid_rows).to_csv(centroid_csv, index=False)
+
     # Write full JSON & manifest into runs/run_m1_baselines/<ts>/
     run_dir = create_run_dir(cfg.runs_dir, "run_m1_baselines")
     payload = {
@@ -299,8 +314,8 @@ def main() -> None:
         script_name="run_m1_baselines",
         repo_root=cfg.repo_root,
         params={"seeds": DEFAULT_SEEDS, "n_power_sims": int(args.n_power_sims), "skip_power": bool(args.skip_power)},
-        input_hashes=hash_paths([traj_csv, cells_csv, events_csv, lref_csv, fate_json, *stat_paths, *tx_paths, *env_paths]),
-        output_hashes=hash_paths([rs_csv, prim_csv, p2_csv, stage_csv, p4_csv, l1_csv, out_json]),
+        input_hashes=hash_paths([traj_csv, cells_csv, events_csv, lref_csv, fate_json, *stat_paths, *tx_paths, *env_paths], repo_root=cfg.repo_root),
+        output_hashes=hash_paths([rs_csv, prim_csv, p2_csv, stage_csv, p4_csv, l1_csv, centroid_csv, out_json], repo_root=cfg.repo_root),
         git_info=git_info,
     )
 

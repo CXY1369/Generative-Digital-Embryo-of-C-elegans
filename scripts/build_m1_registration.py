@@ -15,8 +15,12 @@ import yaml
 from embryo4d.config import load_config
 from embryo4d.eval.constants import (
     DEFAULT_SEEDS,
+    M_DEFAULT,
+    M_REFERENCE_R,
     STAGES_MIN,
+    build_loocv_folds,
     build_registration_dict,
+    make_sample_seeds,
     select_eval_frames,
 )
 from embryo4d.manifest import create_run_dir, get_git_info, hash_paths, sha256_file, write_manifest
@@ -34,6 +38,18 @@ def _find_latest_baselines_json(runs_dir: Path) -> Path:
     if not candidates:
         raise FileNotFoundError(f"No m1_baselines_and_power.json found under {base_dir}")
     return candidates[0]
+
+
+def _repo_label(path: Path, repo_root: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(repo_root.resolve()))
+    except ValueError:
+        return f"external/{path.parent.name}/{path.name}"
+
+
+def _write_registration_artifact(path: Path, payload: object) -> dict[str, str]:
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    return {"path": str(path), "sha256": sha256_file(path)}
 
 
 def main() -> None:
@@ -62,6 +78,34 @@ def main() -> None:
         )
 
     derived = cfg.derived_dir
+    artifact_dir = baselines_json.parent / "registration_artifacts"
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    folds = build_loocv_folds(cfg.embryos)
+    generator_indices = {"L0": 0, "L1": 1, "L2": 2, "ancestor": 3, "R": 4, "L0_mean": 5, "L2_pooled": 6}
+    sample_seeds = {
+        generator: {
+            fold["test_embryo"]: make_sample_seeds(
+                DEFAULT_SEEDS["sampling_base"], fold["fold_id"], generator_idx,
+                M_REFERENCE_R if generator == "R" else M_DEFAULT,
+            )
+            for fold in folds
+        }
+        for generator, generator_idx in generator_indices.items()
+    }
+    artifact_payloads = {
+        "sample_seeds": sample_seeds,
+        "l1_sigmas": data["eval_results"]["l1_sigmas_by_frame"],
+        "eval_frames": select_eval_frames(pd.read_csv(derived / "trajectories.csv"), stages=STAGES_MIN).to_dict(orient="records"),
+        "power_grid": data["power_results"],
+        "p4_calibration": data["eval_results"]["p4_calibration_by_fold"],
+    }
+    artifact_refs = {
+        name: _write_registration_artifact(artifact_dir / f"{name}.json", payload)
+        for name, payload in artifact_payloads.items()
+    }
+    for ref in artifact_refs.values():
+        ref["path"] = _repo_label(artifact_dir / Path(ref["path"]).name, cfg.repo_root)
+
     traj_csv = derived / "trajectories.csv"
     traj_df = pd.read_csv(traj_csv)
     eval_frames_df = select_eval_frames(traj_df, stages=STAGES_MIN)
@@ -84,19 +128,23 @@ def main() -> None:
         rs_tables=data["rs_tables"],
         holdout_info=data["holdout_info"],
         input_file_paths=input_files,
-        l1_sigmas_by_fold=data["eval_results"]["l1_sigmas_by_frame"],
-        p4_calibration_by_fold=data["eval_results"]["p4_calibration_by_fold"],
-        power_summary=data["power_results"],
+        power_summary={
+            key: data["power_results"][key]
+            for key in ("alpha", "n_sims", "seed", "mde_intervals")
+            if key in data["power_results"]
+        },
         feasibility_checks=fc,
         seeds=DEFAULT_SEEDS,
+        artifact_refs=artifact_refs,
     )
     # Record exact commit captured before writing YAML & full provenance (including v1.0.1 recheck if applicable)
     reg_dict["code_version"] = git_info
     if "source_baselines_json" in data:
-        reg_dict["source_baselines_run"] = str(data["source_baselines_json"])
-        reg_dict["feasibility_recheck_run"] = str(baselines_json.relative_to(cfg.repo_root))
+        source_run = Path(data["source_baselines_json"])
+        reg_dict["source_baselines_run"] = _repo_label(source_run, cfg.repo_root)
+        reg_dict["feasibility_recheck_run"] = _repo_label(baselines_json, cfg.repo_root)
     else:
-        reg_dict["source_baselines_run"] = str(baselines_json.relative_to(cfg.repo_root))
+        reg_dict["source_baselines_run"] = _repo_label(baselines_json, cfg.repo_root)
     if "raw_loo_rmse_over_rs" in data["eval_results"]:
         reg_dict["stages"]["raw_loo_rmse_over_rs_centered"] = {
             int(k): float(v)
@@ -122,9 +170,9 @@ def main() -> None:
         run_dir=run_dir,
         script_name="build_m1_registration",
         repo_root=cfg.repo_root,
-        params={"baselines_json": str(baselines_json), "out_yaml": str(out_yaml)},
-        input_hashes=hash_paths([baselines_json, *input_files]),
-        output_hashes=hash_paths([out_yaml]),
+        params={"baselines_json": _repo_label(baselines_json, cfg.repo_root), "out_yaml": _repo_label(out_yaml, cfg.repo_root)},
+        input_hashes=hash_paths([baselines_json, *input_files], repo_root=cfg.repo_root),
+        output_hashes=hash_paths([out_yaml, *[artifact_dir / f"{name}.json" for name in artifact_payloads]], repo_root=cfg.repo_root),
         extra={"m1_registration_yaml_sha256": yaml_hash},
         git_info=git_info,
     )

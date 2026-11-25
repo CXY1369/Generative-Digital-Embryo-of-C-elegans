@@ -14,6 +14,7 @@ from scipy.stats import spearmanr
 
 from embryo4d.audit.envelope import envelope_out_of_bounds
 from embryo4d.eval.constants import (
+    b1_missing_penalty,
     DB_GRID_UM,
     DELAUNAY_QHULL_OPTIONS,
     P3_KNN_K,
@@ -173,6 +174,7 @@ def compute_stage_rmse_sample_vs_sample(
     frame: str = "centered",
     subset_cells: set[str] | None = None,
     center_on_all_cells: bool = True,
+    missing_penalty_r_s: float | None = None,
 ) -> tuple[float, float]:
     """Compute (sample-vs-sample mean RMSE, mean-vs-mean RMSE) for one stage.
 
@@ -183,6 +185,10 @@ def compute_stage_rmse_sample_vs_sample(
     """
     if not sample_dicts or not true_dict:
         return float("nan"), float("nan")
+
+    missing_penalty_per_cell = (
+        0.0 if missing_penalty_r_s is None else b1_missing_penalty(missing_penalty_r_s)
+    )
 
     rmses: list[float] = []
     # For mean-vs-mean: collect centered coordinates per cell across samples
@@ -210,7 +216,11 @@ def compute_stage_rmse_sample_vs_sample(
 
         y_arr = np.array([true_dict[c] - ty_c for c in eval_cells], dtype=np.float64)
         x_arr = np.array([sd[c] - px_c for c in eval_cells], dtype=np.float64)
-        rmses.append(float(np.sqrt(np.mean(np.sum((x_arr - y_arr) ** 2, axis=1)))))
+        sq_err = float(np.sum(np.sum((x_arr - y_arr) ** 2, axis=1)))
+        expected_cells = set(true_dict.keys()) if subset_cells is None else set(true_dict.keys()) & set(subset_cells)
+        n_missing = len(expected_cells - set(eval_cells))
+        denominator = len(expected_cells)
+        rmses.append(float(np.sqrt((sq_err + float(missing_penalty_per_cell) * n_missing) / denominator)))
 
         for idx, c in enumerate(eval_cells):
             cell_accum.setdefault(c, []).append(x_arr[idx])

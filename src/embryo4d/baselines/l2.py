@@ -283,6 +283,9 @@ class L2Generator(BaseGenerator):
             return v
         return self.global_vel
 
+    def start_b1(self, t0_state, t0_generations, M, seeds):
+        raise TypeError("L2Generator is a B2 generator and has no causal B1 handler")
+
     def sample(
         self,
         test_inputs: TestInputs,

@@ -8,6 +8,7 @@ from functools import lru_cache
 import numpy as np
 
 from embryo4d.eval.anonymize import FIXED_IDENTITY_DIVISIONS, T0_FOUNDERS
+from embryo4d.eval.constants import b1_missing_penalty
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,16 @@ class B1MatchResult:
     n_matched_cell_stages: int
     n_true_cell_stages: int
     matched_fraction: float
+    matched_true_cells_by_stage: dict[int, int]
+    unmatched_true_cells_by_stage: dict[int, int]
+
+    @property
+    def dynamic_programming_coverage_by_stage(self) -> dict[int, float]:
+        return {
+            s: float(self.matched_true_cells_by_stage[s] / (self.matched_true_cells_by_stage[s] + self.unmatched_true_cells_by_stage[s]))
+            if (self.matched_true_cells_by_stage[s] + self.unmatched_true_cells_by_stage[s]) > 0 else 1.0
+            for s in self.matched_true_cells_by_stage
+        }
 
 
 def _center_stage_dict(pos_by_cell: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -38,6 +49,7 @@ def solve_b1_tree_dp(
     anon_children: dict[str, tuple[str, str]],
     true_children: dict[str, tuple[str, str]],
     swappable_true_mothers: frozenset[str],
+    rs_by_stage: dict[int, float],
     anon_to_true_orig: dict[str, str] | None = None,
     stages: tuple[int, ...] | list[int] | None = None,
 ) -> B1MatchResult:
@@ -49,10 +61,17 @@ def solve_b1_tree_dp(
       - Bottom-up DP minimizing total squared error summed over all `(cell, stage)` in the subtree.
       - One swap decision per division applies permanently to all descendants and all stages.
       - Exact tie -> choose "no swap".
-      - Censored descendants contribute error only at stages where they are recorded.
+      - A true cell missing from the matched sample at stage `s` contributes
+        `4 * R_s(s)^2`; sample-only cells contribute no cost.
       - The resulting single `pi` is reused across P1, P2, P3, P4 and all secondary spatial metrics.
     """
     use_stages = sorted(true_by_stage.keys()) if stages is None else list(stages)
+    if rs_by_stage is None:
+        raise ValueError("rs_by_stage is required for B1 matching; pass the scoring-frame R_s table")
+    rs_map = {int(s): float(v) for s, v in rs_by_stage.items()}
+    missing_rs = sorted(set(int(s) for s in use_stages) - set(rs_map))
+    if missing_rs:
+        raise ValueError(f"rs_by_stage is missing evaluation stages: {missing_rs}")
     orig_map = anon_to_true_orig or {}
 
     # Center each stage once (centroid over all active cells at stage s is permutation-invariant)
@@ -72,16 +91,16 @@ def solve_b1_tree_dp(
     def _self_cost(u: str, v: str) -> tuple[float, int]:
         su = pred_per_node.get(u)
         sv = true_per_node.get(v)
-        if not su or not sv:
-            return 0.0, 0
-        common = set(su.keys()) & set(sv.keys())
-        if not common:
-            return 0.0, 0
         err = 0.0
-        for s in common:
-            d = su[s] - sv[s]
-            err += float(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
-        return err, len(common)
+        matched = 0
+        for s, true_pos in (sv or {}).items():
+            if su is not None and s in su:
+                d = su[s] - true_pos
+                err += float(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+                matched += 1
+            else:
+                err += b1_missing_penalty(rs_map[int(s)])
+        return err, matched
 
     def _ordered_true_children(u: str, v: str) -> tuple[str, str]:
         """Return `(v0, v1)` defining the 'no-swap' pairing with `(u0, u1)`.
@@ -176,6 +195,20 @@ def solve_b1_tree_dp(
         total_matched += n_r
         _reconstruct(root, root)
 
+    inverse_pi = {true_name: anon_key for anon_key, true_name in pi.items()}
+    matched_by_stage: dict[int, int] = {}
+    unmatched_by_stage: dict[int, int] = {}
+    for s in use_stages:
+        sample_keys = set(sample_by_stage.get(int(s), {}))
+        matched = sum(
+            1
+            for true_name in true_by_stage.get(int(s), {})
+            if inverse_pi.get(true_name) in sample_keys
+        )
+        total = len(true_by_stage.get(int(s), {}))
+        matched_by_stage[int(s)] = int(matched)
+        unmatched_by_stage[int(s)] = int(total - matched)
+
     frac = float(total_matched / n_true_cs) if n_true_cs > 0 else 1.0
     return B1MatchResult(
         anon_to_true=pi,
@@ -185,4 +218,6 @@ def solve_b1_tree_dp(
         n_matched_cell_stages=int(total_matched),
         n_true_cell_stages=int(n_true_cs),
         matched_fraction=frac,
+        matched_true_cells_by_stage=matched_by_stage,
+        unmatched_true_cells_by_stage=unmatched_by_stage,
     )

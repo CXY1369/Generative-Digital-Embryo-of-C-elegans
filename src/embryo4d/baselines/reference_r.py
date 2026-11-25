@@ -113,6 +113,9 @@ class ReferenceRGenerator(BaseGenerator):
                 return cmap[cur][1][-1].copy()
         return np.zeros(3, dtype=np.float64)
 
+    def start_b1(self, t0_state, t0_generations, M, seeds):
+        raise TypeError("ReferenceRGenerator is a B2 generator and has no causal B1 handler")
+
     def sample(
         self,
         test_inputs: TestInputs,

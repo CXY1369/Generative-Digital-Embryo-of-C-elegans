@@ -9,12 +9,101 @@ import pandas as pd
 
 from embryo4d.baselines.base import BaseGenerator, SAMPLE_COLUMNS, TestInputs, TrainTables
 from embryo4d.eval.anonymize import (
+    CausalEvent,
     CausalDisappearEvent,
     CausalDivisionEvent,
     CausalEvalQuery,
-    CausalRevealSession,
 )
 from embryo4d.eval.constants import L1_KNN_K
+
+
+class _L1B1Handler:
+    """Push-driven causal rollout state for all L1 samples."""
+
+    def __init__(
+        self,
+        generator: "L1Generator",
+        t0_state: dict[str, np.ndarray],
+        t0_generations: dict[str, int],
+        M: int,
+        seeds: list[int],
+    ) -> None:
+        if len(seeds) != int(M):
+            raise ValueError(f"Expected {M} seeds, got {len(seeds)}")
+        self._generator = generator
+        self._rngs = [np.random.default_rng(int(seed)) for seed in seeds]
+        self._alive: list[dict[str, tuple[np.ndarray, float, np.ndarray, np.ndarray]]] = [
+            {} for _ in range(int(M))
+        ]
+        self._t0_generations = {str(k): int(v) for k, v in t0_generations.items()}
+        self._last_t = 0.0
+        self._n_samples = int(M)
+        for m in range(int(M)):
+            for key, pos in t0_state.items():
+                rt, rd = generator._pick_interphase_traj(
+                    np.asarray(pos, dtype=np.float64),
+                    0.0,
+                    self._t0_generations.get(str(key), 2),
+                    self._rngs[m],
+                    is_t0=True,
+                )
+                self._alive[m][str(key)] = (np.asarray(pos, dtype=np.float64).copy(), 0.0, rt, rd)
+
+    def on_event(self, ev: CausalEvent) -> pd.DataFrame | None:
+        if float(ev.t_min) < self._last_t - 1e-12:
+            raise RuntimeError(f"Non-monotonic causal event stream: {ev.t_min} < {self._last_t}")
+        self._last_t = float(ev.t_min)
+
+        if isinstance(ev, CausalDivisionEvent):
+            for m in range(self._n_samples):
+                alive = self._alive[m]
+                bpos, bt, rt, rd = alive[ev.mother_key]
+                p_m = self._generator._eval_interphase_pos(bpos, bt, rt, rd, ev.t_min)
+                g_use, nbr_local, nbr_ev_idx = self._generator.query_division_neighbors_raw(
+                    p_m, ev.t_min, ev.mother_generation
+                )
+                if m == 0:
+                    self._generator.last_rollout_query_records.append(
+                        {
+                            "sample_id": m,
+                            "mother_anon_key": ev.mother_key,
+                            "mother_generation": ev.mother_generation,
+                            "pool_gen_used": g_use,
+                            "neighbor_train_event_indices": nbr_ev_idx.tolist(),
+                        }
+                    )
+                pool = self._generator.div_pools[g_use]
+                rng = self._rngs[m]
+                pick_local = int(nbr_local[int(rng.integers(0, len(nbr_local)))])
+                p_d_a = p_m + pool["delta_1"][pick_local]
+                p_d_b = p_m + pool["delta_2"][pick_local]
+                d0, d1 = ev.daughter_keys
+                if bool(rng.integers(0, 2)):
+                    p0_d, p1_d = p_d_b, p_d_a
+                else:
+                    p0_d, p1_d = p_d_a, p_d_b
+                del alive[ev.mother_key]
+                rt0, rd0 = self._generator._pick_interphase_traj(p0_d, ev.t_min, ev.daughter_generation, rng)
+                rt1, rd1 = self._generator._pick_interphase_traj(p1_d, ev.t_min, ev.daughter_generation, rng)
+                alive[d0] = (p0_d, ev.t_min, rt0, rd0)
+                alive[d1] = (p1_d, ev.t_min, rt1, rd1)
+            return None
+
+        if isinstance(ev, CausalDisappearEvent):
+            for alive in self._alive:
+                alive.pop(ev.cell_key, None)
+            return None
+
+        if isinstance(ev, CausalEvalQuery):
+            rows: list[tuple[int, str, float, float, float, float]] = []
+            for m, alive in enumerate(self._alive):
+                for key in ev.active_keys:
+                    bpos, bt, rt, rd = alive[key]
+                    pos = self._generator._eval_interphase_pos(bpos, bt, rt, rd, ev.t_min)
+                    rows.append((m, key, float(ev.t_min), float(pos[0]), float(pos[1]), float(pos[2])))
+            return pd.DataFrame(rows, columns=list(SAMPLE_COLUMNS))
+
+        raise TypeError(f"Unknown causal event type: {type(ev).__name__}")
 
 
 class L1Generator(BaseGenerator):
@@ -302,72 +391,15 @@ class L1Generator(BaseGenerator):
         nbr_ev_idx = pool["event_idx"][nbr_local]
         return g_use, nbr_local, nbr_ev_idx
 
-    def sample(
+    def start_b1(
         self,
-        test_inputs: TestInputs,
+        t0_state: dict[str, np.ndarray],
+        t0_generations: dict[str, int],
         M: int,
         seeds: list[int],
-    ) -> pd.DataFrame:
-        if not isinstance(test_inputs, CausalRevealSession):
-            raise TypeError("L1Generator requires CausalRevealSession (mode='B1')")
-        if len(seeds) != int(M):
-            raise ValueError(f"Expected {M} seeds, got {len(seeds)}")
-
-        rows: list[tuple[int, str, float, float, float, float]] = []
+    ) -> _L1B1Handler:
         self.last_rollout_query_records = []
+        return _L1B1Handler(self, t0_state, t0_generations, M, seeds)
 
-        for m in range(int(M)):
-            rng = np.random.default_rng(int(seeds[m]))
-            # Alive cell states: cell_key -> (birth_pos, birth_t, rel_t, rel_d)
-            alive: dict[str, tuple[np.ndarray, float, np.ndarray, np.ndarray]] = {}
-            t0_gens = test_inputs.t0_generations
-            for k, p0 in test_inputs.t0_state.items():
-                rt, rd = self._pick_interphase_traj(p0, 0.0, t0_gens.get(k, 2), rng, is_t0=True)
-                alive[k] = (p0.copy(), 0.0, rt, rd)
-
-            for ev in test_inputs.iter_events():
-                if isinstance(ev, CausalDivisionEvent):
-                    bpos, bt, rt, rd = alive[ev.mother_key]
-                    p_m = self._eval_interphase_pos(bpos, bt, rt, rd, ev.t_min)
-                    g_use, nbr_local, nbr_ev_idx = self.query_division_neighbors_raw(
-                        p_m, ev.t_min, ev.mother_generation
-                    )
-                    if m == 0:
-                        # Record opaque neighbor indices on sample 0 (and/or all samples) for same-name diagnostic
-                        self.last_rollout_query_records.append(
-                            {
-                                "sample_id": m,
-                                "mother_anon_key": ev.mother_key,
-                                "mother_generation": ev.mother_generation,
-                                "pool_gen_used": g_use,
-                                "neighbor_train_event_indices": nbr_ev_idx.tolist(),
-                            }
-                        )
-                    pool = self.div_pools[g_use]
-                    pick_local = int(nbr_local[int(rng.integers(0, len(nbr_local)))])
-                    p_d_a = p_m + pool["delta_1"][pick_local]
-                    p_d_b = p_m + pool["delta_2"][pick_local]
-
-                    # Daughters are indistinguishable -> randomly assign to (d0, d1)
-                    d0, d1 = ev.daughter_keys
-                    if bool(rng.integers(0, 2)):
-                        p0_d, p1_d = p_d_b, p_d_a
-                    else:
-                        p0_d, p1_d = p_d_a, p_d_b
-
-                    del alive[ev.mother_key]
-                    rt0, rd0 = self._pick_interphase_traj(p0_d, ev.t_min, ev.daughter_generation, rng)
-                    rt1, rd1 = self._pick_interphase_traj(p1_d, ev.t_min, ev.daughter_generation, rng)
-                    alive[d0] = (p0_d, ev.t_min, rt0, rd0)
-                    alive[d1] = (p1_d, ev.t_min, rt1, rd1)
-
-                elif isinstance(ev, CausalDisappearEvent):
-                    alive.pop(ev.cell_key, None)
-
-                elif isinstance(ev, CausalEvalQuery):
-                    for k in ev.active_keys:
-                        bpos, bt, rt, rd = alive[k]
-                        pos = self._eval_interphase_pos(bpos, bt, rt, rd, ev.t_min)
-                        rows.append((m, k, float(ev.t_min), float(pos[0]), float(pos[1]), float(pos[2])))
-
-        return pd.DataFrame(rows, columns=list(SAMPLE_COLUMNS))
+    def sample(self, test_inputs: TestInputs, M: int, seeds: list[int]) -> pd.DataFrame:
+        raise TypeError("L1Generator uses start_b1(...).on_event(...) for causal B1 evaluation")

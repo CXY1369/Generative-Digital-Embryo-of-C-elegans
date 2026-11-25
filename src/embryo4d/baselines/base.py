@@ -10,7 +10,6 @@ import numpy as np
 import pandas as pd
 
 from embryo4d.audit.flags import compute_embryo_last_frames, flag_division_events
-from embryo4d.eval.anonymize import CausalRevealSession
 
 SAMPLE_COLUMNS: tuple[str, ...] = ("sample_id", "cell_key", "t_min", "ap", "lr", "dv")
 
@@ -40,7 +39,7 @@ class B2TestInputs:
     cell_lifespans: dict[str, dict[str, Any]]  # cell -> {birth_t_min, div_t_min, end_t_min, founder, generation, birth_axis, mother}
 
 
-TestInputs = B2TestInputs | CausalRevealSession
+TestInputs = B2TestInputs
 
 
 class BaseGenerator(ABC):
@@ -66,6 +65,16 @@ class BaseGenerator(ABC):
         seeds: list[int],
     ) -> pd.DataFrame:
         """Generate `M` trajectories returning DataFrame with columns `sample_id, cell_key, t_min, ap, lr, dv`."""
+
+    @abstractmethod
+    def start_b1(
+        self,
+        t0_state: dict[str, np.ndarray],
+        t0_generations: dict[str, int],
+        M: int,
+        seeds: list[int],
+    ) -> Any:
+        """Start a causal B1 handler; the evaluator pushes one event at a time via `on_event`."""
 
 
 def center_trajectories_and_events(

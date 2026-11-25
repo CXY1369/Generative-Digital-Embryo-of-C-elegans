@@ -1,15 +1,20 @@
-"""T4 mandatory known-answer unit tests (#1-#6):
+"""T4 mandatory known-answer unit tests (#1-#10):
 1. Fair energy score (analytical expectation, translation increase, M=16 vs M=32 invariance, mean-collapse penalty);
 2. B1 tree DP matching (artificial swaps on a/p, l/r, d/v, and P4->Z2/Z3 -> exact 0 error, no cross-frame label switch, tie->no swap);
 3. B1 non-leakage (only §2.5 known names + c0/c1; no future t_div > t in causal stream);
 4. Basic functions (F1, Jaccard, k-NN graph excluding missing training cells, held-out spline exactness);
 5. P1 degenerate case (model == R -> Delta == 0);
-6. P4 operation order (Delaunay on ALL cells -> filter d_b -> restrict to V_eval vs wrong order delete-then-Delaunay).
+6. P4 operation order (Delaunay on ALL cells -> filter d_b -> restrict to V_eval vs wrong order delete-then-Delaunay);
+7. B1 missing-cell penalty and stage coverage;
+8. exact raw-output completeness;
+9. causal push handler has no future-event graph;
+10. fixed-frame R uses exactly the other 16 embryos with no self leakage.
 """
 
 from __future__ import annotations
 
 import math
+import inspect
 
 import numpy as np
 import pandas as pd
@@ -17,13 +22,18 @@ import pytest
 
 from embryo4d.eval.anonymize import (
     CausalDivisionEvent,
+    CausalDisappearEvent,
     CausalEvalQuery,
     anonymize_embryo,
     anonymize_training_tables,
-    build_b1_causal_session,
+    build_b1_causal_stream,
     is_valid_b1_key,
 )
 from embryo4d.eval.matching import solve_b1_tree_dp
+from embryo4d.baselines.base import build_b2_test_inputs, prepare_train_tables
+from embryo4d.baselines.reference_r import ReferenceRGenerator
+from embryo4d.eval.constants import STAGES_MIN, select_eval_frames
+from embryo4d.eval.runner import _run_b1_push_generator, _validate_sample_output_completeness, compute_p1_delta
 from embryo4d.eval.metrics import (
     build_training_knn_graph,
     compute_stage_rmse_sample_vs_sample,
@@ -260,6 +270,7 @@ def test_2_b1_tree_dp_recovers_all_swappable_classes_zero_error() -> None:
         swappable_true_mothers=anon.swappable_true_mothers,
         anon_to_true_orig=anon.anon_to_true,
         stages=stages,
+        rs_by_stage={int(s): 1.0 for s in stages},
     )
 
     assert res.total_sq_err_centered == pytest.approx(0.0, abs=1e-10)
@@ -289,6 +300,7 @@ def test_2_b1_tree_dp_recovers_all_swappable_classes_zero_error() -> None:
         swappable_true_mothers=anon.swappable_true_mothers,
         anon_to_true_orig=anon.anon_to_true,
         stages=stages,
+        rs_by_stage={int(s): 1.0 for s in stages},
     )
     assert res_tie.n_swaps == 0
     assert res_tie.anon_to_true == anon.anon_to_true
@@ -321,17 +333,14 @@ def test_3_b1_no_leakage_keys_and_causal_stream() -> None:
 
     # Check CausalRevealSession strict causality & key validity
     eval_frames = [(10, 8, 7 * 1.39), (20, 15, 14 * 1.39), (30, 22, 21 * 1.39), (40, 30, 29 * 1.39)]
-    session = build_b1_causal_session(
+    t0_state, t0_generations, events = build_b1_causal_stream(
         "Syn01", traj_df, cells_df, events_df, eval_frames, anon_maps["Syn01"], frame="centered"
     )
-    for k in session.t0_state:
+    for k in t0_state:
         assert is_valid_b1_key(k)
-    # No public future schedule attribute
-    assert not hasattr(session, "lineage_events")
-    assert not hasattr(session, "cell_lifespans")
 
     prev_t = 0.0
-    for ev in session.iter_events():
+    for ev in events:
         assert ev.t_min >= prev_t - 1e-12
         prev_t = ev.t_min
         if isinstance(ev, CausalDivisionEvent):
@@ -396,15 +405,182 @@ def test_4_basic_metrics_f1_jaccard_knn_and_heldout_spline() -> None:
     assert res["generator_mean_rmse_um"] == pytest.approx(0.0, abs=1e-10)
 
 
-def test_5_p1_degenerate_model_equals_r_delta_is_zero() -> None:
-    """T4 unit test #5: when model == R, P1 Delta(e) == 0 identically."""
-    rng = np.random.default_rng(11)
-    true_d = {f"c{i}": rng.normal(size=3) for i in range(10)}
-    samples = [{f"c{i}": rng.normal(size=3) for i in range(10)} for _ in range(16)]
-    rmse_m, _ = compute_stage_rmse_sample_vs_sample(samples, true_d, frame="centered")
-    rmse_r, _ = compute_stage_rmse_sample_vs_sample(samples, true_d, frame="centered")
-    delta = (rmse_m - rmse_r) / 3.0
-    assert delta == 0.0
+def test_5_p1_formula_hand_calculation_and_degenerate_case() -> None:
+    """T4 unit test #5: runner's two-stage, R_s-normalized P1 Delta matches hand calculation."""
+    true_by_stage = {
+        10: {"A": np.array([0.0, 0.0, 0.0]), "B": np.array([2.0, 0.0, 0.0])},
+        20: {"A": np.array([0.0, 0.0, 0.0]), "B": np.array([4.0, 0.0, 0.0])},
+    }
+    model_by_stage = {
+        10: [{"A": np.array([0.0, 0.0, 0.0]), "B": np.array([3.0, 0.0, 0.0])}],
+        20: [{"A": np.array([0.0, 0.0, 0.0]), "B": np.array([5.0, 0.0, 0.0])}],
+    }
+    reference_by_stage = {
+        10: [{"A": np.array([0.0, 0.0, 0.0]), "B": np.array([2.5, 0.0, 0.0])}],
+        20: [{"A": np.array([0.0, 0.0, 0.0]), "B": np.array([4.5, 0.0, 0.0])}],
+    }
+    model_rmse = {
+        s: compute_stage_rmse_sample_vs_sample(model_by_stage[s], true_by_stage[s], frame="fixed")[0]
+        for s in (10, 20)
+    }
+    reference_rmse = {
+        s: compute_stage_rmse_sample_vs_sample(reference_by_stage[s], true_by_stage[s], frame="fixed")[0]
+        for s in (10, 20)
+    }
+    delta = compute_p1_delta(model_rmse, reference_rmse, {10: 2.0, 20: 4.0}, {10: 2, 20: 2}, (10, 20))
+    expected_stage = np.sqrt(0.5) - np.sqrt(0.125)
+    assert delta["by_stage"] == pytest.approx({10: expected_stage / 2.0, 20: expected_stage / 4.0})
+    assert delta["macro"] == pytest.approx((expected_stage / 2.0 + expected_stage / 4.0) / 2.0)
+
+    # Retain the degenerate identity check as an additional assertion.
+    rmse_m, _ = compute_stage_rmse_sample_vs_sample(reference_by_stage[10], true_by_stage[10], frame="centered")
+    rmse_r, _ = compute_stage_rmse_sample_vs_sample(reference_by_stage[10], true_by_stage[10], frame="centered")
+    assert (rmse_m - rmse_r) == pytest.approx(0.0)
+
+
+def test_7_b1_missing_penalty_preserves_mapping_and_reports_stage_counts() -> None:
+    """T4 unit test #7: 4*R_s^2 prevents a topology-inconsistent swap and reaches RMSE."""
+    roots = ("ABa", "ABp", "EMS", "P2")
+    true_by_stage = {
+        10: {
+            **{c: np.zeros(3) for c in roots if c != "ABa"},
+            "ABal": np.array([0.0, 0.0, 0.0]),
+            "ABar": np.array([2.0, 0.0, 0.0]),
+        },
+        20: {
+            **{c: np.zeros(3) for c in roots if c != "ABa"},
+            "ABar": np.array([2.0, 0.0, 0.0]),
+            "ABala": np.array([0.0, 0.0, 0.0]),
+            "ABalp": np.array([0.0, 1.0, 0.0]),
+        },
+    }
+    sample_by_stage = {
+        10: {
+            **{c: np.zeros(3) for c in roots if c != "ABa"},
+            "ABa.c0": np.array([1.75, 0.0, 0.0]),
+            "ABa.c1": np.array([0.25, 0.0, 0.0]),
+        },
+        20: {
+            **{c: np.zeros(3) for c in roots if c != "ABa"},
+            "ABa.c1": np.array([2.0, 0.0, 0.0]),
+            "ABa.c0.c0": np.array([0.0, 0.0, 0.0]),
+            "ABa.c0.c1": np.array([0.0, 1.0, 0.0]),
+        },
+    }
+    anon_children = {
+        "ABa": ("ABa.c0", "ABa.c1"),
+        "ABa.c0": ("ABa.c0.c0", "ABa.c0.c1"),
+        "ABa.c1": ("ABa.c1.c0", "ABa.c1.c1"),
+    }
+    true_children = {"ABa": ("ABal", "ABar"), "ABal": ("ABala", "ABalp")}
+    anon_to_true = {
+        "ABa": "ABa", "ABa.c0": "ABal", "ABa.c1": "ABar",
+        "ABa.c0.c0": "ABala", "ABa.c0.c1": "ABalp",
+        "ABa.c1.c0": "ABala", "ABa.c1.c1": "ABalp",
+        "ABp": "ABp", "EMS": "EMS", "P2": "P2",
+    }
+    kwargs = dict(
+        sample_by_stage=sample_by_stage,
+        true_by_stage=true_by_stage,
+        anon_children=anon_children,
+        true_children=true_children,
+        swappable_true_mothers=frozenset({"ABa", "ABal"}),
+        anon_to_true_orig=anon_to_true,
+        stages=(10, 20),
+        rs_by_stage={10: 2.0, 20: 2.0},
+    )
+    res = solve_b1_tree_dp(**kwargs)
+    assert res.n_swaps == 0
+    assert res.matched_true_cells_by_stage == {10: 5, 20: 6}
+    assert res.unmatched_true_cells_by_stage == {10: 0, 20: 0}
+    assert res.dynamic_programming_coverage_by_stage == {10: pytest.approx(1.0), 20: pytest.approx(1.0)}
+    with pytest.raises(ValueError, match="missing evaluation stages"):
+        solve_b1_tree_dp(**{**kwargs, "rs_by_stage": {10: 2.0}})
+
+    # Deliberately remove the missing-cell penalty: the spatially preferred but topologically wrong swap wins.
+    no_penalty = solve_b1_tree_dp(**{**kwargs, "rs_by_stage": {10: 1e-9, 20: 1e-9}})
+    assert no_penalty.n_swaps > 0
+
+    rmse, _ = compute_stage_rmse_sample_vs_sample(
+        sample_dicts=[{"ABa": np.zeros(3)}],
+        true_dict={"ABa": np.zeros(3), "ABp": np.zeros(3)},
+        frame="fixed",
+        missing_penalty_r_s=2.0,
+    )
+    assert rmse == pytest.approx(np.sqrt(8.0))
+
+
+def test_8_output_completeness_rejects_missing_and_extra_cells() -> None:
+    """T4 unit test #8: raw output is checked before B1 matching."""
+    expected = {10.0: ("A", "B")}
+    good = pd.DataFrame(
+        [(0, "A", 10.0, 0.0, 0.0, 0.0), (0, "B", 10.0, 0.0, 0.0, 0.0)],
+        columns=["sample_id", "cell_key", "t_min", "ap", "lr", "dv"],
+    )
+    _validate_sample_output_completeness(good, expected, generator="dummy", embryo="E", frame="centered", mode="B2")
+    for cells in (("A",), ("A", "B", "C")):
+        bad = pd.DataFrame(
+            [(0, c, 10.0, 0.0, 0.0, 0.0) for c in cells],
+            columns=list(good.columns),
+        )
+        with pytest.raises(ValueError, match="generator=dummy.*embryo=E.*missing=.*extra="):
+            _validate_sample_output_completeness(
+                bad, expected, generator="dummy", embryo="E", frame="centered", mode="B2"
+            )
+
+
+def test_9_causal_push_has_no_future_event_graph() -> None:
+    """T4 unit test #9: a probe cannot discover future test events through handler state."""
+    traj_df, cells_df, events_df = _make_synthetic_embryo_with_all_division_types()
+    t0_state, t0_generations, events = build_b1_causal_stream(
+        "Syn01", traj_df, cells_df, events_df,
+        [(10, 8, 7 * 1.39), (20, 15, 14 * 1.39), (30, 22, 21 * 1.39), (40, 30, 29 * 1.39)],
+        anonymize_embryo("Syn01", events_df, base_seed=123), frame="centered"
+    )
+
+    probe_events = tuple(events) + (
+        CausalDisappearEvent(t_min=max(ev.t_min for ev in events) + 1.0, cell_key=next(iter(t0_state))),
+    )
+
+    class ProbeHandler:
+        def __init__(self, *args):
+            self.received_args = args
+
+        def on_event(self, ev):
+            def walk(obj, seen):
+                oid = id(obj)
+                if oid in seen:
+                    return []
+                seen.add(oid)
+                found = []
+                if isinstance(obj, (CausalDivisionEvent, CausalDisappearEvent, CausalEvalQuery)):
+                    found.append(obj)
+                if isinstance(obj, dict):
+                    vals = list(obj.keys()) + list(obj.values())
+                elif isinstance(obj, (list, tuple, set, frozenset)):
+                    vals = list(obj)
+                elif inspect.isfunction(obj) and obj.__closure__:
+                    vals = [cell.cell_contents for cell in obj.__closure__]
+                elif inspect.isgenerator(obj) and obj.gi_frame is not None:
+                    vals = list(obj.gi_frame.f_locals.values())
+                elif hasattr(obj, "__dict__"):
+                    vals = list(vars(obj).values())
+                else:
+                    vals = []
+                for value in vals:
+                    found.extend(walk(value, seen))
+                return found
+
+            future = [other for other in walk(self, set()) if other is not ev and other.t_min > ev.t_min]
+            assert not future
+            return None
+
+    class ProbeGenerator:
+        def start_b1(self, *args):
+            return ProbeHandler(*args)
+
+    result = _run_b1_push_generator(ProbeGenerator(), t0_state, t0_generations, probe_events, 1, [1])
+    assert result.empty
 
 
 def test_6_p4_delaunay_order_prevents_cross_hole_spurious_edge() -> None:
@@ -466,10 +642,10 @@ def test_b1_non_leakage_and_dp_on_real_sample04() -> None:
     eval_frames = [(int(r.stage_min), int(r.frame), float(r.t_min)) for r in ef.itertuples(index=False)]
 
     anon = anonymize_embryo("Sample04", ee, base_seed=20261125)
-    session = build_b1_causal_session("Sample04", et, ec, ee, eval_frames, anon, frame="centered")
+    _, _, events = build_b1_causal_stream("Sample04", et, ec, ee, eval_frames, anon, frame="centered")
 
     prev_t = 0.0
-    for ev in session.iter_events():
+    for ev in events:
         assert ev.t_min >= prev_t - 1e-12
         prev_t = ev.t_min
         if isinstance(ev, CausalDivisionEvent):
@@ -500,7 +676,45 @@ def test_b1_non_leakage_and_dp_on_real_sample04() -> None:
         swappable_true_mothers=anon.swappable_true_mothers,
         anon_to_true_orig=anon.anon_to_true,
         stages=STAGES_MIN,
+        rs_by_stage={int(s): 1.0 for s in STAGES_MIN},
     )
     assert res.total_sq_err_centered == pytest.approx(0.0, abs=1e-9)
     assert res.n_swaps == 0
     assert res.matched_fraction == pytest.approx(1.0)
+
+
+def test_10_reference_r_fixed_frame_exact_other_16_no_self_leakage() -> None:
+    """T4 unit test #10: fixed-frame R is fitted on exactly the other 16 embryos."""
+    from pathlib import Path
+
+    traj_p = Path("data/derived/trajectories.csv")
+    if not traj_p.is_file():
+        pytest.skip("Derived M0 tables not generated yet")
+
+    traj = pd.read_csv(traj_p)
+    cells = pd.read_csv("data/derived/cells.csv")
+    events = pd.read_csv("data/derived/events.csv")
+    embryos = sorted(traj["embryo"].astype(str).unique())
+    test_embryo = "Sample04"
+    assert len(embryos) == 17
+
+    train_embryos = [e for e in embryos if e != test_embryo]
+    train = prepare_train_tables(traj, cells, events, train_embryos, frame="fixed", mode="B2")
+    generator = ReferenceRGenerator()
+    generator.fit(train, {}, mode="B2", frame="fixed")
+
+    assert generator.train_embryos == train_embryos
+    assert len(generator.train_embryos) == 16
+    assert test_embryo not in generator.train_embryos
+    assert set(generator.source_trajs) == set(train_embryos)
+
+    test_traj = traj[traj["embryo"] == test_embryo]
+    test_cells = cells[cells["embryo"] == test_embryo]
+    test_events = events[events["embryo"] == test_embryo]
+    eval_frames = select_eval_frames(test_traj, stages=STAGES_MIN)
+    eval_schedule = [(int(r.stage_min), int(r.frame), float(r.t_min)) for r in eval_frames.itertuples(index=False)]
+    test_inputs = build_b2_test_inputs(test_embryo, test_traj, test_cells, test_events, eval_schedule, frame="fixed")
+    samples = generator.sample(test_inputs, M=16, seeds=list(range(16)))
+    assert sorted(samples["sample_id"].unique().tolist()) == list(range(16))
+    expected_rows_per_sample = sum(len(active) for _, _, _, active in test_inputs.eval_schedule)
+    assert all(len(g) == expected_rows_per_sample for _, g in samples.groupby("sample_id"))

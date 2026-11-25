@@ -291,6 +291,9 @@ class L0Generator(BaseGenerator):
             return mu.copy()
         return mu + chol @ z
 
+    def start_b1(self, t0_state, t0_generations, M, seeds):
+        raise TypeError("L0Generator is a B2 generator and has no causal B1 handler")
+
     def sample(
         self,
         test_inputs: TestInputs,

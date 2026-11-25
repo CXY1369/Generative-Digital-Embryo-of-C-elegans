@@ -26,7 +26,7 @@ from embryo4d.baselines.reference_r import ReferenceRGenerator
 from embryo4d.eval.anonymize import (
     anonymize_embryo,
     anonymize_training_tables,
-    build_b1_causal_session,
+    build_b1_causal_stream,
 )
 from embryo4d.audit.flags import flag_division_events
 
@@ -236,10 +236,14 @@ def test_all_six_generators_conform_to_interface() -> None:
     b1_e = flag_division_events(b1_e, train_b2.last_frames, last_n_frames=2)
     train_b1 = prepare_train_tables(b1_t, b1_c, b1_e, train_embs, frame="fixed", mode="B1")
     anon_test = anonymize_embryo(test_emb, ee, base_seed=99)
-    b1_test = build_b1_causal_session(test_emb, et, ec, ee, eval_frames, anon_test, frame="centered")
+    b1_t0_state, b1_t0_generations, b1_events = build_b1_causal_stream(
+        test_emb, et, ec, ee, eval_frames, anon_test, frame="centered"
+    )
     gen_l1 = L1Generator(k=4)
     gen_l1.fit(train_b1, {}, mode="B1", frame="centered")
-    out_l1 = gen_l1.sample(b1_test, M=4, seeds=[21, 22, 23, 24])
+    handler = gen_l1.start_b1(b1_t0_state, b1_t0_generations, M=4, seeds=[21, 22, 23, 24])
+    out_parts = [out for ev in b1_events if (out := handler.on_event(ev)) is not None]
+    out_l1 = pd.concat(out_parts, ignore_index=True)
     assert list(out_l1.columns) == list(SAMPLE_COLUMNS)
     assert not out_l1[["ap", "lr", "dv"]].isna().any().any()
 

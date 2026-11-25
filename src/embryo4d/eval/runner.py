@@ -26,12 +26,14 @@ from embryo4d.baselines.l1 import L1Generator
 from embryo4d.baselines.l2 import L2Generator
 from embryo4d.baselines.reference_r import ReferenceRGenerator
 from embryo4d.eval.anonymize import (
+    CausalEvalQuery,
     EmbryoAnonymization,
     anonymize_embryo,
     anonymize_training_tables,
-    build_b1_causal_session,
+    build_b1_causal_stream,
 )
 from embryo4d.eval.constants import (
+    B1_COVERAGE_THRESHOLD,
     CONTACT_THRESHOLD_PRIMARY_UM2,
     CONTACT_THRESHOLD_SENSITIVITY_UM2,
     DEFAULT_SEEDS,
@@ -153,11 +155,90 @@ def _samples_df_to_stage_dicts(
     return out
 
 
+def _validate_sample_output_completeness(
+    samples_df: pd.DataFrame,
+    expected_by_time: dict[float, tuple[str, ...] | set[str]],
+    *,
+    generator: str,
+    embryo: str,
+    frame: str,
+    mode: str,
+    n_samples: int | None = None,
+) -> None:
+    """Reject raw generator output whose per-sample cell set is not exactly the expected set."""
+    expected = {round(float(t), 6): set(map(str, cells)) for t, cells in expected_by_time.items()}
+    sample_ids = set(range(int(n_samples))) if n_samples is not None else set()
+    if not samples_df.empty:
+        sample_ids.update(samples_df["sample_id"].astype(int).unique().tolist())
+    if not sample_ids and n_samples is None:
+        sample_ids = {0}
+
+    grouped: dict[tuple[int, float], list[str]] = {}
+    if not samples_df.empty:
+        for (sample_id, t_min), grp in samples_df.groupby(["sample_id", "t_min"], sort=False):
+            grouped[(int(sample_id), round(float(t_min), 6))] = grp["cell_key"].astype(str).tolist()
+
+    observed_times = {t for _, t in grouped}
+    unknown_times = sorted(observed_times - set(expected))
+    if unknown_times:
+        raise ValueError(
+            f"Output completeness violation: generator={generator}, embryo={embryo}, mode={mode}, "
+            f"frame={frame}, sample=all, time={unknown_times}, missing=[], extra=[unexpected_time]"
+        )
+
+    for sample_id in sorted(sample_ids):
+        for t_min, expected_cells in sorted(expected.items()):
+            observed = grouped.get((int(sample_id), t_min), [])
+            observed_set = set(observed)
+            missing = sorted(expected_cells - observed_set)
+            extra = sorted(observed_set - expected_cells)
+            if len(observed) != len(observed_set):
+                extra.append("<duplicate_cell>")
+            if missing or extra:
+                raise ValueError(
+                    f"Output completeness violation: generator={generator}, embryo={embryo}, mode={mode}, "
+                    f"frame={frame}, sample={sample_id}, time={t_min:g}, missing={missing}, extra={extra}"
+                )
+
+
+def _expected_b2_output_times(test_inputs: B2TestInputs) -> dict[float, tuple[str, ...]]:
+    return {float(t_min): tuple(active_cells) for _, _, t_min, active_cells in test_inputs.eval_schedule}
+
+
+def _expected_b1_output_times(events: tuple[Any, ...]) -> dict[float, tuple[str, ...]]:
+    return {
+        float(ev.t_min): tuple(ev.active_keys)
+        for ev in events
+        if isinstance(ev, CausalEvalQuery)
+    }
+
+
+def _run_b1_push_generator(
+    generator: BaseGenerator,
+    t0_state: dict[str, np.ndarray],
+    t0_generations: dict[str, int],
+    events: tuple[Any, ...],
+    M: int,
+    seeds: list[int],
+) -> pd.DataFrame:
+    """Run a causal generator while keeping the complete event stream evaluator-side."""
+    handler = generator.start_b1(t0_state, t0_generations, M, seeds)
+    outputs: list[pd.DataFrame] = []
+    for ev in events:
+        out = handler.on_event(ev)
+        if out is not None:
+            outputs.append(out)
+    if not outputs:
+        return pd.DataFrame(columns=["sample_id", "cell_key", "t_min", "ap", "lr", "dv"])
+    return pd.concat(outputs, ignore_index=True)
+
+
 def _apply_b1_matching_to_samples(
     raw_stage_dicts: dict[int, list[dict[str, np.ndarray]]],
     true_by_stage: dict[int, dict[str, np.ndarray]],
     anon_map: EmbryoAnonymization,
     stages: tuple[int, ...] = STAGES_MIN,
+    rs_by_stage: dict[int, float] | None = None,
 ) -> tuple[dict[int, list[dict[str, np.ndarray]]], list[B1MatchResult]]:
     """Run bottom-up tree DP ONCE per sample (centered frame across S) and remap all stages with that single pi."""
     n_samples = len(raw_stage_dicts[stages[0]])
@@ -174,6 +255,7 @@ def _apply_b1_matching_to_samples(
             swappable_true_mothers=anon_map.swappable_true_mothers,
             anon_to_true_orig=anon_map.anon_to_true,
             stages=stages,
+            rs_by_stage=rs_by_stage,
         )
         match_results.append(res)
         pi = res.anon_to_true
@@ -248,11 +330,31 @@ def _evaluate_single_step_division_axes(
 
     if mode == "B1":
         assert anon_map is not None
-        session = build_b1_causal_session(test_emb, et, ec, ee, eval_frames, anon_map, frame=frame)
-        pred_df = generator.sample(session, M=M, seeds=seeds)
+        t0_state, t0_generations, events = build_b1_causal_stream(
+            test_emb, et, ec, ee, eval_frames, anon_map, frame=frame
+        )
+        pred_df = _run_b1_push_generator(generator, t0_state, t0_generations, events, M, seeds)
+        _validate_sample_output_completeness(
+            pred_df,
+            _expected_b1_output_times(events),
+            generator=generator.name,
+            embryo=test_emb,
+            frame=frame,
+            mode=mode,
+            n_samples=M,
+        )
     else:
         b2_in = build_b2_test_inputs(test_emb, et, ec, ee, eval_frames, frame=frame)
         pred_df = generator.sample(b2_in, M=M, seeds=seeds)
+        _validate_sample_output_completeness(
+            pred_df,
+            _expected_b2_output_times(b2_in),
+            generator=generator.name,
+            embryo=test_emb,
+            frame=frame,
+            mode=mode,
+            n_samples=M,
+        )
 
     # Index generated positions by (round(t_min, 6), sample_id) -> {cell_key: xyz}
     by_t_m: dict[tuple[float, int], dict[str, np.ndarray]] = {}
@@ -323,6 +425,28 @@ def _safe_nanmean(d_vals: dict[Any, float]) -> float:
     return float(np.mean(arr)) if arr else float("nan")
 
 
+def compute_p1_delta(
+    sample_rmse_by_stage: dict[int, float],
+    reference_rmse_by_stage: dict[int, float],
+    rs_by_stage: dict[int, float],
+    n_cells_by_stage: dict[int, int],
+    stages: tuple[int, ...] = STAGES_MIN,
+) -> dict[str, Any]:
+    """Compute P1's normalized per-stage excess and its time/stage aggregates."""
+    stage_set = set(int(s) for s in stages)
+    available = set(sample_rmse_by_stage) & set(reference_rmse_by_stage) & set(rs_by_stage)
+    missing = sorted(stage_set - available)
+    if missing:
+        raise ValueError(f"P1 delta inputs are missing evaluation stages: {missing}")
+    delta_by_stage = {
+        int(s): (float(sample_rmse_by_stage[int(s)]) - float(reference_rmse_by_stage[int(s)]))
+        / float(rs_by_stage[int(s)])
+        for s in stages
+    }
+    aggregate = aggregate_across_stages(delta_by_stage, n_cells_by_stage, stages)
+    return {"by_stage": delta_by_stage, **aggregate}
+
+
 def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
     """Execute one independent `(frame, fold)` evaluation unit and return deterministic fold results."""
     frame, fold = task
@@ -388,7 +512,7 @@ def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
     )
     b2_test = build_b2_test_inputs(test_e, et, ec, ee, eval_frames_list, frame=frame)
 
-    # Prepare B1 anonymized training tables & causal reveal test session
+    # Prepare B1 anonymized training tables & evaluator-owned causal reveal stream
     b1_traj, b1_cells, b1_events, _ = anonymize_training_tables(
         train_b2.trajectories,
         train_b2.cells,
@@ -411,7 +535,7 @@ def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
             f"B1 event alignment mismatch: {len(true_train_mothers_parallel)} vs {len(train_b1.events)}"
         )
     train_b1.frame = frame
-    b1_test = build_b1_causal_session(
+    b1_t0_state, b1_t0_generations, b1_events = build_b1_causal_stream(
         test_e, et, ec, ee, eval_frames_list, test_anon_maps[test_e], frame=frame
     )
 
@@ -424,6 +548,10 @@ def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
     gen_r.fit(train_b2, reg, mode="B2", frame=frame)
     seeds_r = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["R"], M_REFERENCE_R)
     df_r = gen_r.sample(b2_test, M=M_REFERENCE_R, seeds=seeds_r)
+    _validate_sample_output_completeness(
+        df_r, _expected_b2_output_times(b2_test), generator="R", embryo=test_e,
+        frame=frame, mode="B2", n_samples=M_REFERENCE_R
+    )
     samples_by_gen["R"] = _samples_df_to_stage_dicts(df_r, t_to_stage, M_REFERENCE_R)
     fitted_gens["R"] = gen_r
 
@@ -432,6 +560,10 @@ def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
     gen_l0.fit(train_b2, reg, mode="B2", frame=frame)
     seeds_l0 = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["L0"], M_DEFAULT)
     df_l0 = gen_l0.sample(b2_test, M=M_DEFAULT, seeds=seeds_l0)
+    _validate_sample_output_completeness(
+        df_l0, _expected_b2_output_times(b2_test), generator="L0", embryo=test_e,
+        frame=frame, mode="B2", n_samples=M_DEFAULT
+    )
     samples_by_gen["L0"] = _samples_df_to_stage_dicts(df_l0, t_to_stage, M_DEFAULT)
     fitted_gens["L0"] = gen_l0
 
@@ -440,6 +572,10 @@ def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
     gen_l0m.fit(train_b2, reg, mode="B2", frame=frame)
     seeds_l0m = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["L0_mean"], M_DEFAULT)
     df_l0m = gen_l0m.sample(b2_test, M=M_DEFAULT, seeds=seeds_l0m)
+    _validate_sample_output_completeness(
+        df_l0m, _expected_b2_output_times(b2_test), generator="L0_mean", embryo=test_e,
+        frame=frame, mode="B2", n_samples=M_DEFAULT
+    )
     samples_by_gen["L0_mean"] = _samples_df_to_stage_dicts(df_l0m, t_to_stage, M_DEFAULT)
     fitted_gens["L0_mean"] = gen_l0m
 
@@ -448,10 +584,16 @@ def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
     gen_l1.fit(train_b1, reg, mode="B1", frame=frame)
     l1_sigmas_fold = gen_l1.get_registered_sigmas()
     seeds_l1 = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["L1"], M_DEFAULT)
-    df_l1 = gen_l1.sample(b1_test, M=M_DEFAULT, seeds=seeds_l1)
+    df_l1 = _run_b1_push_generator(
+        gen_l1, b1_t0_state, b1_t0_generations, b1_events, M_DEFAULT, seeds_l1
+    )
+    _validate_sample_output_completeness(
+        df_l1, _expected_b1_output_times(b1_events), generator="L1", embryo=test_e,
+        frame=frame, mode="B1", n_samples=M_DEFAULT
+    )
     raw_l1 = _samples_df_to_stage_dicts(df_l1, t_to_stage, M_DEFAULT)
     mapped_l1, match_l1 = _apply_b1_matching_to_samples(
-        raw_l1, true_by_s, test_anon_maps[test_e], stages=stages
+        raw_l1, true_by_s, test_anon_maps[test_e], stages=stages, rs_by_stage=rs_map
     )
     samples_by_gen["L1"] = mapped_l1
     b1_match_meta["L1"] = match_l1
@@ -484,15 +626,23 @@ def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
     gen_l2.fit(train_b2, reg, mode="B2", frame=frame)
     seeds_l2 = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["L2"], M_DEFAULT)
     df_l2 = gen_l2.sample(b2_test, M=M_DEFAULT, seeds=seeds_l2)
+    _validate_sample_output_completeness(
+        df_l2, _expected_b2_output_times(b2_test), generator="L2", embryo=test_e,
+        frame=frame, mode="B2", n_samples=M_DEFAULT
+    )
     samples_by_gen["L2"] = _samples_df_to_stage_dicts(df_l2, t_to_stage, M_DEFAULT)
     fitted_gens["L2"] = gen_l2
 
     t2a_test = test_anon_maps[test_e].true_to_anon
     df_l2_anon = df_l2.copy()
     df_l2_anon["cell_key"] = df_l2_anon["cell_key"].map(t2a_test)
+    _validate_sample_output_completeness(
+        df_l2_anon, _expected_b1_output_times(b1_events), generator="L2_B1", embryo=test_e,
+        frame=frame, mode="B1", n_samples=M_DEFAULT
+    )
     raw_l2_b1 = _samples_df_to_stage_dicts(df_l2_anon, t_to_stage, M_DEFAULT)
     mapped_l2_b1, match_l2_b1 = _apply_b1_matching_to_samples(
-        raw_l2_b1, true_by_s, test_anon_maps[test_e], stages=stages
+        raw_l2_b1, true_by_s, test_anon_maps[test_e], stages=stages, rs_by_stage=rs_map
     )
     samples_by_gen["L2_B1"] = mapped_l2_b1
     b1_match_meta["L2_B1"] = match_l2_b1
@@ -508,6 +658,7 @@ def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
         p3_loc_s: dict[int, float] = {}
         p3_full_s: dict[int, float] = {}
         p3_pair_s: dict[int, float] = {}
+        p3_coverage_s: dict[int, float] = {}
         p4_f1_by_thr: dict[str, dict[int, float]] = {f"{t:.1f}": {} for t in p4_thresholds}
         p4_jac_by_thr: dict[str, dict[int, float]] = {f"{t:.1f}": {} for t in p4_thresholds}
 
@@ -527,9 +678,19 @@ def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
             td = true_by_s[s_i]
             rs_val = float(rs_map[s_i])
 
-            rmse_val, mvm_val = compute_stage_rmse_sample_vs_sample(sd_list, td, frame=frame)
+            rmse_val, mvm_val = compute_stage_rmse_sample_vs_sample(
+                sd_list,
+                td,
+                frame=frame,
+                missing_penalty_r_s=rs_val if g_name in b1_match_meta else None,
+            )
             rmse_s[s_i] = rmse_val
             mvm_s[s_i] = mvm_val
+
+            common_p3 = set(td.keys())
+            for sd in sd_list:
+                common_p3 &= set(sd.keys())
+            p3_coverage_s[s_i] = float(len(common_p3) / len(td)) if td else 1.0
 
             p3_loc_s[s_i] = compute_local_knn_p3_stage(sd_list, td, p3_knn_edges_by_s[s_i], rs_val)
             p3_full_s[s_i] = compute_full_vector_p3_stage(sd_list, td, rs_val, frame=frame)
@@ -652,10 +813,23 @@ def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
         }
         if g_name in b1_match_meta:
             mrs = b1_match_meta[g_name]
+            dp_cov_by_stage = {
+                int(s): float(np.mean([mr.dynamic_programming_coverage_by_stage[int(s)] for mr in mrs]))
+                for s in stages
+            }
+            dp_cov_all = float(np.mean(list(dp_cov_by_stage.values())))
+            p3_cov_all = float(np.mean(list(p3_coverage_s.values())))
             rec_out["b1_matching"] = {
                 "mean_n_swaps": float(np.mean([x.n_swaps for x in mrs])),
                 "mean_matched_fraction": float(np.mean([x.matched_fraction for x in mrs])),
                 "min_matched_fraction": float(np.min([x.matched_fraction for x in mrs])),
+                "dynamic_programming_coverage_by_stage": dp_cov_by_stage,
+                "dynamic_programming_coverage_all": dp_cov_all,
+                "p3_coverage_by_stage": p3_coverage_s,
+                "p3_coverage_all": p3_cov_all,
+                "coverage_below_0p95": bool(
+                    dp_cov_all < B1_COVERAGE_THRESHOLD or p3_cov_all < B1_COVERAGE_THRESHOLD
+                ),
             }
         if do_sec:
             rec_out["secondary"] = {
@@ -681,12 +855,20 @@ def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
     gen_anc.fit(train_b2_ho, reg, mode="B2", frame=frame)
     seeds_anc = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["ancestor"], M_DEFAULT)
     df_anc = gen_anc.sample(b2_test, M=M_DEFAULT, seeds=seeds_anc)
+    _validate_sample_output_completeness(
+        df_anc, _expected_b2_output_times(b2_test), generator="ancestor", embryo=test_e,
+        frame=frame, mode="B2", n_samples=M_DEFAULT
+    )
     samples_anc = _samples_df_to_stage_dicts(df_anc, t_to_stage, M_DEFAULT)
 
     gen_l2_ho = L2Generator()
     gen_l2_ho.fit(train_b2_ho, reg, mode="B2", frame=frame)
     seeds_l2_ho = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["L2_pooled"], M_DEFAULT)
     df_l2_ho = gen_l2_ho.sample(b2_test, M=M_DEFAULT, seeds=seeds_l2_ho)
+    _validate_sample_output_completeness(
+        df_l2_ho, _expected_b2_output_times(b2_test), generator="L2_pooled", embryo=test_e,
+        frame=frame, mode="B2", n_samples=M_DEFAULT
+    )
     samples_l2_ho = _samples_df_to_stage_dicts(df_l2_ho, t_to_stage, M_DEFAULT)
 
     p2_samples_map = {"R": samples_by_gen["R"], "ancestor": samples_anc, "L2_pooled": samples_l2_ho}
@@ -1193,12 +1375,12 @@ def evaluate_all_baselines_m1(
                 rec_r = per_gen_emb["R"][e]
                 rec_l0 = per_gen_emb["L0"][e]
                 nc = rec["n_cells_by_stage"]
-                ex_r = {s: (rec["rmse_by_stage"][s] - rec_r["rmse_by_stage"][s]) / float(rs_map[s]) for s in stages}
-                ex_l0 = {s: (rec["rmse_by_stage"][s] - rec_l0["rmse_by_stage"][s]) / float(rs_map[s]) for s in stages}
-                agg_r = aggregate_across_stages(ex_r, nc, stages)
-                delta_r_by_emb[e] = agg_r["macro"]
-                delta_r_agg_by_emb[e] = agg_r
-                delta_l0_by_emb[e] = aggregate_across_stages(ex_l0, nc, stages)["macro"]
+                delta_r = compute_p1_delta(rec["rmse_by_stage"], rec_r["rmse_by_stage"], rs_map, nc, stages)
+                delta_l0 = compute_p1_delta(rec["rmse_by_stage"], rec_l0["rmse_by_stage"], rs_map, nc, stages)
+                ex_r = delta_r["by_stage"]
+                delta_r_by_emb[e] = delta_r["macro"]
+                delta_r_agg_by_emb[e] = delta_r
+                delta_l0_by_emb[e] = delta_l0["macro"]
                 mvm_norm_by_emb[e] = float(np.mean(list(rec["mvm_rmse_norm_by_stage"].values())))
                 for s in stages:
                     stage_excess_vs_r[int(s)].append(ex_r[int(s)])
@@ -1322,16 +1504,45 @@ def evaluate_all_baselines_m1(
                         "centroid_error_um_macro",
                     )
                 }
+                sec_out["centroid_error_by_stage_mean"] = (
+                    {
+                        int(s): float(np.mean([x["centroid_error_by_stage"][int(s)] for x in sec_list]))
+                        for s in stages
+                    }
+                    if frame == "fixed"
+                    else {}
+                )
                 if frame == "centered" and g_name in ("R", "L0", "L1", "L2"):
                     da_all = [x["division_axis"]["mean_angle_deg"] for x in sec_list if x["division_axis"]]
                     da_obl = [x["division_axis"]["oblique_mean_angle_deg"] for x in sec_list if x["division_axis"]]
                     sec_out["division_axis_mean_deg_ci"] = embryo_bootstrap_ci(da_all, seed=used_seeds["bootstrap"]).to_dict()
                     sec_out["division_axis_oblique_deg_ci"] = embryo_bootstrap_ci(da_obl, seed=used_seeds["bootstrap"]).to_dict()
                 if "b1_matching" in per_gen_emb[g_name][eval_embryos[0]]:
+                    b1_records = [per_gen_emb[g_name][e]["b1_matching"] for e in eval_embryos]
+                    dp_cov_by_stage = {
+                        int(s): float(np.mean([rec["dynamic_programming_coverage_by_stage"][int(s)] for rec in b1_records]))
+                        for s in stages
+                    }
+                    p3_cov_by_stage = {
+                        int(s): float(np.mean([rec["p3_coverage_by_stage"][int(s)] for rec in b1_records]))
+                        for s in stages
+                    }
+                    dp_cov_all = float(np.mean([rec["dynamic_programming_coverage_all"] for rec in b1_records]))
+                    p3_cov_all = float(np.mean([rec["p3_coverage_all"] for rec in b1_records]))
                     sec_out["b1_matching_summary"] = {
-                        "mean_n_swaps": float(np.mean([per_gen_emb[g_name][e]["b1_matching"]["mean_n_swaps"] for e in eval_embryos])),
-                        "mean_matched_fraction": float(np.mean([per_gen_emb[g_name][e]["b1_matching"]["mean_matched_fraction"] for e in eval_embryos])),
-                        "min_matched_fraction": float(np.min([per_gen_emb[g_name][e]["b1_matching"]["min_matched_fraction"] for e in eval_embryos])),
+                        "mean_n_swaps": float(np.mean([rec["mean_n_swaps"] for rec in b1_records])),
+                        "mean_matched_fraction": float(np.mean([rec["mean_matched_fraction"] for rec in b1_records])),
+                        "min_matched_fraction": float(np.min([rec["min_matched_fraction"] for rec in b1_records])),
+                        "dynamic_programming_coverage_all": dp_cov_all,
+                        "dynamic_programming_coverage_by_stage": dp_cov_by_stage,
+                        "dynamic_programming_coverage_min_stage": float(min(dp_cov_by_stage.values())),
+                        "p3_coverage_all": p3_cov_all,
+                        "p3_coverage_by_stage": p3_cov_by_stage,
+                        "p3_coverage_min_stage": float(min(p3_cov_by_stage.values())),
+                        "coverage_below_0p95": bool(
+                            dp_cov_all < B1_COVERAGE_THRESHOLD
+                            or p3_cov_all < B1_COVERAGE_THRESHOLD
+                        ),
                     }
                 secondary_summary[g_name] = sec_out
 
@@ -1446,6 +1657,10 @@ def evaluate_all_baselines_m1(
         gen_s.fit(train_ho_b2, reg, mode="B2", frame="centered")
         seeds_s = make_sample_seeds(used_seeds["sampling_base"], 0, gen_seed_idx[name_s], m_s)
         df_pred_ho = gen_s.sample(b2_ho_test, M=m_s, seeds=seeds_s)
+        _validate_sample_output_completeness(
+            df_pred_ho, _expected_b2_output_times(b2_ho_test), generator=name_s, embryo=smoke_emb,
+            frame="centered", mode="B2", n_samples=m_s
+        )
         ho_smoke[name_s] = evaluate_heldout_frames(et_smoke, smoke_t0, df_pred_ho, frame="centered")
 
     # --- Real nuclei reference for overlap rate & envelope OOB rate ---

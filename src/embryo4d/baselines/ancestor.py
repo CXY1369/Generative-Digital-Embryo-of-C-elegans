@@ -170,6 +170,9 @@ class AncestorExtrapolationGenerator(BaseGenerator):
     def _get_res_chol(self, generation: int) -> np.ndarray:
         return self.gen_res_chol.get(generation, self.global_res_chol)
 
+    def start_b1(self, t0_state, t0_generations, M, seeds):
+        raise TypeError("AncestorExtrapolationGenerator is a B2 generator and has no causal B1 handler")
+
     def sample(
         self,
         test_inputs: TestInputs,

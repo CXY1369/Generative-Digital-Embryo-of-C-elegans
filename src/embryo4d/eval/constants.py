@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import importlib.metadata
 import platform
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,16 @@ FRAME_TOL_MIN: float = 0.7
 DELTA_PRIMARY: float = 0.25
 DELTA_SENSITIVITY: tuple[float, ...] = (0.10, 0.50)
 GUARDRAIL_MAX_STAGE_MEDIAN_EXCESS: float = 0.40
+B1_MISSING_PENALTY_MULTIPLIER: float = 4.0
+B1_COVERAGE_THRESHOLD: float = 0.95
+
+
+def b1_missing_penalty(r_s: float) -> float:
+    """Return the squared per-cell B1 penalty `4 * R_s^2` in squared-µm units."""
+    value = float(r_s)
+    if not np.isfinite(value) or value <= 0.0:
+        raise ValueError(f"R_s must be finite and positive for B1 missing-cell penalty, got {r_s!r}")
+    return float(B1_MISSING_PENALTY_MULTIPLIER * value * value)
 
 CONTACT_THRESHOLD_PRIMARY_UM2: float = 1.0
 CONTACT_THRESHOLD_SENSITIVITY_UM2: tuple[float, ...] = (0.5, 2.0)
@@ -402,6 +413,9 @@ def collect_environment_versions() -> dict[str, str]:
         "matplotlib": matplotlib.__version__,
         "nibabel": nibabel.__version__,
         "pyyaml": yaml.__version__,
+        "h5py": importlib.metadata.version("h5py"),
+        "openpyxl": importlib.metadata.version("openpyxl"),
+        "pytest": importlib.metadata.version("pytest"),
     }
 
 
@@ -417,20 +431,11 @@ def build_registration_dict(
     power_summary: dict[str, Any] | None = None,
     feasibility_checks: dict[str, Any] | None = None,
     seeds: dict[str, int] | None = None,
+    artifact_refs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the complete `configs/registration/m1_registration.yaml` payload per T3 & T6."""
     used_seeds = dict(DEFAULT_SEEDS if seeds is None else seeds)
     folds = build_loocv_folds(embryos)
-
-    # Sample seeds table per fold and generator
-    generators = ["L0", "L1", "L2", "ancestor", "R", "L0_mean"]
-    sample_seeds: dict[str, dict[str, list[int]]] = {}
-    for g_idx, g_name in enumerate(generators):
-        m_val = M_REFERENCE_R if g_name == "R" else M_DEFAULT
-        sample_seeds[g_name] = {
-            f["test_embryo"]: make_sample_seeds(used_seeds["sampling_base"], f["fold_id"], g_idx, m_val)
-            for f in folds
-        }
 
     input_hashes: dict[str, str] = {}
     for p in sorted({Path(x) for x in input_file_paths}, key=lambda x: str(x)):
@@ -438,21 +443,8 @@ def build_registration_dict(
             try:
                 rel = str(p.resolve().relative_to(repo_root.resolve()))
             except ValueError:
-                rel = str(p)
+                rel = f"external/{p.parent.name}/{p.name}"
             input_hashes[rel] = sha256_file(p)
-
-    # Per-stage summary without massive per-embryo duplication where not needed (keep full n_cells per stage!)
-    eval_frames_summary = [
-        {
-            "embryo": str(r.embryo),
-            "stage_min": int(r.stage_min),
-            "frame": int(r.frame),
-            "t_min": float(r.t_min),
-            "abs_dt_min": float(r.abs_dt_min),
-            "n_cells": int(r.n_cells),
-        }
-        for r in eval_frames_df.itertuples(index=False)
-    ]
 
     # Slim holdout summary (omit giant descendant lists only if desired — keep full candidates, roots, and descendant counts + lists for exact reproducibility!)
     holdout_reg = {
@@ -471,8 +463,8 @@ def build_registration_dict(
     }
 
     payload: dict[str, Any] = {
-        "schema_version": "m1_registration_v1.0.1",
-        "spec_reference": "docs/plans/2026-11-24-M1-audit-baselines-eval-spec-v1.0-claude.md (v1.0.1)",
+        "schema_version": "m1_registration_v1.0.2",
+        "spec_reference": "docs/plans/2026-11-24-M1-audit-baselines-eval-spec-v1.0-claude.md (v1.0.2)",
         "ruling_reference": "docs/reviews/2026-11-24-M1-feasibility-1b-merge-claude.md",
         "status": "candidate_for_review_before_freeze",
         "code_version": get_git_info(repo_root),
@@ -482,6 +474,7 @@ def build_registration_dict(
             "primary": "centered",
             "sensitivity": "fixed",
             "rule": "Same-frame fitting and scoring for all baselines, numerator, and denominator R_s; translation only (no rotation).",
+            "p2_centering": "Each test subtree and its ancestor extrapolation are centered by the same fold/frame translation before C1/C2 scoring.",
         },
         "stages": {
             "S_min": list(STAGES_MIN),
@@ -497,8 +490,6 @@ def build_registration_dict(
             },
             "r_s_centered_um": {int(k): float(v) for k, v in rs_tables["r_s_centered_um"].items()},
             "r_s_fixed_um": {int(k): float(v) for k, v in rs_tables["r_s_fixed_um"].items()},
-            "stage_details": rs_tables["stages"],
-            "eval_frames": eval_frames_summary,
         },
         "splits": {
             "loocv_n_folds": len(folds),
@@ -554,7 +545,11 @@ def build_registration_dict(
             "swappable_divisions": "all directional divisions (a/p, l/r, d/v) and P4 -> Z2/Z3",
             "causal_reveal": True,
             "anonymous_key_format": "<known_ancestor>.c0/.c1... (e.g. ABa.c1.c0.c0)",
-            "matching_dp": "Bottom-up tree DP minimizing total squared position error across S in centered frame; tie -> no swap; single pi reused across P1, P2, P3, P4 and all secondary spatial metrics.",
+            "matching_dp": "Bottom-up tree DP minimizing total squared position error across S in the selected frame; missing true cells incur 4*R_s(s)^2; tie -> no swap; single pi reused across P1, P2, P3, P4 and all secondary spatial metrics.",
+            "missing_true_cell_penalty": "4*R_s(s)^2 per missing true cell, with R_s from the selected frame",
+            "coverage_threshold": B1_COVERAGE_THRESHOLD,
+            "output_completeness": "Before B1 matching, every generator output must contain exactly the expected active-cell set at every evaluation time; missing or extra cells stop the run.",
+            "causal_push_interface": "start_b1(t0_state, t0_generations, M, seeds); handler.on_event(event)",
         },
         "record_flags": {
             "late_unconfirmed_primary": "birth_frame >= last_frame - 1 (last 2 frames; 144 divisions)",
@@ -581,13 +576,13 @@ def build_registration_dict(
             "L1": {
                 "k": L1_KNN_K,
                 "k_eff_rule": "min(10, n_train_in_gen), fallback to gen - 1 if empty",
-                "sigmas_by_fold": l1_sigmas_by_fold or {},
             },
         },
         "seeds": {
             "master": used_seeds,
-            "per_sample": sample_seeds,
+            "generator_indices": {"L0": 0, "L1": 1, "L2": 2, "ancestor": 3, "R": 4, "L0_mean": 5, "L2_pooled": 6},
         },
+        "artifacts": artifact_refs or {},
     }
 
     if p4_calibration_by_fold is not None:
