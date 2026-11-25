@@ -471,8 +471,9 @@ def build_registration_dict(
     }
 
     payload: dict[str, Any] = {
-        "schema_version": "m1_registration_v1.0",
-        "spec_reference": "docs/plans/2026-11-24-M1-audit-baselines-eval-spec-v1.0-claude.md",
+        "schema_version": "m1_registration_v1.0.1",
+        "spec_reference": "docs/plans/2026-11-24-M1-audit-baselines-eval-spec-v1.0-claude.md (v1.0.1)",
+        "ruling_reference": "docs/reviews/2026-11-24-M1-feasibility-1b-merge-claude.md",
         "status": "candidate_for_review_before_freeze",
         "code_version": get_git_info(repo_root),
         "environment": collect_environment_versions(),

@@ -121,6 +121,10 @@ class ReferenceRGenerator(BaseGenerator):
     ) -> pd.DataFrame:
         if not isinstance(test_inputs, B2TestInputs):
             raise TypeError("ReferenceRGenerator requires B2TestInputs")
+        if test_inputs.embryo in self.train_embryos:
+            raise ValueError(
+                f"Data leakage: test embryo {test_inputs.embryo!r} must NOT appear in Reference R training sources"
+            )
         if int(M) != len(self.train_embryos):
             raise ValueError(
                 f"Reference R MUST use M = {len(self.train_embryos)} (no circular duplication), got M={M}"

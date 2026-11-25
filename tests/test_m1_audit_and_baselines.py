@@ -306,3 +306,162 @@ def test_calibrate_db_vectorized_matches_bruteforce() -> None:
                 best_f1, best_d = m, float(d)
         assert fast["db_by_bin"][b_name] == pytest.approx(best_d, abs=1e-12)
         assert fast["train_mean_f1_by_bin"][b_name] == pytest.approx(best_f1, abs=1e-12)
+
+
+def test_reference_r_no_self_leakage_across_all_17_folds() -> None:
+    """v1.0.1 mandatory test: test embryo NEVER appears in its own R sources, and R's 16 sources
+    are EXACTLY the other 16 embryos; accidental leakage raises ValueError."""
+    import importlib.util
+    from pathlib import Path
+    from embryo4d.eval.constants import build_loocv_folds
+
+    helper_path = Path(__file__).parent / "test_m1_eval_suite.py"
+    spec = importlib.util.spec_from_file_location("test_m1_eval_suite_helper_r", helper_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    base_traj, base_cells, base_events = mod._make_synthetic_embryo_with_all_division_types()
+
+    all_17 = [f"Sample{k:02d}" for k in range(4, 21)]
+    trajs, cells_l, evs = [], [], []
+    for idx, emb in enumerate(all_17):
+        t_k = base_traj.copy()
+        t_k["embryo"] = emb
+        # Give each embryo a distinct constant AP shift so sources are uniquely identifiable!
+        t_k["ap"] = t_k["ap"] + float(idx) * 0.1
+        trajs.append(t_k)
+        c_k = base_cells.copy()
+        c_k["embryo"] = emb
+        cells_l.append(c_k)
+        e_k = base_events.copy()
+        e_k["embryo"] = emb
+        evs.append(e_k)
+
+    traj_all = pd.concat(trajs, ignore_index=True)
+    cells_all = pd.concat(cells_l, ignore_index=True)
+    ev_all = pd.concat(evs, ignore_index=True)
+
+    folds = build_loocv_folds(all_17)
+    assert len(folds) == 17
+    eval_frames = [(10, 8, 7 * 1.39)]
+
+    for fold in folds:
+        test_e = fold["test_embryo"]
+        train_es = fold["train_embryos"]
+        assert test_e not in train_es
+        assert len(train_es) == 16
+        assert set(train_es) == set(all_17) - {test_e}
+
+        train_b2 = prepare_train_tables(traj_all, cells_all, ev_all, train_es, frame="centered", mode="B2")
+        gen_r = ReferenceRGenerator()
+        gen_r.fit(train_b2, {}, mode="B2", frame="centered")
+
+        assert test_e not in gen_r.train_embryos
+        assert len(gen_r.train_embryos) == 16
+        assert set(gen_r.train_embryos) == set(all_17) - {test_e}
+        assert set(gen_r.source_trajs.keys()) == set(all_17) - {test_e}
+
+        # Smoke-verify sampling on first and last fold
+        if fold["fold_id"] in (0, 16):
+            et = traj_all[traj_all["embryo"] == test_e]
+            ec = cells_all[cells_all["embryo"] == test_e]
+            ee = ev_all[ev_all["embryo"] == test_e]
+            b2_test = build_b2_test_inputs(test_e, et, ec, ee, eval_frames, frame="centered")
+            out = gen_r.sample(b2_test, M=16, seeds=[0] * 16)
+            assert out["sample_id"].nunique() == 16
+
+    # Verify explicit runtime leakage guard rejects a train table containing the test embryo
+    leaked_train = prepare_train_tables(traj_all, cells_all, ev_all, all_17[:16], frame="centered", mode="B2")
+    gen_leak = ReferenceRGenerator()
+    gen_leak.fit(leaked_train, {}, mode="B2", frame="centered")
+    e0 = all_17[0]
+    b2_e0 = build_b2_test_inputs(
+        e0,
+        traj_all[traj_all["embryo"] == e0],
+        cells_all[cells_all["embryo"] == e0],
+        ev_all[ev_all["embryo"] == e0],
+        eval_frames,
+        frame="centered",
+    )
+    with pytest.raises(ValueError, match="Data leakage"):
+        gen_leak.sample(b2_e0, M=16, seeds=[0] * 16)
+
+
+def test_feasibility_check_1_v101_logic() -> None:
+    """Verify v1.0.1 Check 1 splitting into 1a, 1b-i (centered [0.95, 1.10], fixed report-only),
+    and 1b-ii (both centered and fixed [0.85, 1.10])."""
+    from embryo4d.eval.runner import evaluate_feasibility_checks_v101
+
+    def _make_stub(
+        p_l0: float = 1e-5,
+        raw_c_min: float = 0.96,
+        raw_f_min: float = 0.92,
+        r_c_min: float = 0.89,
+        r_f_min: float = 0.87,
+    ) -> dict:
+        res_by_frame = {
+            "centered": {
+                "P1": {
+                    "L0": {
+                        "delta_vs_R_ci": {"mean": 0.03},
+                        "delta_vs_R_wilcoxon_by_delta": {"0.25": {"p_value": p_l0}},
+                    },
+                    "R": {"stage_median_rmse_over_rs": {10: r_c_min, 100: 1.02}},
+                },
+                "P2": {
+                    "R": {
+                        "diff_vs_ancestor_ci": {"mean": -1.5},
+                        "wilcoxon_less_vs_ancestor": {"p_value": 1e-5},
+                        "cohen_d_vs_ancestor": 5.0,
+                    }
+                },
+                "P3": {
+                    "R": {
+                        "local_wilcoxon_less_vs_L0": {"p_value": 1e-5},
+                        "full_wilcoxon_less_vs_L0": {"p_value": 1e-5},
+                        "local_diff_vs_L0_ci": {"mean": -0.04},
+                        "local_cohen_d_vs_L0": 2.5,
+                        "full_cohen_d_vs_L0": 2.5,
+                    },
+                    "L0_mean": {
+                        "local_diff_vs_L0_ci": {"mean": 0.17},
+                        "local_wilcoxon_greater_vs_L0": {"p_value": 1e-5},
+                        "full_wilcoxon_greater_vs_L0": {"p_value": 1e-5},
+                    },
+                },
+                "P4": {
+                    "R": {
+                        "1.0": {
+                            "f1_wilcoxon_greater_vs_L0": {"p_value": 1e-5},
+                            "f1_diff_vs_L0_ci": {"mean": 0.055},
+                        }
+                    }
+                },
+            },
+            "fixed": {
+                "P1": {"R": {"stage_median_rmse_over_rs": {10: r_f_min, 100: 1.03}}},
+            },
+        }
+        raw_loo = {
+            "centered": {"min_stage_median": raw_c_min, "max_stage_median": 1.06},
+            "fixed": {"min_stage_median": raw_f_min, "max_stage_median": 1.05},
+        }
+        p4_ora = {"E1": {"1.0": {"oracle_f1_macro": 0.87}}}
+        return evaluate_feasibility_checks_v101(res_by_frame, p4_ora, raw_loo, ["E1"])
+
+    # Baseline valid case: fixed raw_LOO < 0.95 (report-only) STILL PASSES; phase R >= 0.85 PASSES
+    ok = _make_stub(raw_c_min=0.9566, raw_f_min=0.9435, r_c_min=0.8899, r_f_min=0.8690)
+    assert ok["check_1_p1_baseline_and_R_sanity"]["passed"] is True
+    assert ok["all_5_passed"] is True
+
+    # 1b-i fails if centered raw_LOO < 0.95
+    bad_1bi = _make_stub(raw_c_min=0.949)
+    assert bad_1bi["check_1_p1_baseline_and_R_sanity"]["check_1b_i_raw_loo_centered_passed"] is False
+    assert bad_1bi["check_1_p1_baseline_and_R_sanity"]["passed"] is False
+
+    # 1b-ii fails if EITHER centered OR fixed phase R < 0.85
+    bad_1bii_c = _make_stub(r_c_min=0.849)
+    assert bad_1bii_c["check_1_p1_baseline_and_R_sanity"]["check_1b_ii_r_phase_passed"] is False
+    bad_1bii_f = _make_stub(r_f_min=0.849)
+    assert bad_1bii_f["check_1_p1_baseline_and_R_sanity"]["check_1b_ii_r_phase_passed"] is False
+    assert bad_1bii_f["all_5_passed"] is False

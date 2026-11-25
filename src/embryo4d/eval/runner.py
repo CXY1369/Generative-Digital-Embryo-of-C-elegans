@@ -752,6 +752,220 @@ def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def compute_raw_loo_rmse_over_rs(
+    true_stage_pos: dict[tuple[str, int], dict[str, np.ndarray]],
+    rs_tables: dict[str, Any],
+    embryos: list[str],
+    stages: tuple[int, ...] = STAGES_MIN,
+) -> dict[str, Any]:
+    """Compute wall-clock unaligned (NO phase mapping) leave-one-out ratio per stage for Check 1b-i (v1.0.1).
+
+    For each frame in (`centered`, `fixed`) and each stage `s in stages`:
+      ratio(e, s) = mean_{j != e} RMSE(Y_j(s), Y_e(s)) / R_s
+    where `RMSE(Y_j(s), Y_e(s))` is computed on pairwise shared cells `set(Y_j(s)) & set(Y_e(s))`
+    using the exact same centering rule as `compute_rs_tables` (re-centering each embryo's shared cells
+    in `centered` mode; raw fixed coordinates in `fixed` mode).
+    """
+    out: dict[str, Any] = {}
+    embs = sorted(str(e) for e in embryos)
+    for frame in ("centered", "fixed"):
+        rs_map = rs_tables["r_s_centered_um"] if frame == "centered" else rs_tables["r_s_fixed_um"]
+        stage_med: dict[int, float] = {}
+        per_emb_by_s: dict[int, dict[str, float]] = {}
+        for s in stages:
+            s_i = int(s)
+            rs_val = float(rs_map[str(s_i)] if str(s_i) in rs_map else rs_map[s_i])
+            ratios_e: dict[str, float] = {}
+            for i, ei in enumerate(embs):
+                di = true_stage_pos[(ei, s_i)]
+                rmses_i: list[float] = []
+                for j, ej in enumerate(embs):
+                    if i == j:
+                        continue
+                    dj = true_stage_pos[(ej, s_i)]
+                    common = sorted(set(di.keys()) & set(dj.keys()))
+                    if not common:
+                        continue
+                    pi = np.array([di[c] for c in common], dtype=np.float64)
+                    pj = np.array([dj[c] for c in common], dtype=np.float64)
+                    if frame == "centered":
+                        pi = pi - pi.mean(axis=0, keepdims=True)
+                        pj = pj - pj.mean(axis=0, keepdims=True)
+                    rmses_i.append(float(np.sqrt(np.mean(np.sum((pi - pj) ** 2, axis=1)))))
+                ratios_e[ei] = float(np.mean(rmses_i) / rs_val) if rmses_i else float("nan")
+            vals = [v for v in ratios_e.values() if np.isfinite(v)]
+            stage_med[s_i] = float(np.median(vals)) if vals else float("nan")
+            per_emb_by_s[s_i] = ratios_e
+        med_vals = [v for v in stage_med.values() if np.isfinite(v)]
+        out[frame] = {
+            "stage_median": stage_med,
+            "per_embryo": per_emb_by_s,
+            "min_stage_median": float(min(med_vals)) if med_vals else float("nan"),
+            "max_stage_median": float(max(med_vals)) if med_vals else float("nan"),
+        }
+    return out
+
+
+def evaluate_feasibility_checks_v101(
+    results_by_frame: dict[str, Any],
+    p4_oracle_by_fold: dict[str, dict[str, Any]],
+    raw_loo_rmse_over_rs: dict[str, Any],
+    eval_embryos: list[str],
+    power_out: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate all 5 T5 feasibility checks strictly per M1 Spec v1.0.1 and ruling
+    `docs/reviews/2026-11-24-M1-feasibility-1b-merge-claude.md`.
+
+    Check 1 (v1.0.1):
+      - 1a: L0 (same-frame centered) P1 Wilcoxon p < 0.0125 (Delta < 0.25).
+      - 1b-i: Primary frame (`centered`) unaligned wall-clock LOO median RMSE/R_s in [0.95, 1.10]
+              at every stage (`fixed` frame reported for diagnostics only, not gated).
+      - 1b-ii: Both `centered` and `fixed` phase-mapped median RMSE_R/R_s in [0.85, 1.10] at every stage
+               (0.85 lower bound set post-hoc after inspecting M1 data solely as a gross-error guard).
+    """
+    cent = results_by_frame["centered"]
+    fix = results_by_frame["fixed"]
+
+    # Check 1a
+    p1_l0_p = float(cent["P1"]["L0"]["delta_vs_R_wilcoxon_by_delta"]["0.25"]["p_value"])
+    check_1a_pass = p1_l0_p < 0.0125
+
+    # Check 1b-i (centered gated in [0.95, 1.10]; fixed reported only)
+    raw_cent_min = float(raw_loo_rmse_over_rs["centered"]["min_stage_median"])
+    raw_cent_max = float(raw_loo_rmse_over_rs["centered"]["max_stage_median"])
+    raw_fix_min = float(raw_loo_rmse_over_rs["fixed"]["min_stage_median"])
+    raw_fix_max = float(raw_loo_rmse_over_rs["fixed"]["max_stage_median"])
+    check_1b_i_pass = (0.95 <= raw_cent_min) and (raw_cent_max <= 1.10)
+
+    # Check 1b-ii (both centered and fixed phase-mapped R in [0.85, 1.10])
+    r_cent_meds = cent["P1"]["R"]["stage_median_rmse_over_rs"]
+    r_fix_meds = fix["P1"]["R"]["stage_median_rmse_over_rs"]
+    r_cent_min = float(min(float(v) for v in r_cent_meds.values()))
+    r_cent_max = float(max(float(v) for v in r_cent_meds.values()))
+    r_fix_min = float(min(float(v) for v in r_fix_meds.values()))
+    r_fix_max = float(max(float(v) for v in r_fix_meds.values()))
+    check_1b_ii_centered_pass = (0.85 <= r_cent_min) and (r_cent_max <= 1.10)
+    check_1b_ii_fixed_pass = (0.85 <= r_fix_min) and (r_fix_max <= 1.10)
+    check_1b_ii_pass = check_1b_ii_centered_pass and check_1b_ii_fixed_pass
+
+    check1_pass = check_1a_pass and check_1b_i_pass and check_1b_ii_pass
+
+    # Check 2: P3 (local) & P4 discriminative
+    p3_loc_r_p = float(cent["P3"]["R"]["local_wilcoxon_less_vs_L0"]["p_value"])
+    p3_full_r_p = float(cent["P3"]["R"]["full_wilcoxon_less_vs_L0"]["p_value"])
+    p4_r_p = float(cent["P4"]["R"]["1.0"]["f1_wilcoxon_greater_vs_L0"]["p_value"])
+    check2_local_pass = (p3_loc_r_p < 0.0125) and (p4_r_p < 0.0125)
+    p3_fallback_triggered = (p3_loc_r_p >= 0.0125) and (p3_full_r_p < 0.0125)
+
+    # Check 3: P2 discriminative
+    p2_r_p = float(cent["P2"]["R"]["wilcoxon_less_vs_ancestor"]["p_value"])
+    p2_r_mean_diff = float(cent["P2"]["R"]["diff_vs_ancestor_ci"]["mean"])
+    check3_pass = (p2_r_p < 0.0125) and (p2_r_mean_diff < 0.0)
+
+    # Check 4: P3 blocks mean collapse
+    p3_l0m_p = float(cent["P3"]["L0_mean"]["local_wilcoxon_greater_vs_L0"]["p_value"])
+    p3_l0m_full_p = float(cent["P3"]["L0_mean"]["full_wilcoxon_greater_vs_L0"]["p_value"])
+    check4_pass = p3_l0m_p < 0.0125
+
+    # Check 5: P4 headroom
+    oracle_f1_mean = float(np.mean([p4_oracle_by_fold[e]["1.0"]["oracle_f1_macro"] for e in eval_embryos]))
+    r_minus_l0_f1 = float(cent["P4"]["R"]["1.0"]["f1_diff_vs_L0_ci"]["mean"])
+    check5_pass = (oracle_f1_mean >= 0.80) and (r_minus_l0_f1 >= 0.05)
+
+    check2_dict: dict[str, Any] = {
+        "passed": bool(check2_local_pass),
+        "p3_local_R_vs_L0_p": p3_loc_r_p,
+        "p3_local_R_vs_L0_diff_mean": float(cent["P3"]["R"]["local_diff_vs_L0_ci"]["mean"]),
+        "p3_local_R_vs_L0_cohen_d": float(cent["P3"]["R"]["local_cohen_d_vs_L0"]),
+        "p3_full_R_vs_L0_p": p3_full_r_p,
+        "p3_full_R_vs_L0_cohen_d": float(cent["P3"]["R"]["full_cohen_d_vs_L0"]),
+        "p3_fallback_to_full_triggered": bool(p3_fallback_triggered),
+        "p4_R_vs_L0_p": p4_r_p,
+        "p4_R_vs_L0_diff_mean": r_minus_l0_f1,
+        "criterion": "R beats same-frame L0 on P3 (local) AND P4 with one-sided exact Wilcoxon p < 0.0125",
+    }
+    if power_out is not None and "mde_intervals" in power_out:
+        mde_p3 = power_out["mde_intervals"]["P3"]
+        mde_p4 = power_out["mde_intervals"]["P4"]
+        p3_abs = abs(check2_dict["p3_local_R_vs_L0_diff_mean"])
+        check2_dict.update(
+            {
+                "p3_r_vs_l0_abs_diff": float(p3_abs),
+                "p3_t6_80pct_shift_conservative_r_scale": float(mde_p3["r_scale_mde_80pct_conservative"]),
+                "p3_t6_80pct_shift_conservative_l2_scale": float(mde_p3["l2_scale_mde_80pct_conservative"]),
+                "p3_t6_80pct_shift_joint_alt_r_scale": float(mde_p3["r_scale_mde_80pct_joint_alt"]),
+                "p3_t6_80pct_shift_joint_alt_l2_scale": float(mde_p3["l2_scale_mde_80pct_joint_alt"]),
+                "p3_reaches_t6_80pct_r_scale_conservative": bool(p3_abs >= float(mde_p3["r_scale_mde_80pct_conservative"])),
+                "p3_reaches_t6_80pct_l2_scale_conservative": bool(p3_abs >= float(mde_p3["l2_scale_mde_80pct_conservative"])),
+                "p4_t6_80pct_shift_conservative_r_scale": float(mde_p4["r_scale_mde_80pct_conservative"]),
+                "p4_t6_80pct_shift_conservative_l2_scale": float(mde_p4["l2_scale_mde_80pct_conservative"]),
+                "p4_t6_80pct_shift_joint_alt_r_scale": float(mde_p4["r_scale_mde_80pct_joint_alt"]),
+                "p4_t6_80pct_shift_joint_alt_l2_scale": float(mde_p4["l2_scale_mde_80pct_joint_alt"]),
+                "p4_reaches_t6_80pct_r_scale_conservative": bool(r_minus_l0_f1 >= float(mde_p4["r_scale_mde_80pct_conservative"])),
+                "p4_reaches_t6_80pct_l2_scale_conservative": bool(r_minus_l0_f1 >= float(mde_p4["l2_scale_mde_80pct_conservative"])),
+            }
+        )
+
+    return {
+        "spec_version": "v1.0.1",
+        "check_1_p1_baseline_and_R_sanity": {
+            "passed": bool(check1_pass),
+            "check_1a_l0_p1_passed": bool(check_1a_pass),
+            "l0_p1_delta_mean": float(cent["P1"]["L0"]["delta_vs_R_ci"]["mean"]),
+            "l0_p1_wilcoxon_p": p1_l0_p,
+            "check_1b_i_raw_loo_centered_passed": bool(check_1b_i_pass),
+            "raw_loo_centered_min": raw_cent_min,
+            "raw_loo_centered_max": raw_cent_max,
+            "raw_loo_fixed_min_report_only": raw_fix_min,
+            "raw_loo_fixed_max_report_only": raw_fix_max,
+            "check_1b_ii_r_phase_passed": bool(check_1b_ii_pass),
+            "check_1b_ii_r_phase_centered_passed": bool(check_1b_ii_centered_pass),
+            "check_1b_ii_r_phase_fixed_passed": bool(check_1b_ii_fixed_pass),
+            "r_phase_centered_min": r_cent_min,
+            "r_phase_centered_max": r_cent_max,
+            "r_phase_fixed_min": r_fix_min,
+            "r_phase_fixed_max": r_fix_max,
+            "post_hoc_note_1b_ii": (
+                "The 0.85 lower bound in 1b-ii was set post-hoc after inspecting M1 data per "
+                "docs/reviews/2026-11-24-M1-feasibility-1b-merge-claude.md (v1.0.1) solely as a "
+                "gross-error guard; it does not affect any primary endpoint hypothesis test."
+            ),
+            "criterion": (
+                "1a: L0 P1 Wilcoxon p < 0.0125 (Delta < 0.25); "
+                "1b-i: centered raw wall-clock LOO median RMSE/R_s in [0.95, 1.10] at all stages (fixed reported only); "
+                "1b-ii: both centered and fixed phase-mapped median RMSE_R/R_s in [0.85, 1.10] at all stages"
+            ),
+        },
+        "check_2_p3_p4_discriminative": check2_dict,
+        "check_3_p2_discriminative": {
+            "passed": bool(check3_pass),
+            "p2_R_vs_ancestor_diff_mean": p2_r_mean_diff,
+            "p2_R_vs_ancestor_p": p2_r_p,
+            "p2_R_vs_ancestor_cohen_d": float(cent["P2"]["R"]["cohen_d_vs_ancestor"]),
+            "criterion": "R outperforms ancestor extrapolation on holdout subtrees (p < 0.0125)",
+        },
+        "check_4_p3_blocks_mean_collapse": {
+            "passed": bool(check4_pass),
+            "p3_local_L0_mean_vs_L0_diff_mean": float(cent["P3"]["L0_mean"]["local_diff_vs_L0_ci"]["mean"]),
+            "p3_local_L0_mean_worse_p": p3_l0m_p,
+            "p3_full_L0_mean_worse_p": p3_l0m_full_p,
+            "criterion": "L0_mean significantly worse than L0 on P3 (one-sided p < 0.0125)",
+        },
+        "check_5_p4_headroom": {
+            "passed": bool(check5_pass),
+            "oracle_f1_mean": oracle_f1_mean,
+            "r_minus_l0_f1_mean": r_minus_l0_f1,
+            "margin_above_0p05": float(r_minus_l0_f1 - 0.05),
+            "criterion": "Real-nuclei oracle F1 >= 0.80 AND R - L0 >= 0.05 at 1.0 um^2 threshold",
+        },
+        "all_5_passed": bool(check1_pass and check2_local_pass and check3_pass and check4_pass and check5_pass),
+        "stop_for_author_decision": bool(
+            (not (check1_pass and check2_local_pass and check3_pass and check4_pass and check5_pass))
+            or p3_fallback_triggered
+        ),
+    }
+
+
 def evaluate_all_baselines_m1(
     traj_df: pd.DataFrame,
     cells_df: pd.DataFrame,
@@ -1261,79 +1475,19 @@ def evaluate_all_baselines_m1(
         "real_envelope_oob_ci": embryo_bootstrap_ci(list(oob_real_by_emb.values()), seed=used_seeds["bootstrap"]).to_dict(),
     }
 
-    # --- T5 Feasibility Checks (all 5 checks on primary `centered` frame!) ---
-    cent = results_by_frame["centered"]
-    p1_l0_p = cent["P1"]["L0"]["delta_vs_R_wilcoxon_by_delta"]["0.25"]["p_value"]
-    r_stage_meds = cent["P1"]["R"]["stage_median_rmse_over_rs"]
-    r_med_min = float(min(r_stage_meds.values()))
-    r_med_max = float(max(r_stage_meds.values()))
-    check1_pass = (p1_l0_p < 0.0125) and (0.95 <= r_med_min) and (r_med_max <= 1.10)
-
-    p3_loc_r_p = cent["P3"]["R"]["local_wilcoxon_less_vs_L0"]["p_value"]
-    p3_full_r_p = cent["P3"]["R"]["full_wilcoxon_less_vs_L0"]["p_value"]
-    p4_r_p = cent["P4"]["R"]["1.0"]["f1_wilcoxon_greater_vs_L0"]["p_value"]
-    check2_local_pass = (p3_loc_r_p < 0.0125) and (p4_r_p < 0.0125)
-    p3_fallback_triggered = (p3_loc_r_p >= 0.0125) and (p3_full_r_p < 0.0125)
-
-    p2_r_p = cent["P2"]["R"]["wilcoxon_less_vs_ancestor"]["p_value"]
-    p2_r_mean_diff = cent["P2"]["R"]["diff_vs_ancestor_ci"]["mean"]
-    check3_pass = (p2_r_p < 0.0125) and (p2_r_mean_diff < 0.0)
-
-    p3_l0m_p = cent["P3"]["L0_mean"]["local_wilcoxon_greater_vs_L0"]["p_value"]
-    p3_l0m_full_p = cent["P3"]["L0_mean"]["full_wilcoxon_greater_vs_L0"]["p_value"]
-    check4_pass = (p3_l0m_p < 0.0125)
-
-    oracle_f1_mean = float(np.mean([p4_oracle_by_fold[e]["1.0"]["oracle_f1_macro"] for e in eval_embryos]))
-    r_minus_l0_f1 = float(cent["P4"]["R"]["1.0"]["f1_diff_vs_L0_ci"]["mean"])
-    check5_pass = (oracle_f1_mean >= 0.80) and (r_minus_l0_f1 >= 0.05)
-
-    feasibility_checks = {
-        "check_1_p1_baseline_and_R_sanity": {
-            "passed": bool(check1_pass),
-            "l0_p1_delta_mean": float(cent["P1"]["L0"]["delta_vs_R_ci"]["mean"]),
-            "l0_p1_wilcoxon_p": float(p1_l0_p),
-            "r_stage_median_rmse_over_rs_min": r_med_min,
-            "r_stage_median_rmse_over_rs_max": r_med_max,
-            "criterion": "L0 P1 Wilcoxon p < 0.0125 (Delta < 0.25) AND every stage median RMSE_R/R_s in [0.95, 1.10]",
-        },
-        "check_2_p3_p4_discriminative": {
-            "passed": bool(check2_local_pass),
-            "p3_local_R_vs_L0_p": float(p3_loc_r_p),
-            "p3_local_R_vs_L0_diff_mean": float(cent["P3"]["R"]["local_diff_vs_L0_ci"]["mean"]),
-            "p3_local_R_vs_L0_cohen_d": float(cent["P3"]["R"]["local_cohen_d_vs_L0"]),
-            "p3_full_R_vs_L0_p": float(p3_full_r_p),
-            "p3_full_R_vs_L0_cohen_d": float(cent["P3"]["R"]["full_cohen_d_vs_L0"]),
-            "p3_fallback_to_full_triggered": bool(p3_fallback_triggered),
-            "p4_R_vs_L0_p": float(p4_r_p),
-            "p4_R_vs_L0_diff_mean": r_minus_l0_f1,
-            "criterion": "R beats same-frame L0 on P3 (local) AND P4 with one-sided exact Wilcoxon p < 0.0125",
-        },
-        "check_3_p2_discriminative": {
-            "passed": bool(check3_pass),
-            "p2_R_vs_ancestor_diff_mean": float(p2_r_mean_diff),
-            "p2_R_vs_ancestor_p": float(p2_r_p),
-            "p2_R_vs_ancestor_cohen_d": float(cent["P2"]["R"]["cohen_d_vs_ancestor"]),
-            "criterion": "R outperforms ancestor extrapolation on holdout subtrees (p < 0.0125)",
-        },
-        "check_4_p3_blocks_mean_collapse": {
-            "passed": bool(check4_pass),
-            "p3_local_L0_mean_vs_L0_diff_mean": float(cent["P3"]["L0_mean"]["local_diff_vs_L0_ci"]["mean"]),
-            "p3_local_L0_mean_worse_p": float(p3_l0m_p),
-            "p3_full_L0_mean_worse_p": float(p3_l0m_full_p),
-            "criterion": "L0_mean significantly worse than L0 on P3 (one-sided p < 0.0125)",
-        },
-        "check_5_p4_headroom": {
-            "passed": bool(check5_pass),
-            "oracle_f1_mean": oracle_f1_mean,
-            "r_minus_l0_f1_mean": r_minus_l0_f1,
-            "criterion": "Real-nuclei oracle F1 >= 0.80 AND R - L0 >= 0.05 at 1.0 um^2 threshold",
-        },
-        "all_5_passed": bool(check1_pass and check2_local_pass and check3_pass and check4_pass and check5_pass),
-        "stop_for_author_decision": bool(
-            (not (check1_pass and check2_local_pass and check3_pass and check4_pass and check5_pass))
-            or p3_fallback_triggered
-        ),
-    }
+    # --- T5 Feasibility Checks (v1.0.1) ---
+    raw_loo_rmse_over_rs = compute_raw_loo_rmse_over_rs(
+        true_stage_pos=true_stage_pos,
+        rs_tables=rs_tables,
+        embryos=embryos,
+        stages=stages,
+    )
+    feasibility_checks = evaluate_feasibility_checks_v101(
+        results_by_frame=results_by_frame,
+        p4_oracle_by_fold=p4_oracle_by_fold,
+        raw_loo_rmse_over_rs=raw_loo_rmse_over_rs,
+        eval_embryos=eval_embryos,
+    )
 
     return {
         "frames": results_by_frame,
@@ -1343,5 +1497,6 @@ def evaluate_all_baselines_m1(
         "l1_same_name_diagnostic": l1_same_name_diag_by_frame,
         "heldout_frames_smoke": {"test_embryo": smoke_emb, "results": ho_smoke},
         "real_nuclei_reference": real_ref_sec,
+        "raw_loo_rmse_over_rs": raw_loo_rmse_over_rs,
         "feasibility_checks": feasibility_checks,
     }

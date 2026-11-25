@@ -90,9 +90,22 @@ def main() -> None:
         feasibility_checks=fc,
         seeds=DEFAULT_SEEDS,
     )
-    # Record exact commit captured before writing YAML
+    # Record exact commit captured before writing YAML & full provenance (including v1.0.1 recheck if applicable)
     reg_dict["code_version"] = git_info
-    reg_dict["source_baselines_run"] = str(baselines_json.relative_to(cfg.repo_root))
+    if "source_baselines_json" in data:
+        reg_dict["source_baselines_run"] = str(data["source_baselines_json"])
+        reg_dict["feasibility_recheck_run"] = str(baselines_json.relative_to(cfg.repo_root))
+    else:
+        reg_dict["source_baselines_run"] = str(baselines_json.relative_to(cfg.repo_root))
+    if "raw_loo_rmse_over_rs" in data["eval_results"]:
+        reg_dict["stages"]["raw_loo_rmse_over_rs_centered"] = {
+            int(k): float(v)
+            for k, v in data["eval_results"]["raw_loo_rmse_over_rs"]["centered"]["stage_median"].items()
+        }
+        reg_dict["stages"]["raw_loo_rmse_over_rs_fixed"] = {
+            int(k): float(v)
+            for k, v in data["eval_results"]["raw_loo_rmse_over_rs"]["fixed"]["stage_median"].items()
+        }
 
     out_yaml = Path(args.out_yaml)
     if not out_yaml.is_absolute():

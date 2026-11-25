@@ -25,7 +25,7 @@ from embryo4d.eval.constants import (
     select_holdout_branches,
 )
 from embryo4d.eval.power import run_t6_power_simulation
-from embryo4d.eval.runner import evaluate_all_baselines_m1
+from embryo4d.eval.runner import evaluate_all_baselines_m1, evaluate_feasibility_checks_v101
 from embryo4d.io.cshaper import read_stat_csv
 from embryo4d.manifest import create_run_dir, get_git_info, hash_paths, write_manifest
 
@@ -165,21 +165,14 @@ def main() -> None:
             seed=DEFAULT_SEEDS["power_simulation"],
         )
 
-        # Annotate Feasibility Check #2 with comparison against T6 80%-power required shift
-        c2 = eval_out["feasibility_checks"]["check_2_p3_p4_discriminative"]
-        mde_p3_cons = power_out["mde_intervals"]["P3"]["r_scale_mde_80pct_conservative"]
-        mde_p3_jnt = power_out["mde_intervals"]["P3"]["r_scale_mde_80pct_joint_alt"]
-        mde_p4_cons = power_out["mde_intervals"]["P4"]["r_scale_mde_80pct_conservative"]
-        mde_p4_jnt = power_out["mde_intervals"]["P4"]["r_scale_mde_80pct_joint_alt"]
-        c2["p3_r_vs_l0_abs_diff"] = float(abs(c2["p3_local_R_vs_L0_diff_mean"]))
-        c2["p3_t6_80pct_shift_conservative"] = float(mde_p3_cons)
-        c2["p3_t6_80pct_shift_joint_alt"] = float(mde_p3_jnt)
-        c2["p3_reaches_t6_80pct_conservative"] = bool(abs(c2["p3_local_R_vs_L0_diff_mean"]) >= mde_p3_cons)
-        c2["p3_reaches_t6_80pct_joint_alt"] = bool(abs(c2["p3_local_R_vs_L0_diff_mean"]) >= mde_p3_jnt)
-        c2["p4_t6_80pct_shift_conservative"] = float(mde_p4_cons)
-        c2["p4_t6_80pct_shift_joint_alt"] = float(mde_p4_jnt)
-        c2["p4_reaches_t6_80pct_conservative"] = bool(c2["p4_R_vs_L0_diff_mean"] >= mde_p4_cons)
-        c2["p4_reaches_t6_80pct_joint_alt"] = bool(c2["p4_R_vs_L0_diff_mean"] >= mde_p4_jnt)
+        # Re-evaluate feasibility checks with T6 power MDE comparison attached cleanly
+        eval_out["feasibility_checks"] = evaluate_feasibility_checks_v101(
+            results_by_frame=eval_out["frames"],
+            p4_oracle_by_fold=eval_out["p4_oracle_by_fold"],
+            raw_loo_rmse_over_rs=eval_out["raw_loo_rmse_over_rs"],
+            eval_embryos=eval_embs,
+            power_out=power_out,
+        )
 
     # Export clean CSV tables to data/derived/m1/
     # 1) Per-embryo primary endpoints table
