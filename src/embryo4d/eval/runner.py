@@ -3,6 +3,8 @@ L1 same-name diagnostic, held-out frames smoke test, and the 5 feasibility check
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
+import os
 from typing import Any
 
 import numpy as np
@@ -307,6 +309,449 @@ def _evaluate_single_step_division_axes(
     }
 
 
+_WORKER_CTX: dict[str, Any] = {}
+
+
+def _init_fold_worker(ctx: dict[str, Any]) -> None:
+    """Initialize read-only per-process context once per worker for macOS spawn safety."""
+    global _WORKER_CTX
+    _WORKER_CTX = ctx
+
+
+def _safe_nanmean(d_vals: dict[Any, float]) -> float:
+    arr = [v for v in d_vals.values() if np.isfinite(v)]
+    return float(np.mean(arr)) if arr else float("nan")
+
+
+def _run_single_fold_frame(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
+    """Execute one independent `(frame, fold)` evaluation unit and return deterministic fold results."""
+    frame, fold = task
+    ctx = _WORKER_CTX
+    traj_df: pd.DataFrame = ctx["traj_df"]
+    cells_df: pd.DataFrame = ctx["cells_df"]
+    events_df: pd.DataFrame = ctx["events_df"]
+    traj_by_emb: dict[str, pd.DataFrame] = ctx["traj_by_emb"]
+    cells_by_emb: dict[str, pd.DataFrame] = ctx["cells_by_emb"]
+    events_by_emb: dict[str, pd.DataFrame] = ctx["events_by_emb"]
+    ef_by_emb: dict[str, pd.DataFrame] = ctx["ef_by_emb"]
+    true_stage_pos: dict[tuple[str, int], dict[str, np.ndarray]] = ctx["true_stage_pos"]
+    real_nn_p01: dict[int, float] = ctx["real_nn_p01"]
+    p4_cache: dict[tuple[str, int], dict[str, Any]] = ctx["p4_cache"]
+    p4_calib_by_fold: dict[str, dict[str, Any]] = ctx["p4_calib_by_fold"]
+    p4_thresholds: tuple[float, ...] = ctx["p4_thresholds"]
+    rs_tables: dict[str, Any] = ctx["rs_tables"]
+    selected_roots: list[str] = ctx["selected_roots"]
+    subtree_desc: dict[str, set[str]] = ctx["subtree_desc"]
+    all_holdout_desc: set[str] = ctx["all_holdout_desc"]
+    root_div_t: dict[tuple[str, str], float] = ctx["root_div_t"]
+    test_anon_maps: dict[str, EmbryoAnonymization] = ctx["test_anon_maps"]
+    envelopes_by_embryo: dict[str, dict[str, Any]] = ctx["envelopes_by_embryo"]
+    fate_h_map: dict[str, str] = ctx["fate_h_map"]
+    last_frames_all: dict[str, int] = ctx["last_frames_all"]
+    reg: dict[str, Any] = ctx["reg"]
+    used_seeds: dict[str, int] = ctx["used_seeds"]
+    stages: tuple[int, ...] = ctx["stages"]
+    compute_secondary_for: tuple[str, ...] = ctx["compute_secondary_for"]
+    gen_seed_idx: dict[str, int] = ctx["gen_seed_idx"]
+
+    rs_map = rs_tables["r_s_centered_um"] if frame == "centered" else rs_tables["r_s_fixed_um"]
+    gen_names = ("R", "L0", "L0_mean", "L1", "L2", "L2_B1")
+
+    fold_id = int(fold["fold_id"])
+    test_e = fold["test_embryo"]
+    train_es = fold["train_embryos"]
+
+    et = traj_by_emb[test_e]
+    ec = cells_by_emb[test_e]
+    ee = events_by_emb[test_e]
+    ef_e = ef_by_emb[test_e]
+    eval_frames_list = [
+        (int(r.stage_min), int(r.frame), float(r.t_min)) for r in ef_e.itertuples(index=False)
+    ]
+    t_to_stage = {float(r.t_min): int(r.stage_min) for r in ef_e.itertuples(index=False)}
+    n_cells_by_s = {int(r.stage_min): int(r.n_cells) for r in ef_e.itertuples(index=False)}
+    stage_t_eval = {int(r.stage_min): float(r.t_min) for r in ef_e.itertuples(index=False)}
+    true_by_s = {int(s): true_stage_pos[(test_e, int(s))] for s in stages}
+
+    # Training mean coords & variances for P3 k-NN graph & Spearman rho
+    train_means_by_s, train_vars_by_s = _compute_train_stage_means_and_vars(
+        train_es, true_stage_pos, frame=frame, stages=stages
+    )
+    p3_knn_edges_by_s = {
+        int(s): build_training_knn_graph(train_means_by_s[int(s)], list(true_by_s[int(s)].keys()), k=P3_KNN_K)
+        for s in stages
+    }
+
+    # Prepare B2 training tables & test inputs
+    train_b2 = prepare_train_tables(
+        traj_df, cells_df, events_df, train_es, frame=frame, mode="B2"
+    )
+    b2_test = build_b2_test_inputs(test_e, et, ec, ee, eval_frames_list, frame=frame)
+
+    # Prepare B1 anonymized training tables & causal reveal test session
+    b1_traj, b1_cells, b1_events, _ = anonymize_training_tables(
+        train_b2.trajectories,
+        train_b2.cells,
+        train_b2.events,
+        base_seed=used_seeds["b1_anonymization_base"] + 1000 + fold_id,
+    )
+    b1_events = flag_division_events(b1_events, train_b2.last_frames, last_n_frames=2)
+    # Keep true mother names parallel to b1_events strictly inside evaluator for L1 same-name diagnostic!
+    true_train_mothers_parallel: list[str] = []
+    for emb_tr in sorted(train_b2.trajectories["embryo"].astype(str).unique().tolist()):
+        ee_tr = train_b2.events[train_b2.events["embryo"] == emb_tr]
+        ee_tr_post = ee_tr[ee_tr["t_div_min"] > 0.0]
+        true_train_mothers_parallel.extend(ee_tr_post["mother"].astype(str).tolist())
+
+    train_b1 = prepare_train_tables(
+        b1_traj, b1_cells, b1_events, train_es, frame="fixed", mode="B1"
+    )
+    if len(true_train_mothers_parallel) != len(train_b1.events):
+        raise RuntimeError(
+            f"B1 event alignment mismatch: {len(true_train_mothers_parallel)} vs {len(train_b1.events)}"
+        )
+    train_b1.frame = frame
+    b1_test = build_b1_causal_session(
+        test_e, et, ec, ee, eval_frames_list, test_anon_maps[test_e], frame=frame
+    )
+
+    samples_by_gen: dict[str, dict[int, list[dict[str, np.ndarray]]]] = {}
+    b1_match_meta: dict[str, list[B1MatchResult]] = {}
+    fitted_gens: dict[str, BaseGenerator] = {}
+
+    # 1) R (M=16)
+    gen_r = ReferenceRGenerator()
+    gen_r.fit(train_b2, reg, mode="B2", frame=frame)
+    seeds_r = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["R"], M_REFERENCE_R)
+    df_r = gen_r.sample(b2_test, M=M_REFERENCE_R, seeds=seeds_r)
+    samples_by_gen["R"] = _samples_df_to_stage_dicts(df_r, t_to_stage, M_REFERENCE_R)
+    fitted_gens["R"] = gen_r
+
+    # 2) L0 (M=32)
+    gen_l0 = L0Generator(deterministic_mean=False)
+    gen_l0.fit(train_b2, reg, mode="B2", frame=frame)
+    seeds_l0 = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["L0"], M_DEFAULT)
+    df_l0 = gen_l0.sample(b2_test, M=M_DEFAULT, seeds=seeds_l0)
+    samples_by_gen["L0"] = _samples_df_to_stage_dicts(df_l0, t_to_stage, M_DEFAULT)
+    fitted_gens["L0"] = gen_l0
+
+    # 3) L0_mean (M=32)
+    gen_l0m = L0Generator(deterministic_mean=True)
+    gen_l0m.fit(train_b2, reg, mode="B2", frame=frame)
+    seeds_l0m = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["L0_mean"], M_DEFAULT)
+    df_l0m = gen_l0m.sample(b2_test, M=M_DEFAULT, seeds=seeds_l0m)
+    samples_by_gen["L0_mean"] = _samples_df_to_stage_dicts(df_l0m, t_to_stage, M_DEFAULT)
+    fitted_gens["L0_mean"] = gen_l0m
+
+    # 4) L1 (B1, M=32)
+    gen_l1 = L1Generator()
+    gen_l1.fit(train_b1, reg, mode="B1", frame=frame)
+    l1_sigmas_fold = gen_l1.get_registered_sigmas()
+    seeds_l1 = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["L1"], M_DEFAULT)
+    df_l1 = gen_l1.sample(b1_test, M=M_DEFAULT, seeds=seeds_l1)
+    raw_l1 = _samples_df_to_stage_dicts(df_l1, t_to_stage, M_DEFAULT)
+    mapped_l1, match_l1 = _apply_b1_matching_to_samples(
+        raw_l1, true_by_s, test_anon_maps[test_e], stages=stages
+    )
+    samples_by_gen["L1"] = mapped_l1
+    b1_match_meta["L1"] = match_l1
+    fitted_gens["L1"] = gen_l1
+
+    # L1 required same-name neighbor diagnostic
+    fold_l1_rollout_same: dict[int, list[float]] = {}
+    fold_l1_truepos_same: dict[int, list[float]] = {}
+    a2t_test = test_anon_maps[test_e].anon_to_true
+    for rec in gen_l1.last_rollout_query_records:
+        true_m = a2t_test.get(rec["mother_anon_key"], "")
+        nbr_names = [true_train_mothers_parallel[i] for i in rec["neighbor_train_event_indices"]]
+        frac_same = float(np.mean([nm == true_m for nm in nbr_names])) if nbr_names else float("nan")
+        fold_l1_rollout_same.setdefault(int(rec["mother_generation"]), []).append(frac_same)
+
+    et_f, ee_f = (center_trajectories_and_events(et, ee) if frame == "centered" else (et, ee))
+    ee_f_fl = flag_division_events(ee_f, {test_e: last_frames_all[test_e]}, last_n_frames=2)
+    ec_gen_map = {str(r.cell): int(r.generation) for r in ec[["cell", "generation"]].itertuples(index=False)}
+    for r in ee_f_fl[(~ee_f_fl["late_unconfirmed_2f"]) & (ee_f_fl["t_div_min"] > 0.0)].itertuples(index=False):
+        m_true = str(r.mother)
+        m_gen = ec_gen_map[m_true]
+        m_pos = np.array([r.mother_end_ap, r.mother_end_lr, r.mother_end_dv], dtype=np.float64)
+        _, _, nbr_ev_idx = gen_l1.query_division_neighbors_raw(m_pos, float(r.t_div_min), m_gen)
+        nbr_names = [true_train_mothers_parallel[int(i)] for i in nbr_ev_idx]
+        frac_same = float(np.mean([nm == m_true for nm in nbr_names])) if nbr_names else float("nan")
+        fold_l1_truepos_same.setdefault(m_gen, []).append(frac_same)
+
+    # 5) L2 (B2, M=32) and L2_B1
+    gen_l2 = L2Generator()
+    gen_l2.fit(train_b2, reg, mode="B2", frame=frame)
+    seeds_l2 = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["L2"], M_DEFAULT)
+    df_l2 = gen_l2.sample(b2_test, M=M_DEFAULT, seeds=seeds_l2)
+    samples_by_gen["L2"] = _samples_df_to_stage_dicts(df_l2, t_to_stage, M_DEFAULT)
+    fitted_gens["L2"] = gen_l2
+
+    t2a_test = test_anon_maps[test_e].true_to_anon
+    df_l2_anon = df_l2.copy()
+    df_l2_anon["cell_key"] = df_l2_anon["cell_key"].map(t2a_test)
+    raw_l2_b1 = _samples_df_to_stage_dicts(df_l2_anon, t_to_stage, M_DEFAULT)
+    mapped_l2_b1, match_l2_b1 = _apply_b1_matching_to_samples(
+        raw_l2_b1, true_by_s, test_anon_maps[test_e], stages=stages
+    )
+    samples_by_gen["L2_B1"] = mapped_l2_b1
+    b1_match_meta["L2_B1"] = match_l2_b1
+
+    # Score P1, P3, P4, and secondary endpoints
+    from embryo4d.eval.metrics import delaunay_edge_lengths_all
+
+    fold_per_gen: dict[str, dict[str, Any]] = {}
+    for g_name in gen_names:
+        s_dicts_by_s = samples_by_gen[g_name]
+        rmse_s: dict[int, float] = {}
+        mvm_s: dict[int, float] = {}
+        p3_loc_s: dict[int, float] = {}
+        p3_full_s: dict[int, float] = {}
+        p3_pair_s: dict[int, float] = {}
+        p4_f1_by_thr: dict[str, dict[int, float]] = {f"{t:.1f}": {} for t in p4_thresholds}
+        p4_jac_by_thr: dict[str, dict[int, float]] = {f"{t:.1f}": {} for t in p4_thresholds}
+
+        cov90_s: dict[int, float] = {}
+        wid90_s: dict[int, float] = {}
+        vrho_s: dict[int, float] = {}
+        ov2_s: dict[int, float] = {}
+        ovp01_s: dict[int, float] = {}
+        oob_s: dict[int, float] = {}
+        cent_err_s: dict[int, float] = {}
+
+        do_sec = g_name in compute_secondary_for
+
+        for s in stages:
+            s_i = int(s)
+            sd_list = s_dicts_by_s[s_i]
+            td = true_by_s[s_i]
+            rs_val = float(rs_map[s_i])
+
+            rmse_val, mvm_val = compute_stage_rmse_sample_vs_sample(sd_list, td, frame=frame)
+            rmse_s[s_i] = rmse_val
+            mvm_s[s_i] = mvm_val
+
+            p3_loc_s[s_i] = compute_local_knn_p3_stage(sd_list, td, p3_knn_edges_by_s[s_i], rs_val)
+            p3_full_s[s_i] = compute_full_vector_p3_stage(sd_list, td, rs_val, frame=frame)
+            p3_pair_s[s_i] = compute_pairwise_distance_rms_stage(sd_list, td)
+
+            ent = p4_cache[(test_e, s_i)]
+            v_eval = ent["v_eval"]
+            c_bin = ent["cell_bin"]
+            sample_veval_edges: list[dict[tuple[str, str], float]] = []
+            if g_name == "L0_mean" and sd_list:
+                sd0 = sd_list[0]
+                if len(sd0) < 2:
+                    ve0: dict[tuple[str, str], float] = {}
+                else:
+                    names_all = list(sd0.keys())
+                    coords_all = np.array([sd0[k] for k in names_all], dtype=np.float64)
+                    elens = delaunay_edge_lengths_all(coords_all, names_all)
+                    ve0 = {e: d for e, d in elens.items() if (e[0] in v_eval and e[1] in v_eval)}
+                sample_veval_edges = [ve0]
+            else:
+                for sd in sd_list:
+                    if len(sd) < 2:
+                        sample_veval_edges.append({})
+                        continue
+                    names_all = list(sd.keys())
+                    coords_all = np.array([sd[k] for k in names_all], dtype=np.float64)
+                    elens = delaunay_edge_lengths_all(coords_all, names_all)
+                    sample_veval_edges.append(
+                        {e: d for e, d in elens.items() if (e[0] in v_eval and e[1] in v_eval)}
+                    )
+
+            for thr in p4_thresholds:
+                thr_k = f"{thr:.1f}"
+                db = p4_calib_by_fold[test_e][thr_k]["db_by_bin"][c_bin]
+                ref_e = ent["ref_edges_by_thr"][float(thr)]
+                f1s = []
+                jacs = []
+                for velens in sample_veval_edges:
+                    pred_e = {e for e, d in velens.items() if d <= db}
+                    f1_v, jac_v, _, _, _ = contact_f1_jaccard(pred_e, ref_e)
+                    f1s.append(f1_v)
+                    jacs.append(jac_v)
+                p4_f1_by_thr[thr_k][s_i] = float(np.mean(f1s))
+                p4_jac_by_thr[thr_k][s_i] = float(np.mean(jacs))
+
+            if do_sec:
+                c90, w90 = compute_coverage_and_width_stage(sd_list, td, frame=frame)
+                cov90_s[s_i] = c90
+                wid90_s[s_i] = w90
+                vrho_s[s_i] = compute_variance_rank_corr_stage(sd_list, train_vars_by_s[s_i], frame=frame)
+                ov2_list = [compute_overlap_rate(np.array(list(sd.values())), 2.0) for sd in sd_list if len(sd) >= 2]
+                ovp_list = [compute_overlap_rate(np.array(list(sd.values())), real_nn_p01[s_i]) for sd in sd_list if len(sd) >= 2]
+                ov2_s[s_i] = float(np.mean(ov2_list)) if ov2_list else float("nan")
+                ovp01_s[s_i] = float(np.mean(ovp_list)) if ovp_list else float("nan")
+                if frame == "fixed":
+                    oob_list = [
+                        compute_envelope_oob_rate(np.array(list(sd.values())), envelopes_by_embryo[test_e])
+                        for sd in sd_list if len(sd) > 0
+                    ]
+                    oob_s[s_i] = float(np.mean(oob_list)) if oob_list else float("nan")
+                    cent_err_s[s_i] = compute_centroid_error_stage(sd_list, td)
+                else:
+                    oob_list = [
+                        compute_envelope_oob_rate(np.array(list(sd.values())), envelopes_by_embryo[test_e])
+                        for sd in sd_list if len(sd) > 0
+                    ]
+                    oob_s[s_i] = float(np.mean(oob_list)) if oob_list else float("nan")
+
+        chirality = compute_chirality_pass_rate(s_dicts_by_s[10]) if do_sec else float("nan")
+
+        div_axis_res = None
+        if frame == "centered" and g_name in ("R", "L0", "L1", "L2"):
+            g_obj = fitted_gens[g_name]
+            g_mode = "B1" if g_name == "L1" else "B2"
+            g_M = M_REFERENCE_R if g_name == "R" else M_DEFAULT
+            g_seeds = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx[g_name], g_M)
+            pi_l = [mr.anon_to_true for mr in b1_match_meta["L1"]] if g_name == "L1" else None
+            div_axis_res = _evaluate_single_step_division_axes(
+                generator=g_obj,
+                mode=g_mode,
+                frame=frame,
+                test_emb=test_e,
+                et=et,
+                ec=ec,
+                ee=ee,
+                last_frame=last_frames_all[test_e],
+                seeds=g_seeds,
+                M=g_M,
+                anon_map=test_anon_maps[test_e] if g_name == "L1" else None,
+                pi_list=pi_l,
+                fate_h_map=fate_h_map,
+            )
+
+        rec_out: dict[str, Any] = {
+            "rmse_by_stage": rmse_s,
+            "rmse_norm_by_stage": {s: rmse_s[s] / float(rs_map[s]) for s in stages},
+            "mvm_rmse_by_stage": mvm_s,
+            "mvm_rmse_norm_by_stage": {s: mvm_s[s] / float(rs_map[s]) for s in stages},
+            "p3_local_by_stage": p3_loc_s,
+            "p3_local_agg": aggregate_across_stages(p3_loc_s, n_cells_by_s, stages),
+            "p3_full_by_stage": p3_full_s,
+            "p3_full_agg": aggregate_across_stages(p3_full_s, n_cells_by_s, stages),
+            "p3_pair_rms_by_stage": p3_pair_s,
+            "p3_pair_rms_agg": aggregate_across_stages(p3_pair_s, n_cells_by_s, stages),
+            "p4_f1_by_thr": {
+                tk: {
+                    "by_stage": p4_f1_by_thr[tk],
+                    "agg": aggregate_across_stages(p4_f1_by_thr[tk], n_cells_by_s, stages),
+                }
+                for tk in p4_f1_by_thr
+            },
+            "p4_jaccard_by_thr": {
+                tk: {
+                    "by_stage": p4_jac_by_thr[tk],
+                    "agg": aggregate_across_stages(p4_jac_by_thr[tk], n_cells_by_s, stages),
+                }
+                for tk in p4_jac_by_thr
+            },
+            "n_cells_by_stage": n_cells_by_s,
+        }
+        if g_name in b1_match_meta:
+            mrs = b1_match_meta[g_name]
+            rec_out["b1_matching"] = {
+                "mean_n_swaps": float(np.mean([x.n_swaps for x in mrs])),
+                "mean_matched_fraction": float(np.mean([x.matched_fraction for x in mrs])),
+                "min_matched_fraction": float(np.min([x.matched_fraction for x in mrs])),
+            }
+        if do_sec:
+            rec_out["secondary"] = {
+                "coverage_90_macro": _safe_nanmean(cov90_s),
+                "width_90_um_macro": _safe_nanmean(wid90_s),
+                "variance_spearman_macro": _safe_nanmean(vrho_s),
+                "overlap_lt_2um_macro": _safe_nanmean(ov2_s),
+                "overlap_lt_p01_real_macro": _safe_nanmean(ovp01_s),
+                "envelope_oob_macro": _safe_nanmean(oob_s),
+                "envelope_oob_by_stage": oob_s,
+                "chirality_s10": chirality,
+                "centroid_error_um_macro": _safe_nanmean(cent_err_s),
+                "centroid_error_by_stage": cent_err_s,
+                "division_axis": div_axis_res,
+            }
+        fold_per_gen[g_name] = rec_out
+
+    # P2 Holdout branches evaluation on this fold
+    train_b2_ho = prepare_train_tables(
+        traj_df, cells_df, events_df, train_es, frame=frame, mode="B2", drop_descendants=all_holdout_desc
+    )
+    gen_anc = AncestorExtrapolationGenerator()
+    gen_anc.fit(train_b2_ho, reg, mode="B2", frame=frame)
+    seeds_anc = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["ancestor"], M_DEFAULT)
+    df_anc = gen_anc.sample(b2_test, M=M_DEFAULT, seeds=seeds_anc)
+    samples_anc = _samples_df_to_stage_dicts(df_anc, t_to_stage, M_DEFAULT)
+
+    gen_l2_ho = L2Generator()
+    gen_l2_ho.fit(train_b2_ho, reg, mode="B2", frame=frame)
+    seeds_l2_ho = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["L2_pooled"], M_DEFAULT)
+    df_l2_ho = gen_l2_ho.sample(b2_test, M=M_DEFAULT, seeds=seeds_l2_ho)
+    samples_l2_ho = _samples_df_to_stage_dicts(df_l2_ho, t_to_stage, M_DEFAULT)
+
+    p2_samples_map = {"R": samples_by_gen["R"], "ancestor": samples_anc, "L2_pooled": samples_l2_ho}
+    fold_p2_per_gen: dict[str, dict[str, Any]] = {}
+    for p2_g, p2_sdicts in p2_samples_map.items():
+        per_root_norm_rmse: dict[str, float] = {}
+        per_root_stages: dict[str, list[int]] = {}
+        for root in selected_roots:
+            t_div_r = root_div_t[(test_e, root)]
+            desc = subtree_desc[root]
+            st_vals: list[float] = []
+            used_s: list[int] = []
+            for s in stages:
+                s_i = int(s)
+                if stage_t_eval[s_i] <= t_div_r:
+                    continue
+                td = true_by_s[s_i]
+                if not (set(td.keys()) & desc):
+                    continue
+                rmse_r, _ = compute_stage_rmse_sample_vs_sample(
+                    p2_sdicts[s_i], td, frame=frame, subset_cells=desc, center_on_all_cells=True
+                )
+                if np.isfinite(rmse_r):
+                    st_vals.append(rmse_r / float(rs_map[s_i]))
+                    used_s.append(s_i)
+            per_root_norm_rmse[root] = float(np.mean(st_vals)) if st_vals else float("nan")
+            per_root_stages[root] = used_s
+
+        pooled_stage_vals: list[float] = []
+        for s in stages:
+            s_i = int(s)
+            active_ho_desc: set[str] = set()
+            for root in selected_roots:
+                if stage_t_eval[s_i] > root_div_t[(test_e, root)]:
+                    active_ho_desc |= subtree_desc[root]
+            td = true_by_s[s_i]
+            if not (set(td.keys()) & active_ho_desc):
+                continue
+            rmse_p, _ = compute_stage_rmse_sample_vs_sample(
+                p2_sdicts[s_i], td, frame=frame, subset_cells=active_ho_desc, center_on_all_cells=True
+            )
+            if np.isfinite(rmse_p):
+                pooled_stage_vals.append(rmse_p / float(rs_map[s_i]))
+
+        fold_p2_per_gen[p2_g] = {
+            "per_root_norm_rmse": per_root_norm_rmse,
+            "equal_weight_8_roots_norm_rmse": float(np.mean(list(per_root_norm_rmse.values()))),
+            "cell_pooled_norm_rmse": float(np.mean(pooled_stage_vals)) if pooled_stage_vals else float("nan"),
+            "per_root_stages": per_root_stages,
+        }
+
+    return {
+        "frame": frame,
+        "test_e": test_e,
+        "l1_sigmas": l1_sigmas_fold,
+        "per_gen": fold_per_gen,
+        "p2_per_gen": fold_p2_per_gen,
+        "l1_rollout_same": fold_l1_rollout_same,
+        "l1_truepos_same": fold_l1_truepos_same,
+        "r_queries": int(gen_r.n_queries),
+        "r_fallbacks": int(gen_r.n_ancestor_fallbacks),
+        "l0_unseen": int(gen_l0.n_unseen_fallbacks),
+    }
+
+
 def evaluate_all_baselines_m1(
     traj_df: pd.DataFrame,
     cells_df: pd.DataFrame,
@@ -323,6 +768,7 @@ def evaluate_all_baselines_m1(
     stages: tuple[int, ...] = STAGES_MIN,
     compute_secondary_for: tuple[str, ...] = ("R", "L0", "L0_mean", "L1", "L2", "L2_B1"),
     subset_folds: list[str] | None = None,
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     """Run all 6 M1 baselines across 17 LOOCV folds in BOTH `centered` (primary) and `fixed` (sensitivity) frames.
 
@@ -427,6 +873,58 @@ def evaluate_all_baselines_m1(
     # Generator registry index for reproducible sample seeds
     gen_seed_idx = {"L0": 0, "L1": 1, "L2": 2, "ancestor": 3, "R": 4, "L0_mean": 5, "L2_pooled": 6}
 
+    # Dispatch all independent (frame, fold) tasks (in parallel across CPU cores when max_workers > 1)
+    shared_ctx: dict[str, Any] = {
+        "traj_df": traj_df,
+        "cells_df": cells_df,
+        "events_df": events_df,
+        "traj_by_emb": traj_by_emb,
+        "cells_by_emb": cells_by_emb,
+        "events_by_emb": events_by_emb,
+        "ef_by_emb": ef_by_emb,
+        "true_stage_pos": true_stage_pos,
+        "real_nn_p01": real_nn_p01,
+        "p4_cache": p4_cache,
+        "p4_calib_by_fold": p4_calib_by_fold,
+        "p4_thresholds": p4_thresholds,
+        "rs_tables": rs_tables,
+        "selected_roots": selected_roots,
+        "subtree_desc": subtree_desc,
+        "all_holdout_desc": all_holdout_desc,
+        "root_div_t": root_div_t,
+        "test_anon_maps": test_anon_maps,
+        "envelopes_by_embryo": envelopes_by_embryo,
+        "fate_h_map": fate_h_map,
+        "last_frames_all": last_frames_all,
+        "reg": reg,
+        "used_seeds": used_seeds,
+        "stages": stages,
+        "compute_secondary_for": compute_secondary_for,
+        "gen_seed_idx": gen_seed_idx,
+    }
+    tasks: list[tuple[str, dict[str, Any]]] = [
+        (frame, fold) for frame in ("centered", "fixed") for fold in folds
+    ]
+    n_workers = (
+        min(8, os.cpu_count() or 1, len(tasks))
+        if max_workers is None
+        else max(1, min(int(max_workers), len(tasks)))
+    )
+    fold_outputs: dict[tuple[str, str], dict[str, Any]] = {}
+    if n_workers <= 1:
+        _init_fold_worker(shared_ctx)
+        for t in tasks:
+            res_f = _run_single_fold_frame(t)
+            fold_outputs[(res_f["frame"], res_f["test_e"])] = res_f
+    else:
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            initializer=_init_fold_worker,
+            initargs=(shared_ctx,),
+        ) as ex:
+            for res_f in ex.map(_run_single_fold_frame, tasks):
+                fold_outputs[(res_f["frame"], res_f["test_e"])] = res_f
+
     results_by_frame: dict[str, Any] = {}
     l1_sigmas_by_frame: dict[str, dict[str, Any]] = {}
     l1_same_name_diag_by_frame: dict[str, Any] = {}
@@ -435,397 +933,31 @@ def evaluate_all_baselines_m1(
         rs_map = rs_tables["r_s_centered_um"] if frame == "centered" else rs_tables["r_s_fixed_um"]
         l1_sigmas_by_frame[frame] = {}
 
-        # Per-generator per-embryo storage
+        # Per-generator per-embryo storage (reassembled strictly in sorted fold order)
         gen_names = ("R", "L0", "L0_mean", "L1", "L2", "L2_B1")
         per_gen_emb: dict[str, dict[str, dict[str, Any]]] = {g: {} for g in gen_names}
         p2_per_gen_emb: dict[str, dict[str, dict[str, Any]]] = {g: {} for g in ("R", "ancestor", "L2_pooled")}
 
-        # Accumulate L1 same-name diagnostic counts by generation (both rollout and true mother pos)
         l1_rollout_same_by_gen: dict[int, list[float]] = {}
         l1_truepos_same_by_gen: dict[int, list[float]] = {}
         r_fallback_total = {"queries": 0, "fallbacks": 0}
         l0_unseen_total = 0
 
         for fold in folds:
-            fold_id = int(fold["fold_id"])
             test_e = fold["test_embryo"]
-            train_es = fold["train_embryos"]
-
-            et = traj_by_emb[test_e]
-            ec = cells_by_emb[test_e]
-            ee = events_by_emb[test_e]
-            ef_e = ef_by_emb[test_e]
-            eval_frames_list = [
-                (int(r.stage_min), int(r.frame), float(r.t_min)) for r in ef_e.itertuples(index=False)
-            ]
-            t_to_stage = {float(r.t_min): int(r.stage_min) for r in ef_e.itertuples(index=False)}
-            n_cells_by_s = {int(r.stage_min): int(r.n_cells) for r in ef_e.itertuples(index=False)}
-            stage_t_eval = {int(r.stage_min): float(r.t_min) for r in ef_e.itertuples(index=False)}
-            true_by_s = {int(s): true_stage_pos[(test_e, int(s))] for s in stages}
-
-            # Training mean coords & variances for P3 k-NN graph & Spearman rho
-            train_means_by_s, train_vars_by_s = _compute_train_stage_means_and_vars(
-                train_es, true_stage_pos, frame=frame, stages=stages
-            )
-            p3_knn_edges_by_s = {
-                int(s): build_training_knn_graph(train_means_by_s[int(s)], list(true_by_s[int(s)].keys()), k=P3_KNN_K)
-                for s in stages
-            }
-
-            # Prepare B2 training tables & test inputs
-            train_b2 = prepare_train_tables(
-                traj_df, cells_df, events_df, train_es, frame=frame, mode="B2"
-            )
-            b2_test = build_b2_test_inputs(test_e, et, ec, ee, eval_frames_list, frame=frame)
-
-            # Prepare B1 anonymized training tables & causal reveal test session
-            b1_traj, b1_cells, b1_events, _ = anonymize_training_tables(
-                train_b2.trajectories,
-                train_b2.cells,
-                train_b2.events,
-                base_seed=used_seeds["b1_anonymization_base"] + 1000 + fold_id,
-            )
-            b1_events = flag_division_events(b1_events, train_b2.last_frames, last_n_frames=2)
-            # Keep true mother names parallel to b1_events strictly inside evaluator for L1 same-name diagnostic!
-            # Rebuild exact parallel true mother names aligned with b1_events row order:
-            true_train_mothers_parallel: list[str] = []
-            for emb_tr in sorted(train_b2.trajectories["embryo"].astype(str).unique().tolist()):
-                ee_tr = train_b2.events[train_b2.events["embryo"] == emb_tr]
-                ee_tr_post = ee_tr[ee_tr["t_div_min"] > 0.0]
-                true_train_mothers_parallel.extend(ee_tr_post["mother"].astype(str).tolist())
-
-            train_b1 = prepare_train_tables(
-                b1_traj, b1_cells, b1_events, train_es, frame="fixed", mode="B1"
-            )
-            if len(true_train_mothers_parallel) != len(train_b1.events):
-                raise RuntimeError(
-                    f"B1 event alignment mismatch: {len(true_train_mothers_parallel)} vs {len(train_b1.events)}"
-                )
-            # Note: `b1_traj` and `b1_events` were ALREADY transformed into `frame` (centered or fixed) before anonymization!
-            train_b1.frame = frame
-            b1_test = build_b1_causal_session(
-                test_e, et, ec, ee, eval_frames_list, test_anon_maps[test_e], frame=frame
-            )
-
-            # Fit & sample all in-distribution generators
-            samples_by_gen: dict[str, dict[int, list[dict[str, np.ndarray]]]] = {}
-            b1_match_meta: dict[str, list[B1MatchResult]] = {}
-            fitted_gens: dict[str, BaseGenerator] = {}
-
-            # 1) R (M=16)
-            gen_r = ReferenceRGenerator()
-            gen_r.fit(train_b2, reg, mode="B2", frame=frame)
-            seeds_r = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["R"], M_REFERENCE_R)
-            df_r = gen_r.sample(b2_test, M=M_REFERENCE_R, seeds=seeds_r)
-            samples_by_gen["R"] = _samples_df_to_stage_dicts(df_r, t_to_stage, M_REFERENCE_R)
-            fitted_gens["R"] = gen_r
-            r_fallback_total["queries"] += gen_r.n_queries
-            r_fallback_total["fallbacks"] += gen_r.n_ancestor_fallbacks
-
-            # 2) L0 (M=32)
-            gen_l0 = L0Generator(deterministic_mean=False)
-            gen_l0.fit(train_b2, reg, mode="B2", frame=frame)
-            seeds_l0 = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["L0"], M_DEFAULT)
-            df_l0 = gen_l0.sample(b2_test, M=M_DEFAULT, seeds=seeds_l0)
-            samples_by_gen["L0"] = _samples_df_to_stage_dicts(df_l0, t_to_stage, M_DEFAULT)
-            fitted_gens["L0"] = gen_l0
-            l0_unseen_total += gen_l0.n_unseen_fallbacks
-
-            # 3) L0_mean (M=32)
-            gen_l0m = L0Generator(deterministic_mean=True)
-            gen_l0m.fit(train_b2, reg, mode="B2", frame=frame)
-            seeds_l0m = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["L0_mean"], M_DEFAULT)
-            df_l0m = gen_l0m.sample(b2_test, M=M_DEFAULT, seeds=seeds_l0m)
-            samples_by_gen["L0_mean"] = _samples_df_to_stage_dicts(df_l0m, t_to_stage, M_DEFAULT)
-            fitted_gens["L0_mean"] = gen_l0m
-
-            # 4) L1 (B1, M=32)
-            gen_l1 = L1Generator()
-            gen_l1.fit(train_b1, reg, mode="B1", frame=frame)
-            l1_sigmas_by_frame[frame][test_e] = gen_l1.get_registered_sigmas()
-            seeds_l1 = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["L1"], M_DEFAULT)
-            df_l1 = gen_l1.sample(b1_test, M=M_DEFAULT, seeds=seeds_l1)
-            raw_l1 = _samples_df_to_stage_dicts(df_l1, t_to_stage, M_DEFAULT)
-            mapped_l1, match_l1 = _apply_b1_matching_to_samples(
-                raw_l1, true_by_s, test_anon_maps[test_e], stages=stages
-            )
-            samples_by_gen["L1"] = mapped_l1
-            b1_match_meta["L1"] = match_l1
-            fitted_gens["L1"] = gen_l1
-
-            # L1 required same-name neighbor diagnostic:
-            # (a) under L1's own generated rollout mother positions
-            a2t_test = test_anon_maps[test_e].anon_to_true
-            for rec in gen_l1.last_rollout_query_records:
-                true_m = a2t_test.get(rec["mother_anon_key"], "")
-                nbr_names = [true_train_mothers_parallel[i] for i in rec["neighbor_train_event_indices"]]
-                frac_same = float(np.mean([nm == true_m for nm in nbr_names])) if nbr_names else float("nan")
-                l1_rollout_same_by_gen.setdefault(int(rec["mother_generation"]), []).append(frac_same)
-            # (b) under true test mother positions (for direct comparison with spec review §Q8)
-            et_f, ee_f = (center_trajectories_and_events(et, ee) if frame == "centered" else (et, ee))
-            ee_f_fl = flag_division_events(ee_f, {test_e: last_frames_all[test_e]}, last_n_frames=2)
-            ec_gen_map = {str(r.cell): int(r.generation) for r in ec[["cell", "generation"]].itertuples(index=False)}
-            for r in ee_f_fl[(~ee_f_fl["late_unconfirmed_2f"]) & (ee_f_fl["t_div_min"] > 0.0)].itertuples(index=False):
-                m_true = str(r.mother)
-                m_gen = ec_gen_map[m_true]
-                m_pos = np.array([r.mother_end_ap, r.mother_end_lr, r.mother_end_dv], dtype=np.float64)
-                _, _, nbr_ev_idx = gen_l1.query_division_neighbors_raw(m_pos, float(r.t_div_min), m_gen)
-                nbr_names = [true_train_mothers_parallel[int(i)] for i in nbr_ev_idx]
-                frac_same = float(np.mean([nm == m_true for nm in nbr_names])) if nbr_names else float("nan")
-                l1_truepos_same_by_gen.setdefault(m_gen, []).append(frac_same)
-
-            # 5) L2 (B2, M=32) and L2_B1 (same L2 samples scored under B1 by ignoring labels!)
-            gen_l2 = L2Generator()
-            gen_l2.fit(train_b2, reg, mode="B2", frame=frame)
-            seeds_l2 = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["L2"], M_DEFAULT)
-            df_l2 = gen_l2.sample(b2_test, M=M_DEFAULT, seeds=seeds_l2)
-            samples_by_gen["L2"] = _samples_df_to_stage_dicts(df_l2, t_to_stage, M_DEFAULT)
-            fitted_gens["L2"] = gen_l2
-
-            # L2_B1: relabel L2 output into test anonymous keys (ignoring labels) and run B1 tree DP!
-            t2a_test = test_anon_maps[test_e].true_to_anon
-            df_l2_anon = df_l2.copy()
-            df_l2_anon["cell_key"] = df_l2_anon["cell_key"].map(t2a_test)
-            raw_l2_b1 = _samples_df_to_stage_dicts(df_l2_anon, t_to_stage, M_DEFAULT)
-            mapped_l2_b1, match_l2_b1 = _apply_b1_matching_to_samples(
-                raw_l2_b1, true_by_s, test_anon_maps[test_e], stages=stages
-            )
-            samples_by_gen["L2_B1"] = mapped_l2_b1
-            b1_match_meta["L2_B1"] = match_l2_b1
-
-            # --- Score P1, P3, P4, and Secondary Endpoints for every generator on this fold ---
+            res_f = fold_outputs[(frame, test_e)]
+            l1_sigmas_by_frame[frame][test_e] = res_f["l1_sigmas"]
             for g_name in gen_names:
-                s_dicts_by_s = samples_by_gen[g_name]
-                rmse_s: dict[int, float] = {}
-                mvm_s: dict[int, float] = {}
-                p3_loc_s: dict[int, float] = {}
-                p3_full_s: dict[int, float] = {}
-                p3_pair_s: dict[int, float] = {}
-                p4_f1_by_thr: dict[str, dict[int, float]] = {f"{t:.1f}": {} for t in p4_thresholds}
-                p4_jac_by_thr: dict[str, dict[int, float]] = {f"{t:.1f}": {} for t in p4_thresholds}
-
-                cov90_s: dict[int, float] = {}
-                wid90_s: dict[int, float] = {}
-                vrho_s: dict[int, float] = {}
-                ov2_s: dict[int, float] = {}
-                ovp01_s: dict[int, float] = {}
-                oob_s: dict[int, float] = {}
-                cent_err_s: dict[int, float] = {}
-
-                do_sec = g_name in compute_secondary_for
-
-                for s in stages:
-                    s_i = int(s)
-                    sd_list = s_dicts_by_s[s_i]
-                    td = true_by_s[s_i]
-                    rs_val = float(rs_map[s_i])
-
-                    rmse_val, mvm_val = compute_stage_rmse_sample_vs_sample(sd_list, td, frame=frame)
-                    rmse_s[s_i] = rmse_val
-                    mvm_s[s_i] = mvm_val
-
-                    p3_loc_s[s_i] = compute_local_knn_p3_stage(sd_list, td, p3_knn_edges_by_s[s_i], rs_val)
-                    p3_full_s[s_i] = compute_full_vector_p3_stage(sd_list, td, rs_val, frame=frame)
-                    p3_pair_s[s_i] = compute_pairwise_distance_rms_stage(sd_list, td)
-
-                    # P4: Delaunay on ALL generated cells -> filter <= d_b -> restrict to V_eval x V_eval
-                    ent = p4_cache[(test_e, s_i)]
-                    v_eval = ent["v_eval"]
-                    c_bin = ent["cell_bin"]
-                    # Run Delaunay ONCE per sample at stage s, then sweep the 3 thresholds!
-                    sample_veval_edges: list[dict[tuple[str, str], float]] = []
-                    from embryo4d.eval.metrics import delaunay_edge_lengths_all
-                    for sd in sd_list:
-                        if len(sd) < 2:
-                            sample_veval_edges.append({})
-                            continue
-                        names_all = list(sd.keys())
-                        coords_all = np.array([sd[k] for k in names_all], dtype=np.float64)
-                        elens = delaunay_edge_lengths_all(coords_all, names_all)
-                        sample_veval_edges.append(
-                            {e: d for e, d in elens.items() if (e[0] in v_eval and e[1] in v_eval)}
-                        )
-
-                    for thr in p4_thresholds:
-                        thr_k = f"{thr:.1f}"
-                        db = p4_calib_by_fold[test_e][thr_k]["db_by_bin"][c_bin]
-                        ref_e = ent["ref_edges_by_thr"][float(thr)]
-                        f1s = []
-                        jacs = []
-                        for velens in sample_veval_edges:
-                            pred_e = {e for e, d in velens.items() if d <= db}
-                            f1_v, jac_v, _, _, _ = contact_f1_jaccard(pred_e, ref_e)
-                            f1s.append(f1_v)
-                            jacs.append(jac_v)
-                        p4_f1_by_thr[thr_k][s_i] = float(np.mean(f1s))
-                        p4_jac_by_thr[thr_k][s_i] = float(np.mean(jacs))
-
-                    if do_sec:
-                        c90, w90 = compute_coverage_and_width_stage(sd_list, td, frame=frame)
-                        cov90_s[s_i] = c90
-                        wid90_s[s_i] = w90
-                        vrho_s[s_i] = compute_variance_rank_corr_stage(sd_list, train_vars_by_s[s_i], frame=frame)
-                        ov2_list = [compute_overlap_rate(np.array(list(sd.values())), 2.0) for sd in sd_list if len(sd) >= 2]
-                        ovp_list = [compute_overlap_rate(np.array(list(sd.values())), real_nn_p01[s_i]) for sd in sd_list if len(sd) >= 2]
-                        ov2_s[s_i] = float(np.mean(ov2_list)) if ov2_list else float("nan")
-                        ovp01_s[s_i] = float(np.mean(ovp_list)) if ovp_list else float("nan")
-                        if frame == "fixed":
-                            oob_list = [
-                                compute_envelope_oob_rate(np.array(list(sd.values())), envelopes_by_embryo[test_e])
-                                for sd in sd_list if len(sd) > 0
-                            ]
-                            oob_s[s_i] = float(np.mean(oob_list)) if oob_list else float("nan")
-                            cent_err_s[s_i] = compute_centroid_error_stage(sd_list, td)
-                        else:
-                            # Also check envelope OOB on centered coordinates relative to t0 envelope (centered at 0)
-                            oob_list = [
-                                compute_envelope_oob_rate(np.array(list(sd.values())), envelopes_by_embryo[test_e])
-                                for sd in sd_list if len(sd) > 0
-                            ]
-                            oob_s[s_i] = float(np.mean(oob_list)) if oob_list else float("nan")
-
-                # Chirality at s=10
-                chirality = compute_chirality_pass_rate(s_dicts_by_s[10]) if do_sec else float("nan")
-
-                # Single-step division axis error (on primary centered frame for R, L0, L1, L2)
-                div_axis_res = None
-                if frame == "centered" and g_name in ("R", "L0", "L1", "L2"):
-                    g_obj = fitted_gens[g_name]
-                    g_mode = "B1" if g_name == "L1" else "B2"
-                    g_M = M_REFERENCE_R if g_name == "R" else M_DEFAULT
-                    g_seeds = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx[g_name], g_M)
-                    pi_l = [mr.anon_to_true for mr in b1_match_meta["L1"]] if g_name == "L1" else None
-                    div_axis_res = _evaluate_single_step_division_axes(
-                        generator=g_obj,
-                        mode=g_mode,
-                        frame=frame,
-                        test_emb=test_e,
-                        et=et,
-                        ec=ec,
-                        ee=ee,
-                        last_frame=last_frames_all[test_e],
-                        seeds=g_seeds,
-                        M=g_M,
-                        anon_map=test_anon_maps[test_e] if g_name == "L1" else None,
-                        pi_list=pi_l,
-                        fate_h_map=fate_h_map,
-                    )
-
-                rec_out: dict[str, Any] = {
-                    "rmse_by_stage": rmse_s,
-                    "rmse_norm_by_stage": {s: rmse_s[s] / float(rs_map[s]) for s in stages},
-                    "mvm_rmse_by_stage": mvm_s,
-                    "mvm_rmse_norm_by_stage": {s: mvm_s[s] / float(rs_map[s]) for s in stages},
-                    "p3_local_by_stage": p3_loc_s,
-                    "p3_local_agg": aggregate_across_stages(p3_loc_s, n_cells_by_s, stages),
-                    "p3_full_by_stage": p3_full_s,
-                    "p3_full_agg": aggregate_across_stages(p3_full_s, n_cells_by_s, stages),
-                    "p3_pair_rms_by_stage": p3_pair_s,
-                    "p3_pair_rms_agg": aggregate_across_stages(p3_pair_s, n_cells_by_s, stages),
-                    "p4_f1_by_thr": {
-                        tk: {
-                            "by_stage": p4_f1_by_thr[tk],
-                            "agg": aggregate_across_stages(p4_f1_by_thr[tk], n_cells_by_s, stages),
-                        }
-                        for tk in p4_f1_by_thr
-                    },
-                    "p4_jaccard_by_thr": {
-                        tk: {
-                            "by_stage": p4_jac_by_thr[tk],
-                            "agg": aggregate_across_stages(p4_jac_by_thr[tk], n_cells_by_s, stages),
-                        }
-                        for tk in p4_jac_by_thr
-                    },
-                    "n_cells_by_stage": n_cells_by_s,
-                }
-                if g_name in b1_match_meta:
-                    mrs = b1_match_meta[g_name]
-                    rec_out["b1_matching"] = {
-                        "mean_n_swaps": float(np.mean([x.n_swaps for x in mrs])),
-                        "mean_matched_fraction": float(np.mean([x.matched_fraction for x in mrs])),
-                        "min_matched_fraction": float(np.min([x.matched_fraction for x in mrs])),
-                    }
-                if do_sec:
-                    rec_out["secondary"] = {
-                        "coverage_90_macro": float(np.nanmean(list(cov90_s.values()))),
-                        "width_90_um_macro": float(np.nanmean(list(wid90_s.values()))),
-                        "variance_spearman_macro": float(np.nanmean(list(vrho_s.values()))),
-                        "overlap_lt_2um_macro": float(np.nanmean(list(ov2_s.values()))),
-                        "overlap_lt_p01_real_macro": float(np.nanmean(list(ovp01_s.values()))),
-                        "envelope_oob_macro": float(np.nanmean(list(oob_s.values()))),
-                        "envelope_oob_by_stage": oob_s,
-                        "chirality_s10": chirality,
-                        "centroid_error_um_macro": float(np.nanmean(list(cent_err_s.values()))) if cent_err_s else float("nan"),
-                        "centroid_error_by_stage": cent_err_s,
-                        "division_axis": div_axis_res,
-                    }
-                per_gen_emb[g_name][test_e] = rec_out
-
-            # --- P2 Holdout branches evaluation on this fold ---
-            train_b2_ho = prepare_train_tables(
-                traj_df, cells_df, events_df, train_es, frame=frame, mode="B2", drop_descendants=all_holdout_desc
-            )
-            gen_anc = AncestorExtrapolationGenerator()
-            gen_anc.fit(train_b2_ho, reg, mode="B2", frame=frame)
-            seeds_anc = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["ancestor"], M_DEFAULT)
-            df_anc = gen_anc.sample(b2_test, M=M_DEFAULT, seeds=seeds_anc)
-            samples_anc = _samples_df_to_stage_dicts(df_anc, t_to_stage, M_DEFAULT)
-
-            gen_l2_ho = L2Generator()
-            gen_l2_ho.fit(train_b2_ho, reg, mode="B2", frame=frame)
-            seeds_l2_ho = make_sample_seeds(used_seeds["sampling_base"], fold_id, gen_seed_idx["L2_pooled"], M_DEFAULT)
-            df_l2_ho = gen_l2_ho.sample(b2_test, M=M_DEFAULT, seeds=seeds_l2_ho)
-            samples_l2_ho = _samples_df_to_stage_dicts(df_l2_ho, t_to_stage, M_DEFAULT)
-
-            p2_samples_map = {"R": samples_by_gen["R"], "ancestor": samples_anc, "L2_pooled": samples_l2_ho}
-
-            for p2_g, p2_sdicts in p2_samples_map.items():
-                per_root_norm_rmse: dict[str, float] = {}
-                per_root_stages: dict[str, list[int]] = {}
-                for root in selected_roots:
-                    t_div_r = root_div_t[(test_e, root)]
-                    desc = subtree_desc[root]
-                    st_vals: list[float] = []
-                    used_s: list[int] = []
-                    for s in stages:
-                        s_i = int(s)
-                        if stage_t_eval[s_i] <= t_div_r:
-                            continue
-                        td = true_by_s[s_i]
-                        if not (set(td.keys()) & desc):
-                            continue
-                        rmse_r, _ = compute_stage_rmse_sample_vs_sample(
-                            p2_sdicts[s_i], td, frame=frame, subset_cells=desc, center_on_all_cells=True
-                        )
-                        if np.isfinite(rmse_r):
-                            st_vals.append(rmse_r / float(rs_map[s_i]))
-                            used_s.append(s_i)
-                    per_root_norm_rmse[root] = float(np.mean(st_vals)) if st_vals else float("nan")
-                    per_root_stages[root] = used_s
-
-                # Cell-pooled across all 8 subtrees (post-root-division descendants per stage)
-                pooled_stage_vals: list[float] = []
-                for s in stages:
-                    s_i = int(s)
-                    active_ho_desc: set[str] = set()
-                    for root in selected_roots:
-                        if stage_t_eval[s_i] > root_div_t[(test_e, root)]:
-                            active_ho_desc |= subtree_desc[root]
-                    td = true_by_s[s_i]
-                    if not (set(td.keys()) & active_ho_desc):
-                        continue
-                    rmse_p, _ = compute_stage_rmse_sample_vs_sample(
-                        p2_sdicts[s_i], td, frame=frame, subset_cells=active_ho_desc, center_on_all_cells=True
-                    )
-                    if np.isfinite(rmse_p):
-                        pooled_stage_vals.append(rmse_p / float(rs_map[s_i]))
-
-                p2_per_gen_emb[p2_g][test_e] = {
-                    "per_root_norm_rmse": per_root_norm_rmse,
-                    "equal_weight_8_roots_norm_rmse": float(np.mean(list(per_root_norm_rmse.values()))),
-                    "cell_pooled_norm_rmse": float(np.mean(pooled_stage_vals)) if pooled_stage_vals else float("nan"),
-                    "per_root_stages": per_root_stages,
-                }
+                per_gen_emb[g_name][test_e] = res_f["per_gen"][g_name]
+            for p2_g in ("R", "ancestor", "L2_pooled"):
+                p2_per_gen_emb[p2_g][test_e] = res_f["p2_per_gen"][p2_g]
+            for g_k, vals in res_f["l1_rollout_same"].items():
+                l1_rollout_same_by_gen.setdefault(int(g_k), []).extend(vals)
+            for g_k, vals in res_f["l1_truepos_same"].items():
+                l1_truepos_same_by_gen.setdefault(int(g_k), []).extend(vals)
+            r_fallback_total["queries"] += res_f["r_queries"]
+            r_fallback_total["fallbacks"] += res_f["r_fallbacks"]
+            l0_unseen_total += res_f["l0_unseen"]
 
         # --- Aggregate across all 17 embryos for this frame ---
         # Compute P1 Delta_R and Delta_L0 for every generator
@@ -1080,13 +1212,20 @@ def evaluate_all_baselines_m1(
     ft_smoke = et_smoke.groupby("frame")["t_min"].first().to_dict()
     ho_eval_frames = [(None, fr, float(ft_smoke[fr])) for fr in ho_frames_unique]
 
-    # Strip held-out frames from training embryos too when fitting for held-out frame test
+    # Strip held-out frames from training embryos too (both trajectories AND events referencing held-out frames!)
     all_t0_map = {e: int(transforms_by_embryo[e]["frame_t0"]) for e in embryos}
-    ho_train_mask = (traj_df["frame"].to_numpy(dtype=np.int64) > traj_df["embryo"].map(all_t0_map).to_numpy(dtype=np.int64)) & (
-        ((traj_df["frame"].to_numpy(dtype=np.int64) - traj_df["embryo"].map(all_t0_map).to_numpy(dtype=np.int64)) % 4) == 2
+    traj_t0 = traj_df["embryo"].map(all_t0_map).to_numpy(dtype=np.int64)
+    traj_fr = traj_df["frame"].to_numpy(dtype=np.int64)
+    ho_train_mask = (traj_fr > traj_t0) & (((traj_fr - traj_t0) % 4) == 2)
+    ev_t0 = events_df["embryo"].map(all_t0_map).to_numpy(dtype=np.int64)
+    ev_mf = events_df["mother_end_frame"].to_numpy(dtype=np.int64)
+    ev_bf = events_df["birth_frame"].to_numpy(dtype=np.int64)
+    ho_ev_mask = (
+        ((ev_mf > ev_t0) & (((ev_mf - ev_t0) % 4) == 2))
+        | ((ev_bf > ev_t0) & (((ev_bf - ev_t0) % 4) == 2))
     )
     train_ho_b2 = prepare_train_tables(
-        traj_df.loc[~ho_train_mask], cells_df, events_df, smoke_train_es, frame="centered", mode="B2"
+        traj_df.loc[~ho_train_mask], cells_df, events_df.loc[~ho_ev_mask], smoke_train_es, frame="centered", mode="B2"
     )
     b2_ho_test = build_b2_test_inputs(smoke_emb, et_smoke, ec_smoke, ee_smoke, ho_eval_frames, frame="centered")
     for name_s, gen_s, m_s in (("L0", L0Generator(), M_DEFAULT), ("R", ReferenceRGenerator(), M_REFERENCE_R)):

@@ -242,3 +242,67 @@ def test_all_six_generators_conform_to_interface() -> None:
     out_l1 = gen_l1.sample(b1_test, M=4, seeds=[21, 22, 23, 24])
     assert list(out_l1.columns) == list(SAMPLE_COLUMNS)
     assert not out_l1[["ap", "lr", "dv"]].isna().any().any()
+
+
+def test_l1_fast_interp_and_topk_exact_equivalence() -> None:
+    """Fast vectorized L1 helpers match np.interp and mergesort argsort bit-for-bit."""
+    rng = np.random.default_rng(777)
+
+    # 1. _eval_interphase_pos vs 3x np.interp (including duplicate rel_t[0]==rel_t[1]==0.0 and boundaries)
+    rel_t = np.array([0.0, 0.0, 1.39, 2.78, 5.56, 8.34], dtype=np.float64)
+    rel_d = np.vstack((np.zeros((2, 3)), rng.normal(0.0, 3.0, size=(4, 3))))
+    bpos = np.array([1.2, -3.4, 5.6], dtype=np.float64)
+    for t_now in (-1.0, 0.0, 0.5, 1.39, 2.0, 4.17, 8.34, 15.0):
+        got = L1Generator._eval_interphase_pos(bpos, 10.0, rel_t, rel_d, 10.0 + t_now)
+        tau = max(0.0, t_now)
+        exp = bpos + np.array([np.interp(tau, rel_t, rel_d[:, ax]) for ax in range(3)], dtype=np.float64)
+        np.testing.assert_allclose(got, exp, atol=1e-13, rtol=0.0)
+
+    # 2. _top_k_stable_indices vs np.argsort(..., kind='mergesort')[:k] including exact ties at boundary
+    for dists in (
+        rng.uniform(0.0, 10.0, size=500),
+        np.array([2.0, 1.0, 2.0, 0.5, 2.0, 2.0, 3.0, 1.0, 2.0, 0.5, 2.0], dtype=np.float64),
+    ):
+        for k_eff in (1, 3, 5, 10, len(dists)):
+            got = L1Generator._top_k_stable_indices(dists, k_eff)
+            exp = np.argsort(dists, kind="mergesort")[:k_eff]
+            np.testing.assert_array_equal(got, exp)
+
+
+def test_calibrate_db_vectorized_matches_bruteforce() -> None:
+    """Vectorized sorted TP/FP calibration matches naive set-comprehension sweep bit-for-bit."""
+    from embryo4d.eval.constants import DB_GRID_UM
+    from embryo4d.eval.metrics import calibrate_db_for_fold, contact_f1_jaccard
+
+    rng = np.random.default_rng(123)
+    stage_cache = {}
+    embs = ["E1", "E2", "E3"]
+    stages = (10, 50, 120)
+    bins = {10: "<16", 50: "16-64", 120: "64-180"}
+    for emb in embs:
+        for s in stages:
+            veval_lens = {(f"c{i}", f"c{j}"): float(rng.uniform(2.0, 15.0)) for i in range(12) for j in range(i + 1, 12)}
+            ref_edges = {e for e, d in veval_lens.items() if d < 6.5 or (d < 8.5 and rng.random() < 0.3)}
+            tp_d = np.asarray(sorted(d for e, d in veval_lens.items() if e in ref_edges), dtype=np.float64)
+            fp_d = np.asarray(sorted(d for e, d in veval_lens.items() if e not in ref_edges), dtype=np.float64)
+            stage_cache[(emb, s)] = {
+                "cell_bin": bins[s],
+                "true_delaunay_veval_edge_lengths": veval_lens,
+                "ref_edges_by_thr": {1.0: ref_edges},
+                "sorted_tp_fp_by_thr": {1.0: (tp_d, fp_d, len(ref_edges))},
+            }
+
+    fast = calibrate_db_for_fold(embs, stage_cache, threshold_um2=1.0, stages=stages, db_grid=DB_GRID_UM)
+    for b_name in ("<16", "16-64", "64-180"):
+        entries = [stage_cache[(e, s)] for e in embs for s in stages if stage_cache[(e, s)]["cell_bin"] == b_name]
+        best_f1, best_d = -1.0, float(DB_GRID_UM[0])
+        for d in DB_GRID_UM:
+            f1s = [
+                contact_f1_jaccard({e for e, dist in ent["true_delaunay_veval_edge_lengths"].items() if dist <= d}, ent["ref_edges_by_thr"][1.0])[0]
+                for ent in entries
+            ]
+            m = float(np.mean(f1s))
+            if m > best_f1 + 1e-12:
+                best_f1, best_d = m, float(d)
+        assert fast["db_by_bin"][b_name] == pytest.approx(best_d, abs=1e-12)
+        assert fast["train_mean_f1_by_bin"][b_name] == pytest.approx(best_f1, abs=1e-12)

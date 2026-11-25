@@ -42,6 +42,12 @@ def main() -> None:
         default=None,
         help="Optional subset of test embryos to re-run (e.g. --folds Sample04 Sample05) for independent audit.",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Number of parallel worker processes across (frame, fold) tasks (default: auto up to 8; 1 = sequential).",
+    )
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -80,6 +86,8 @@ def main() -> None:
         tx_by_embryo[emb] = json.loads(tp.read_text(encoding="utf-8"))
 
         ep = m1_dir / "embryo_envelope" / f"{emb}.json"
+        if not ep.is_file():
+            ep = derived / "m1" / "embryo_envelope" / f"{emb}.json"
         if not ep.is_file():
             raise FileNotFoundError(f"Missing T2 embryo envelope {ep}; run scripts/run_m1_envelope.py first.")
         env_paths.append(ep)
@@ -131,6 +139,7 @@ def main() -> None:
         seeds=DEFAULT_SEEDS,
         stages=STAGES_MIN,
         subset_folds=args.folds,
+        max_workers=args.workers,
     )
 
     eval_embs = sorted(args.folds) if args.folds else sorted(cfg.embryos)

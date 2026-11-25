@@ -215,6 +215,17 @@ class L1Generator(BaseGenerator):
         return min(pools.keys())
 
     @staticmethod
+    def _top_k_stable_indices(dists: np.ndarray, k_eff: int) -> np.ndarray:
+        """Exact O(N) equivalent of `np.argsort(dists, kind='mergesort')[:k_eff]`."""
+        n = len(dists)
+        if k_eff >= n:
+            return np.argsort(dists, kind="mergesort")
+        part = np.argpartition(dists, k_eff - 1)
+        thresh = dists[part[k_eff - 1]]
+        cand = np.flatnonzero(dists <= thresh)
+        return cand[np.argsort(dists[cand], kind="mergesort")[:k_eff]]
+
+    @staticmethod
     def _eval_interphase_pos(
         birth_pos: np.ndarray,
         birth_t: float,
@@ -222,11 +233,16 @@ class L1Generator(BaseGenerator):
         rel_d: np.ndarray,
         t_now: float,
     ) -> np.ndarray:
-        tau = max(0.0, float(t_now) - float(birth_t))
-        if len(rel_t) == 1:
+        tau = float(t_now) - float(birth_t)
+        if tau <= rel_t[0] or len(rel_t) == 1:
             return birth_pos + rel_d[0]
-        disp = np.array([np.interp(tau, rel_t, rel_d[:, ax]) for ax in range(3)], dtype=np.float64)
-        return birth_pos + disp
+        if tau >= rel_t[-1]:
+            return birth_pos + rel_d[-1]
+        idx = int(np.searchsorted(rel_t, tau, side="right"))
+        t0 = float(rel_t[idx - 1])
+        t1 = float(rel_t[idx])
+        w = (tau - t0) / (t1 - t0)
+        return birth_pos + rel_d[idx - 1] + w * (rel_d[idx] - rel_d[idx - 1])
 
     def _pick_interphase_traj(
         self,
@@ -237,21 +253,29 @@ class L1Generator(BaseGenerator):
         is_t0: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         if is_t0 and self.t0_pool:
-            dists = np.linalg.norm(self.t0_pool["pos"] - birth_pos[None, :], axis=1) / self.t0_sigma_pos
+            pos_arr = self.t0_pool["pos"]
+            dx = pos_arr[:, 0] - birth_pos[0]
+            dy = pos_arr[:, 1] - birth_pos[1]
+            dz = pos_arr[:, 2] - birth_pos[2]
+            dists = np.sqrt(dx * dx + dy * dy + dz * dz) / self.t0_sigma_pos
             k_eff = min(self.k, len(dists))
-            nbrs = np.argsort(dists, kind="mergesort")[:k_eff]
+            nbrs = self._top_k_stable_indices(dists, k_eff)
             pick = int(nbrs[int(rng.integers(0, k_eff))])
             return self.t0_pool["rel_times"][pick], self.t0_pool["rel_disps"][pick]
 
         g_use = self._resolve_pool_gen(gen, self.inter_pools)
         pool = self.inter_pools[g_use]
         sig = self.inter_sigmas[g_use]
+        pos_arr = pool["birth_pos"]
+        dx = pos_arr[:, 0] - birth_pos[0]
+        dy = pos_arr[:, 1] - birth_pos[1]
+        dz = pos_arr[:, 2] - birth_pos[2]
         dists = (
-            np.linalg.norm(pool["birth_pos"] - birth_pos[None, :], axis=1) / sig["sigma_pos_um"]
+            np.sqrt(dx * dx + dy * dy + dz * dz) / sig["sigma_pos_um"]
             + np.abs(pool["birth_t"] - float(birth_t)) / sig["sigma_t_min"]
         )
         k_eff = min(self.k, len(dists))
-        nbrs = np.argsort(dists, kind="mergesort")[:k_eff]
+        nbrs = self._top_k_stable_indices(dists, k_eff)
         pick = int(nbrs[int(rng.integers(0, k_eff))])
         return pool["rel_times"][pick], pool["rel_disps"][pick]
 
@@ -265,12 +289,16 @@ class L1Generator(BaseGenerator):
         g_use = self._resolve_pool_gen(mother_gen, self.div_pools)
         pool = self.div_pools[g_use]
         sig = self.div_sigmas[g_use]
+        pos_arr = pool["pos"]
+        dx = pos_arr[:, 0] - mother_pos[0]
+        dy = pos_arr[:, 1] - mother_pos[1]
+        dz = pos_arr[:, 2] - mother_pos[2]
         dists = (
-            np.linalg.norm(pool["pos"] - mother_pos[None, :], axis=1) / sig["sigma_pos_um"]
+            np.sqrt(dx * dx + dy * dy + dz * dz) / sig["sigma_pos_um"]
             + np.abs(pool["t_div"] - float(t_div)) / sig["sigma_t_min"]
         )
         k_eff = min(self.k, len(dists))
-        nbr_local = np.argsort(dists, kind="mergesort")[:k_eff]
+        nbr_local = self._top_k_stable_indices(dists, k_eff)
         nbr_ev_idx = pool["event_idx"][nbr_local]
         return g_use, nbr_local, nbr_ev_idx
 

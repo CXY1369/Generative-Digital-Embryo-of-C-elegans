@@ -387,6 +387,16 @@ def precompute_true_delaunay_for_stages(
                 float(thr): extract_reference_contacts_for_frame(stat_df, fr, v_eval, float(thr))
                 for thr in thresholds
             }
+            # Pre-split sorted Delaunay edge distances into TP vs FP per threshold for O(log E) exact d_b calibration
+            sorted_tp_fp_by_thr: dict[float, tuple[np.ndarray, np.ndarray, int]] = {}
+            for thr_f, ref_set in ref_by_thr.items():
+                tp_d = sorted(dist for e, dist in veval_edge_lens.items() if e in ref_set)
+                fp_d = sorted(dist for e, dist in veval_edge_lens.items() if e not in ref_set)
+                sorted_tp_fp_by_thr[thr_f] = (
+                    np.asarray(tp_d, dtype=np.float64),
+                    np.asarray(fp_d, dtype=np.float64),
+                    len(ref_set),
+                )
             n_v = len(v_eval)
             max_pairs = n_v * (n_v - 1) // 2
             cache[(emb_s, s)] = {
@@ -400,6 +410,7 @@ def precompute_true_delaunay_for_stages(
                 "max_pairs": max_pairs,
                 "true_delaunay_veval_edge_lengths": veval_edge_lens,
                 "ref_edges_by_thr": ref_by_thr,
+                "sorted_tp_fp_by_thr": sorted_tp_fp_by_thr,
             }
     return cache
 
@@ -419,6 +430,8 @@ def calibrate_db_for_fold(
             entry = stage_cache[(emb, int(s))]
             by_bin_entries[entry["cell_bin"]].append(entry)
 
+    db_arr = np.asarray(db_grid, dtype=np.float64)
+    thr_f = float(threshold_um2)
     best_db: dict[str, float] = {}
     best_train_f1: dict[str, float] = {}
     n_train_frames: dict[str, int] = {}
@@ -431,26 +444,28 @@ def calibrate_db_for_fold(
             best_train_f1[lbl] = float("nan")
             continue
 
+        # Exact vectorized sweep across all d_b in db_grid via sorted TP/FP edge distances
+        f1_sum = np.zeros(len(db_arr), dtype=np.float64)
+        for ent in entries:
+            tp_d, fp_d, n_ref = ent["sorted_tp_fp_by_thr"][thr_f]
+            tp = np.searchsorted(tp_d, db_arr, side="right")
+            fp = np.searchsorted(fp_d, db_arr, side="right")
+            denom = tp + fp + n_ref
+            f1_vec = np.where(denom == 0, 1.0, (2.0 * tp) / np.maximum(denom, 1))
+            f1_sum += f1_vec
+
+        mean_f1_vec = f1_sum / float(len(entries))
         best_val = -1.0
-        best_d = float(db_grid[0])
-        for d in db_grid:
-            f1s: list[float] = []
-            for ent in entries:
-                pred_e = {
-                    e for e, dist in ent["true_delaunay_veval_edge_lengths"].items() if dist <= d
-                }
-                ref_e = ent["ref_edges_by_thr"][float(threshold_um2)]
-                f1, _, _, _, _ = contact_f1_jaccard(pred_e, ref_e)
-                f1s.append(f1)
-            mean_f1 = float(np.mean(f1s))
-            if mean_f1 > best_val + 1e-12:
-                best_val = mean_f1
-                best_d = float(d)
+        best_d = float(db_arr[0])
+        for d_val, mf1 in zip(db_arr.tolist(), mean_f1_vec.tolist()):
+            if mf1 > best_val + 1e-12:
+                best_val = mf1
+                best_d = float(d_val)
         best_db[lbl] = best_d
         best_train_f1[lbl] = best_val
 
     return {
-        "threshold_um2": float(threshold_um2),
+        "threshold_um2": thr_f,
         "db_by_bin": best_db,
         "train_mean_f1_by_bin": best_train_f1,
         "n_train_frames_by_bin": n_train_frames,
