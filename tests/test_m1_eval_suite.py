@@ -1028,3 +1028,12 @@ def test_20_compare_script_exit_codes(tmp_path: Path) -> None:
     changed = copy.deepcopy(base)
     changed["eval_results"]["diagnostics"]["L1"]["x"] = 2.0
     assert run(changed) == 1
+
+
+def test_21_runner_b1_centering_and_penalty_wiring() -> None:
+    src = inspect.getsource(runner_module._run_single_fold_frame)
+    assert src.count("is_b1 = g_name in b1_match_meta") == 1
+    assert src.count("center_each_side_on_all_cells=is_b1") == 5
+    assert src.count("missing_penalty_r_s=rs_val if is_b1 else None") == 1
+    assert src.count("center_each_side_on_all_cells=p2_g in P2_B1_GENERATORS") == 2
+    assert src.count("missing_penalty_r_s=float(rs_map[s_i]) if p2_g in P2_B1_GENERATORS else None") == 2
