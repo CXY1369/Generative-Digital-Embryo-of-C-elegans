@@ -22,6 +22,7 @@ from embryo4d.baselines.base import (
     BaseGenerator,
     build_b2_test_inputs,
     prepare_train_tables,
+    TrainTables,
 )
 from embryo4d.baselines.l0 import L0Generator
 from embryo4d.baselines.l1 import L1Generator
@@ -337,6 +338,32 @@ def _init_worker(ctx: dict[str, Any]) -> None:
     _WORKER_CTX = ctx
 
 
+def build_unit_train_tables(
+    traj_df: pd.DataFrame,
+    cells_df: pd.DataFrame,
+    events_df: pd.DataFrame,
+    embryos: list[str] | tuple[str, ...],
+    fold_id: int,
+    frame: str,
+    b1_anonymization_base: int,
+) -> tuple[TrainTables, TrainTables]:
+    """Build the B2 and anonymized B1 tables for one evaluation unit."""
+    train_es = sorted(embryos)
+    train_b2 = prepare_train_tables(traj_df, cells_df, events_df, train_es, frame=frame, mode="B2")
+    b1_traj, b1_cells, b1_events, _ = anonymize_training_tables(
+        train_b2.trajectories,
+        train_b2.cells,
+        train_b2.events,
+        base_seed=b1_anonymization_base + 1000 + fold_id,
+    )
+    b1_events = flag_division_events(b1_events, train_b2.last_frames, last_n_frames=2)
+    train_b1 = prepare_train_tables(
+        b1_traj, b1_cells, b1_events, train_es, frame="fixed", mode="B1"
+    )
+    train_b1.frame = frame
+    return train_b2, train_b1
+
+
 def _run_unit(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
     """Run one parameterized M1/M2 evaluation unit."""
     frame, unit = task
@@ -372,18 +399,15 @@ def _run_unit(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
     train_means_by_s, train_vars_by_s = _compute_train_stage_means_and_vars(
         train_es, true_stage_pos, frame=frame, stages=stages
     )
-    train_b2 = prepare_train_tables(traj_df, cells_df, events_df, train_es, frame=frame, mode="B2")
-    b1_traj, b1_cells, b1_events, _ = anonymize_training_tables(
-        train_b2.trajectories,
-        train_b2.cells,
-        train_b2.events,
-        base_seed=used_seeds["b1_anonymization_base"] + 1000 + fold_id,
+    train_b2, train_b1 = build_unit_train_tables(
+        traj_df,
+        cells_df,
+        events_df,
+        train_es,
+        fold_id,
+        frame,
+        used_seeds["b1_anonymization_base"],
     )
-    b1_events = flag_division_events(b1_events, train_b2.last_frames, last_n_frames=2)
-    train_b1 = prepare_train_tables(
-        b1_traj, b1_cells, b1_events, train_es, frame="fixed", mode="B1"
-    )
-    train_b1.frame = frame
 
     fitted: dict[str, BaseGenerator] = {}
     spec_by_name = {spec.name: spec for spec in specs}

@@ -15,7 +15,7 @@ import pandas as pd
 import pytest
 import yaml
 
-from embryo4d.baselines.base import BaseGenerator
+from embryo4d.baselines.base import BaseGenerator, TrainTables
 from embryo4d.eval.anonymize import (
     CausalDivisionEvent,
     CausalDisappearEvent,
@@ -106,7 +106,7 @@ def _empty_data() -> HarnessData:
 def test_m2_harness_01_closed_import_set() -> None:
     expected = {
         "embryo4d.audit.flags": ("compute_embryo_last_frames", "flag_division_events"),
-        "embryo4d.baselines.base": ("BaseGenerator", "build_b2_test_inputs", "center_trajectories_and_events", "prepare_train_tables"),
+        "embryo4d.baselines.base": ("BaseGenerator", "TrainTables", "build_b2_test_inputs", "center_trajectories_and_events", "prepare_train_tables"),
         "embryo4d.baselines.l0": ("L0Generator",),
         "embryo4d.baselines.l1": ("L1Generator",),
         "embryo4d.baselines.l2": ("L2Generator",),
