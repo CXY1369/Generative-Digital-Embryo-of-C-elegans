@@ -17,6 +17,7 @@ dependencies = [
     "matplotlib",
     "openpyxl",
     "pytest",
+    "torch==2.15.0",
 ]
 
 [tool.setuptools.packages.find]
