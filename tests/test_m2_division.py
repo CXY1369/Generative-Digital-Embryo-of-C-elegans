@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 
 import numpy as np
@@ -47,7 +48,7 @@ def _synthetic_train(group: str, d: int, seed: int = 0) -> tuple[TrainingSet, np
     for f, (raw, off, ls, unit) in enumerate(zip(positions, delta, log_s, units)):
         order = np.lexsort((raw[:, 2], raw[:, 1], raw[:, 0]))
         pos = raw[order]
-        if group in ("A", "C1"):
+        if GROUPS[group].mode == "B1":
             keys = ("ABa", "ABp", "EMS", "P2", "ABa.c0", "ABa.c1", "ABp.c0", "ABp.c1")
         else:
             keys = ("ABa", "ABp", "EMS", "P2", "ABal", "ABar", "ABpl", "ABpr")
@@ -76,6 +77,37 @@ def _synthetic_train(group: str, d: int, seed: int = 0) -> tuple[TrainingSet, np
     return train, np.asarray(first), np.asarray(second)
 
 
+def _multi_division_train() -> TrainingSet:
+    """Four synthetic frames, two of them with two divisions at different mother rows."""
+    base, _, _ = _synthetic_train("A", 4)
+    rng = np.random.default_rng(11)
+    division = DivisionSamples(
+        np.array([0, 0, 1, 2, 2, 3]),
+        np.array([0, 3, 5, 1, 6, 2]),
+        rng.normal(size=(6, 3)),
+        rng.normal(size=(6, 3)),
+    )
+    return dataclasses.replace(base, division=division)
+
+
+def _check_batch_alignment(train: TrainingSet, idx: np.ndarray, group: str, batch) -> None:
+    """sigma = 0 batch: feature rows and targets match the sorted samples, via independent formulas."""
+    tf, rows, delta, log_s, u = batch
+    ordered = np.sort(idx)
+    mother = np.stack([train.frames[int(train.division.frame_idx[s])].pos[int(train.division.mother_idx[s])] for s in ordered])
+    d1 = train.division.d_first[ordered]
+    d2 = train.division.d_second[ordered]
+    vec = d2 - d1
+    dist = np.linalg.norm(vec, axis=1)
+    np.testing.assert_allclose(delta.numpy(), 0.5 * (d1 + d2) - mother, rtol=0, atol=1e-5)
+    np.testing.assert_allclose(log_s.numpy(), np.log(dist), rtol=0, atol=1e-5)
+    np.testing.assert_allclose(u.numpy(), vec / dist[:, None], rtol=0, atol=1e-5)
+    for r, s in enumerate(ordered):
+        state = train.frames[int(train.division.frame_idx[s])]
+        want = (state.pos - state.pos.mean(axis=0))[int(train.division.mother_idx[s])]
+        np.testing.assert_array_equal(tf.x_rel[rows[r]].numpy(), want.astype(np.float32))
+
+
 def test_m2_division_01_vmf_normalizer_is_stable() -> None:
     values = torch.tensor([1e-3, 0.1, 1.0, 10.0, 100.0], dtype=torch.float64)
     expected = torch.log(values / (4.0 * math.pi * torch.sinh(values)))
@@ -98,15 +130,22 @@ def test_m2_division_02_vmf_sampling() -> None:
 
 
 def test_m2_division_03_symmetric_likelihood_ignores_sister_order() -> None:
-    mother = torch.zeros(3, 3)
-    d_first = torch.tensor([[1.0, 0, 0], [0, 1, 0], [0, 0, 1]])
-    d_second = -d_first
-    delta, log_s, u = division_targets(mother, d_first, d_second)
-    params = DivisionParams(torch.zeros(3, 3), torch.zeros(3, 3), torch.zeros(3), torch.zeros(3), torch.tensor([[1.0, 0, 0]]).repeat(3, 1), torch.full((3,), 5.0))
     for group in ("A", "B1", "C1"):
+        train, _, _ = _synthetic_train(group, 8)
+        idx = np.arange(8)
+        tf, mother_rows, delta, log_s, u = make_division_batch(train, idx, group, 0.0, np.random.default_rng(0))
+        torch.manual_seed(0)
+        net = DivisionNet(group)
+        with torch.no_grad():
+            params = net(tf, mother_rows)
+        mother = torch.as_tensor(np.stack([train.frames[i].pos[0] for i in idx]), dtype=torch.float32)
+        d1 = torch.as_tensor(train.division.d_first[idx], dtype=torch.float32)
+        d2 = torch.as_tensor(train.division.d_second[idx], dtype=torch.float32)
+        delta2, log_s2, u2 = division_targets(mother, d2, d1)
+        assert torch.equal(delta2, delta) and torch.equal(log_s2, log_s) and torch.equal(u2, -u)
+        assert GROUPS[group].symmetric
         a = division_log_prob(params, delta, log_s, u, symmetric=GROUPS[group].symmetric)
-        delta2, log_s2, u2 = division_targets(mother, d_second, d_first)
-        b = division_log_prob(params, delta2, log_s2, u2, symmetric=True)
+        b = division_log_prob(params, delta2, log_s2, u2, symmetric=GROUPS[group].symmetric)
         assert torch.equal(a, b)
 
 
@@ -115,11 +154,12 @@ def test_m2_division_04_directed_likelihood_penalizes_reversal() -> None:
     d_first = torch.tensor([[0.0, -1.0, 0.0]])
     d_second = torch.tensor([[0.0, 1.0, 0.0]])
     delta, log_s, u = division_targets(mother, d_first, d_second)
-    params = DivisionParams(torch.zeros(1, 3), torch.zeros(1, 3), torch.zeros(1), torch.zeros(1), torch.tensor([[0.0, 1.0, 0.0]]), torch.tensor([5.0]))
-    forward = division_log_prob(params, delta, log_s, u, symmetric=False)
     _, _, reverse_u = division_targets(mother, d_second, d_first)
-    reverse = division_log_prob(params, delta, log_s, reverse_u, symmetric=False)
-    assert float(forward) > float(reverse)
+    params = DivisionParams(torch.zeros(1, 3), torch.zeros(1, 3), torch.zeros(1), torch.zeros(1), torch.tensor([[0.0, 1.0, 0.0]]), torch.tensor([5.0]))
+    for group in ("B2", "C2"):
+        forward = division_log_prob(params, delta, log_s, u, symmetric=GROUPS[group].symmetric)
+        reverse = division_log_prob(params, delta, log_s, reverse_u, symmetric=GROUPS[group].symmetric)
+        assert float(forward) > float(reverse), group
 
 
 def test_m2_division_05_synthetic_data_learns_parameters() -> None:
@@ -128,7 +168,6 @@ def test_m2_division_05_synthetic_data_learns_parameters() -> None:
         op = DivisionOperator(group)
         op.fit(train, 0.0, 500, seed=0, batch_size=256)
         assert op.net is not None
-        states = [encode_frame(s, group, train.envelope_axes) for s in train.frames]
         tf, mother_rows, _, _, _ = make_division_batch(train, np.arange(512), group, 0.0, np.random.default_rng(0))
         with torch.no_grad():
             params = op.net(tf, mother_rows)
@@ -162,11 +201,33 @@ def test_m2_division_06_batch_targets_are_unnoised_and_aligned() -> None:
         )
         for actual, want in zip(a[2:5], expected):
             torch.testing.assert_close(actual, want, rtol=0, atol=0)
-    many, _, _ = _synthetic_train("A", 900)
-    batches = division_batches(many, 256, np.random.default_rng(2))
+        _check_batch_alignment(train, idx, group, a)
+    multi = _multi_division_train()
+    midx = np.array([4, 1, 5, 0, 3, 2])
+    for group in ("A", "C1"):
+        _check_batch_alignment(multi, midx, group, make_division_batch(multi, midx, group, 0.0, np.random.default_rng(1)))
+    rep = TrainingSet(
+        mode="B1",
+        frame_name="centered",
+        embryos=("syn",),
+        frames=(),
+        migration=MigrationSamples(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty((0, 3))),
+        division=DivisionSamples(np.repeat(np.arange(300), 3), np.zeros(900, dtype=np.int64), np.zeros((900, 3)), np.zeros((900, 3))),
+        envelope_axes=np.ones(3),
+        sigma_z=np.ones(3),
+    )
+    batches = division_batches(rep, 256, np.random.default_rng(2))
     order = np.concatenate(batches)
     np.testing.assert_array_equal(np.sort(order), np.arange(900))
     assert all(len(b) == 256 for b in batches[:-1])
+    fseq = rep.division.frame_idx[order]
+    assert int(np.sum(fseq[1:] != fseq[:-1])) == 299
+    spans: dict[int, set[int]] = {}
+    for bi, b in enumerate(batches):
+        for f in rep.division.frame_idx[b]:
+            spans.setdefault(int(f), set()).add(bi)
+    assert max(len(v) for v in spans.values()) <= 2
+    assert not np.array_equal(order, np.arange(900))
 
 
 def test_m2_division_07_training_is_reproducible() -> None:

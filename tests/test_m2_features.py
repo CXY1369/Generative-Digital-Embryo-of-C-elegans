@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 from pathlib import Path
 
@@ -124,6 +125,69 @@ def _swap_b1_tables(tables: TrainTables, mother: str) -> TrainTables:
     )
 
 
+_C2_AXES = np.array([20.0, 15.0, 12.0])
+
+
+def _simulate_b2(inputs: B2TestInputs, t_end: float = 200.16) -> list[tuple]:
+    cursor = B2EventCursor(inputs)
+    attrs, _ = t0_attrs_b2(inputs)
+    steps = []
+    k = 0
+    while (k + 1) * DT_MIN <= t_end + 1e-9:
+        t_next = (k + 1) * DT_MIN
+        div, gone = cursor.pop_until(t_next)
+        attrs, kept = apply_lineage_step(attrs, div, gone)
+        pos = np.random.default_rng(k).normal(size=(len(attrs.keys), 3))
+        state = FrameState(inputs.embryo, k + 1, t_next, attrs, pos)
+        fb = encode_frame(state, "B2", _C2_AXES)
+        fc = encode_frame(state, "C2", _C2_AXES)
+        steps.append((
+            t_next,
+            [(d.t_min, d.mother_key, d.daughter_keys) for d in div],
+            list(gone),
+            attrs.keys,
+            attrs.generation.copy(), attrs.birth_t_min.copy(), attrs.is_t0.copy(), kept.copy(),
+            state.pos.copy(), fb.x_rel.copy(), fc.x_rel.copy(),
+            fb.scalars.copy(), fb.b2_root.copy(), fb.b2_letters.copy(), fb.b2_special.copy(),
+            fc.scalars.copy(), fc.nbr.copy(),
+        ))
+        k += 1
+    return steps
+
+
+def _steps_equal(a: tuple, b: tuple) -> bool:
+    for x, y in zip(a, b, strict=True):
+        if isinstance(x, np.ndarray):
+            if not np.array_equal(x, y, equal_nan=(x.dtype.kind == "f")):
+                return False
+        elif x != y:
+            return False
+    return True
+
+
+def _traj_migration_deltas(trajectories: pd.DataFrame, embryos) -> np.ndarray:
+    """Consecutive-frame displacements computed straight from a trajectory table."""
+    out = []
+    for e in embryos:
+        tr = trajectories[(trajectories["embryo"] == e) & (trajectories["t_min"] >= 0.0)]
+        nxt = tr.assign(frame=tr["frame"] - 1)
+        m = tr.merge(nxt, on=["embryo", "cell", "frame"], suffixes=("", "_n"))
+        out.append(m[["ap_n", "lr_n", "dv_n"]].to_numpy() - m[["ap", "lr", "dv"]].to_numpy())
+    return np.concatenate(out)
+
+
+def _merged_b2_tables(real_tables, embryos) -> TrainTables:
+    parts = [real_tables["tables"][e] for e in embryos]
+    return TrainTables(
+        pd.concat([x.trajectories for x in parts], ignore_index=True),
+        pd.concat([x.cells for x in parts], ignore_index=True),
+        pd.concat([x.events for x in parts], ignore_index=True),
+        {e: parts[i].last_frames[e] for i, e in enumerate(embryos)},
+        frame="centered",
+        mode="B2",
+    )
+
+
 def test_m2_features_01_b1_identity_and_generation(real_tables) -> None:
     assert b1_identity("ABa.c0.c1") == b1_identity("ABa.c1.c0")
     assert b1_identity("ABa.c0.c1")[1] == 2
@@ -133,8 +197,8 @@ def test_m2_features_01_b1_identity_and_generation(real_tables) -> None:
     expected = {"ABa": 2, "ABp": 2, "EMS": 2, "P2": 2, "MS": 3, "E": 3, "C": 3, "P3": 3, "D": 4, "P4": 4}
     table = real_tables["tables"]["Sample05:B1"]
     for row in table.cells.itertuples(index=False):
-        ancestor = str(row.cell).split(".", 1)[0]
-        assert int(row.generation) == expected[ancestor] + str(row.cell).count(".")
+        anc_idx, depth = b1_identity(str(row.cell))
+        assert int(row.generation) == expected[B1_ANCESTORS[anc_idx]] + depth, str(row.cell)
 
 
 def test_m2_features_02_b2_identity_all_names(real_tables) -> None:
@@ -155,32 +219,45 @@ def test_m2_features_02_b2_identity_all_names(real_tables) -> None:
 
 
 def test_m2_features_03_b1_c0_c1_invariance(real_tables) -> None:
-    original = real_tables["tables"]["Sample05:B1"]
-    keys = set(original.cells["cell"].astype(str))
-    mother = next(k for k in sorted(keys) if f"{k}.c0" in keys and f"{k}.c1" in keys and any(x.startswith(f"{k}.c0.") for x in keys))
-    swapped = _swap_b1_tables(original, mother)
-    env = {"Sample05": real_tables["envelopes"]["Sample05"]}
-    a = build_training_set(original, env)
-    b = build_training_set(swapped, env)
-    for x, y in zip(a.frames, b.frames):
-        assert tuple(_swap_key(k, mother) for k in x.attrs.keys) == y.attrs.keys
-        np.testing.assert_array_equal(x.pos, y.pos)
-        np.testing.assert_array_equal(x.attrs.generation, y.attrs.generation)
-        np.testing.assert_array_equal(x.attrs.is_t0, y.attrs.is_t0)
-        np.testing.assert_array_equal(encode_frame(x, "A", a.envelope_axes).x_rel, encode_frame(y, "A", b.envelope_axes).x_rel)
-        for group in ("A", "B1", "C1"):
-            fx = encode_frame(x, group, a.envelope_axes)
-            fy = encode_frame(y, group, b.envelope_axes)
-            np.testing.assert_array_equal(fx.scalars, fy.scalars)
-            np.testing.assert_array_equal(fx.b1_ancestor, fy.b1_ancestor)
-            np.testing.assert_array_equal(fx.nbr, fy.nbr)
-    np.testing.assert_array_equal(a.migration.frame_idx, b.migration.frame_idx)
-    np.testing.assert_array_equal(a.migration.cell_idx, b.migration.cell_idx)
-    np.testing.assert_array_equal(a.migration.delta, b.migration.delta)
-    np.testing.assert_array_equal(a.division.frame_idx, b.division.frame_idx)
-    np.testing.assert_array_equal(a.division.mother_idx, b.division.mother_idx)
-    for first_a, second_a, first_b, second_b in zip(a.division.d_first, a.division.d_second, b.division.d_first, b.division.d_second):
-        assert {tuple(first_a), tuple(second_a)} == {tuple(first_b), tuple(second_b)}
+    for embryo in ("Sample05", "Sample06"):
+        original = real_tables["tables"][f"{embryo}:B1"]
+        keys = set(original.cells["cell"].astype(str))
+        mother = next(k for k in sorted(keys) if f"{k}.c0" in keys and f"{k}.c1" in keys and any(x.startswith(f"{k}.c0.") for x in keys))
+        swapped = _swap_b1_tables(original, mother)
+        env = {embryo: real_tables["envelopes"][embryo]}
+        a = build_training_set(original, env)
+        b = build_training_set(swapped, env)
+        assert len(a.frames) == len(b.frames)
+        for x, y in zip(a.frames, b.frames):
+            assert (x.embryo, x.frame) == (y.embryo, y.frame)
+            assert tuple(_swap_key(k, mother) for k in x.attrs.keys) == y.attrs.keys
+            np.testing.assert_array_equal(x.pos, y.pos)
+            np.testing.assert_array_equal(x.attrs.generation, y.attrs.generation)
+            np.testing.assert_array_equal(x.attrs.is_t0, y.attrs.is_t0)
+            for group in ("A", "B1", "C1"):
+                fx = encode_frame(x, group, a.envelope_axes)
+                fy = encode_frame(y, group, b.envelope_axes)
+                np.testing.assert_array_equal(fx.x_rel, fy.x_rel)
+                np.testing.assert_array_equal(fx.scalars, fy.scalars)
+                np.testing.assert_array_equal(fx.b1_ancestor, fy.b1_ancestor)
+                np.testing.assert_array_equal(fx.nbr, fy.nbr)
+        np.testing.assert_array_equal(a.migration.frame_idx, b.migration.frame_idx)
+        np.testing.assert_array_equal(a.migration.cell_idx, b.migration.cell_idx)
+        np.testing.assert_array_equal(a.migration.delta, b.migration.delta)
+        np.testing.assert_array_equal(a.division.frame_idx, b.division.frame_idx)
+        np.testing.assert_array_equal(a.division.mother_idx, b.division.mother_idx)
+        m_rows = [
+            j for j in range(len(a.division.frame_idx))
+            if a.frames[a.division.frame_idx[j]].attrs.keys[a.division.mother_idx[j]] == mother
+        ]
+        assert len(m_rows) == 1
+        for j in range(len(a.division.frame_idx)):
+            if j == m_rows[0]:
+                np.testing.assert_array_equal(a.division.d_first[j], b.division.d_second[j])
+                np.testing.assert_array_equal(a.division.d_second[j], b.division.d_first[j])
+            else:
+                np.testing.assert_array_equal(a.division.d_first[j], b.division.d_first[j])
+                np.testing.assert_array_equal(a.division.d_second[j], b.division.d_second[j])
 
 
 def test_m2_features_04_future_columns_do_not_change_training(real_tables) -> None:
@@ -209,8 +286,53 @@ def test_m2_features_04_future_columns_do_not_change_training(real_tables) -> No
 
 
 def test_m2_features_05_b2_cursor_cutoff_pollution_and_upper_bound(real_tables) -> None:
+    e = "Sample08"
+    et = real_tables["traj"][real_tables["traj"]["embryo"] == e]
+    ec = real_tables["cells"][real_tables["cells"]["embryo"] == e]
+    ee = real_tables["events"][real_tables["events"]["embryo"] == e]
+    ef = select_eval_frames(et, stages=STAGES_MIN)
+    ef_list = [(int(r.stage_min), int(r.frame), float(r.t_min)) for r in ef.itertuples(index=False)]
+    full = build_b2_test_inputs(e, et, ec, ee, ef_list, frame="centered")
+    ref = _simulate_b2(full)
+    assert len(ref) == 144
+
+    expected_events = [(t, m, (d1, d2)) for t, m, d1, d2, _ in full.lineage_events]
+    ev_times = np.array([x[0] for x in expected_events])
+    consumed = []
+    for step in ref:
+        t_next, divs = step[0], step[1]
+        assert all(t <= t_next + 1e-9 for t, _, _ in divs), t_next
+        consumed.extend(divs)
+        n_due = int(np.sum(ev_times <= t_next + 1e-9))
+        assert len(consumed) == n_due, t_next
+        assert consumed == expected_events[:n_due], t_next
+
+    for cut in (50.0, 100.0, 150.0):
+        trunc = dataclasses.replace(
+            full,
+            eval_schedule=tuple(x for x in full.eval_schedule if x[2] <= cut),
+            lineage_events=tuple(x for x in full.lineage_events if x[0] <= cut),
+        )
+        got = _simulate_b2(trunc)
+        compared = 0
+        for a, b in zip(ref, got):
+            if a[0] > cut:
+                break
+            assert _steps_equal(a, b), (cut, a[0])
+            compared += 1
+        assert compared == int(np.floor(cut / DT_MIN + 1e-9))
+
+    polluted_life = copy.deepcopy(full.cell_lifespans)
+    for v in polluted_life.values():
+        v["div_t_min"] = float("nan")
+        if v["end_reason"] != "no_daughters":
+            v["end_t_min"] = float("nan")
+    got = _simulate_b2(dataclasses.replace(full, cell_lifespans=polluted_life))
+    assert len(got) == len(ref)
+    assert all(_steps_equal(a, b) for a, b in zip(ref, got))
+
     t0 = {k: np.array([i, 0.0, 0.0], dtype=np.float64) for i, k in enumerate(("ABa", "ABp", "EMS", "P2"))}
-    life = {k: {"generation": 2, "end_reason": "recording_end", "end_t_min": 30.0} for k in t0}
+    life = {k: {"generation": 2, "end_reason": "divided" if k == "ABa" else "recording_end", "end_t_min": 30.0} for k in t0}
     life.update({"ABal": {"generation": 3, "end_reason": "no_daughters", "end_t_min": 20.85}, "ABar": {"generation": 3, "end_reason": "recording_end", "end_t_min": 30.0}})
     inputs = B2TestInputs("syn", t0, (), ((10.425, "ABa", "ABal", "ABar", "lr"),), life)
     cursor = B2EventCursor(inputs)
@@ -223,6 +345,8 @@ def test_m2_features_05_b2_cursor_cutoff_pollution_and_upper_bound(real_tables) 
             assert "ABal" not in gone
         elif k == 16:
             assert gone == ["ABal"]
+        else:
+            assert gone == []
     step_cursor = B2EventCursor(inputs)
     first_div, first_gone = step_cursor.pop_until(10.425)
     attrs, _ = t0_attrs_b2(inputs)
@@ -241,20 +365,32 @@ def test_m2_features_06_age_uses_t0_rule(real_tables) -> None:
             features = encode_frame(state, "B2", train.envelope_axes)
             np.testing.assert_array_equal(features.scalars[state.attrs.is_t0, 2], state.t_min / 10.0)
             np.testing.assert_array_equal(features.scalars[state.attrs.is_t0, 3], 1.0)
-            non_t0 = np.flatnonzero(~state.attrs.is_t0)
-            if len(non_t0):
-                i = int(non_t0[0])
-                assert features.scalars[i, 2] == pytest.approx((state.t_min - state.attrs.birth_t_min[i]) / 10.0)
+            assert np.all(np.isnan(state.attrs.birth_t_min[state.attrs.is_t0]))
+        t0_state = next(s for s in train.frames if s.t_min == 0.0)
+        assert int(t0_state.attrs.is_t0.sum()) == 4
+        assert set(t0_state.attrs.keys) == {"ABa", "ABp", "EMS", "P2"}
+        assert np.all(np.isnan(t0_state.attrs.birth_t_min))
+        ev = real_tables["events"]
+        row = ev[(ev["embryo"] == embryo) & (ev["mother"] == "ABa")].iloc[0]
+        target_frame = int(row.birth_frame) + 2
+        state = next(s for s in train.frames if s.frame == target_frame)
+        i = state.attrs.keys.index(str(row.daughter_1))
+        features = encode_frame(state, "B2", train.envelope_axes)
+        assert not state.attrs.is_t0[i]
+        assert features.scalars[i, 2] == pytest.approx((state.t_min - float(row.t_div_min)) / 10.0, abs=1e-12)
 
 
 def test_m2_features_07_knn_effective_neighbor_counts() -> None:
+    rng = np.random.default_rng(7)
     for n, expected in ((1, 0), (2, 1), (4, 3), (6, 5), (7, 6)):
-        pos = np.arange(n * 3, dtype=np.float64).reshape(n, 3)
+        pos = rng.normal(size=(n, 3))
         nbr = knn_neighbors(pos)
+        assert nbr.shape == (n, 6)
         assert np.all(nbr[:, :expected] >= 0)
         assert np.all(nbr[:, expected:] == -1)
-        for row in nbr:
+        for i, row in enumerate(nbr):
             valid = row[row >= 0]
+            assert i not in valid
             assert len(valid) == len(set(valid.tolist()))
 
 
@@ -278,7 +414,7 @@ def test_m2_features_09_knn_edges_invariant_to_c0_c1_swap() -> None:
     assert {( _swap_key(x, "ABa"), _swap_key(y, "ABa")) for x, y in a} == b
 
 
-def test_m2_features_10_mean_envelope_axes() -> None:
+def test_m2_features_10_mean_envelope_axes(real_tables) -> None:
     env_a = {"t0": {"axes_body": np.eye(3).tolist(), "semi_axes_um": [10, 20, 30]}}
     env_b = {"t0": {"axes_body": np.array([[1, 0, 0], [0, 0, 1], [0, 1, 0]]).tolist(), "semi_axes_um": [10, 20, 30]}}
     np.testing.assert_array_equal(envelope_body_axes(env_a), [10, 20, 30])
@@ -286,17 +422,26 @@ def test_m2_features_10_mean_envelope_axes() -> None:
     bad = {"t0": {"axes_body": [[1, 1, 0], [0, 0, 0], [0, 0, 1]], "semi_axes_um": [1, 2, 3]}}
     with pytest.raises(ValueError):
         envelope_body_axes(bad)
+    two = _merged_b2_tables(real_tables, ("Sample05", "Sample06"))
+    train = build_training_set(two, {"Sample05": env_a, "Sample06": env_b})
+    np.testing.assert_allclose(train.envelope_axes, [10.0, 25.0, 25.0], rtol=0, atol=1e-12)
+    one = build_training_set(real_tables["tables"]["Sample05"], {"Sample05": env_a})
+    np.testing.assert_array_equal(one.envelope_axes, [10.0, 20.0, 30.0])
+    with pytest.raises(ValueError):
+        build_training_set(real_tables["tables"]["Sample05"], {"Sample05": env_a, "Sample06": env_b})
 
 
 def test_m2_features_11_sigma_z_is_population_std(real_tables) -> None:
+    sigmas = {}
     for embryos in (("Sample05",), ("Sample05", "Sample06")):
-        frames = [real_tables["tables"][e] for e in embryos]
-        traj = pd.concat([x.trajectories for x in frames], ignore_index=True)
-        cells = pd.concat([x.cells for x in frames], ignore_index=True)
-        events = pd.concat([x.events for x in frames], ignore_index=True)
-        tables = TrainTables(traj, cells, events, {e: frames[i].last_frames[e] for i, e in enumerate(embryos)}, frame="centered", mode="B2")
+        tables = _merged_b2_tables(real_tables, embryos)
         train = build_training_set(tables, {e: real_tables["envelopes"][e] for e in embryos})
         np.testing.assert_allclose(train.sigma_z, np.std(train.migration.delta, axis=0, ddof=0))
+        deltas = _traj_migration_deltas(tables.trajectories, embryos)
+        assert len(deltas) == len(train.migration.delta)
+        np.testing.assert_allclose(train.sigma_z, deltas.std(axis=0, ddof=0), rtol=1e-12, atol=0)
+        sigmas[embryos] = train.sigma_z
+    assert not np.allclose(sigmas[("Sample05",)], sigmas[("Sample05", "Sample06")])
 
 
 def test_m2_features_12_training_sample_structure(real_tables) -> None:
@@ -308,3 +453,19 @@ def test_m2_features_12_training_sample_structure(real_tables) -> None:
     assert len(division.frame_idx) == int(((table.events["t_div_min"] > 0) & ~table.events["late_unconfirmed_2f"]).sum())
     assert len(migration.delta) > 0
     assert len(division.d_first) > 0
+    tr = table.trajectories.set_index(["embryo", "frame", "cell"])
+    rng = np.random.default_rng(0)
+    for i in rng.choice(len(migration.delta), 5, replace=False):
+        s = frames[migration.frame_idx[i]]
+        c = s.attrs.keys[migration.cell_idx[i]]
+        a = tr.loc[(s.embryo, s.frame, c), ["ap", "lr", "dv"]].to_numpy(dtype=np.float64)
+        b = tr.loc[(s.embryo, s.frame + 1, c), ["ap", "lr", "dv"]].to_numpy(dtype=np.float64)
+        assert np.array_equal(migration.delta[i], b - a), (s.embryo, s.frame, c)
+    evx = table.events.set_index(["embryo", "mother"])
+    for i in rng.choice(len(division.d_first), 5, replace=False):
+        s = frames[division.frame_idx[i]]
+        m = s.attrs.keys[division.mother_idx[i]]
+        r = evx.loc[(s.embryo, m)]
+        assert int(r.mother_end_frame) == s.frame, (s.embryo, s.frame, m)
+        assert np.array_equal(division.d_first[i], r[["d1_birth_ap", "d1_birth_lr", "d1_birth_dv"]].to_numpy(dtype=np.float64)), (s.embryo, s.frame, m)
+        assert np.array_equal(division.d_second[i], r[["d2_birth_ap", "d2_birth_lr", "d2_birth_dv"]].to_numpy(dtype=np.float64)), (s.embryo, s.frame, m)
