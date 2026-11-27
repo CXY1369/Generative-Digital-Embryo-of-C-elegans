@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -47,6 +48,9 @@ class M2Generator(BaseGenerator):
     """B2 generator using an M2 or L2 division source and L2 velocity migration."""
 
     name = "M2"
+    last_fit_seconds: dict[tuple[str, str], float] = {}
+    last_sample_seconds: dict[tuple[str, str], float] = {}
+    last_loss_curves: dict[tuple[str, str], list[float]] = {}
 
     def __init__(
         self,
@@ -137,6 +141,7 @@ class M2Generator(BaseGenerator):
         mode: str,
         frame: str,
     ) -> None:
+        fit_start = time.perf_counter()
         train_embryos, envelopes = self._validate_fit(train_tables, registration, mode, frame)
         self.l2 = L2Generator()
         self.l2.fit(train_tables, registration, mode, frame)
@@ -145,6 +150,8 @@ class M2Generator(BaseGenerator):
 
         if self.division != "m2":
             self.division_op = None
+            self.last_fit_seconds[(self.group, self.division)] = time.perf_counter() - fit_start
+            self.last_loss_curves[(self.group, self.division)] = []
             return
 
         training = build_training_set(train_tables, envelopes)
@@ -175,6 +182,8 @@ class M2Generator(BaseGenerator):
                 epochs=self.epochs_div,
                 seed=seed,
             )
+        self.last_fit_seconds[(self.group, self.division)] = time.perf_counter() - fit_start
+        self.last_loss_curves[(self.group, self.division)] = list(self.division_loss_curve)
 
     def _check_grid(self, test_inputs: B2TestInputs) -> tuple[dict[int, list[tuple[int | None, int, float, tuple[str, ...]]]], int]:
         by_grid: dict[int, list[tuple[int | None, int, float, tuple[str, ...]]]] = {}
@@ -253,6 +262,7 @@ class M2Generator(BaseGenerator):
         return np.asarray(first, dtype=np.float64).reshape((-1, 3)), np.asarray(second, dtype=np.float64).reshape((-1, 3))
 
     def sample(self, test_inputs: B2TestInputs, M: int, seeds: list[int]) -> pd.DataFrame:
+        sample_start = time.perf_counter()
         if not isinstance(test_inputs, B2TestInputs):
             raise TypeError("M2Generator requires B2TestInputs")
         if self.l2 is None or self.migration_plug is None:
@@ -300,7 +310,12 @@ class M2Generator(BaseGenerator):
                 if grid + 1 in queries_by_grid:
                     self._append_queries(rows, sample_id, queries_by_grid[grid + 1], new_attrs.keys, pos)
 
-        return pd.DataFrame(rows, columns=list(SAMPLE_COLUMNS))
+        output = pd.DataFrame(rows, columns=list(SAMPLE_COLUMNS))
+        self.last_sample_seconds[(self.group, self.division)] = (
+            self.last_sample_seconds.get((self.group, self.division), 0.0)
+            + time.perf_counter() - sample_start
+        )
+        return output
 
     def start_b1(self, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError("3b")

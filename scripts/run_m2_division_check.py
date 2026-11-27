@@ -45,7 +45,7 @@ def _mean_log_prob_parts(net, group: str, train, sample_idx: np.ndarray) -> dict
         count += len(idx)
     if count <= 0:
         raise RuntimeError(f"no division samples available for {group}")
-    return {key: value / count for key, value in sums.items()}
+    return {key: -value / count for key, value in sums.items()}
 
 
 def _calibration(net, group: str, train, sample_idx: np.ndarray) -> dict[str, Any]:

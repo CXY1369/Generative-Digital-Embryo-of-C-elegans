@@ -44,6 +44,7 @@ assert _SCRIPT_SPEC is not None and _SCRIPT_SPEC.loader is not None
 _SCRIPT_MODULE = importlib.util.module_from_spec(_SCRIPT_SPEC)
 _SCRIPT_SPEC.loader.exec_module(_SCRIPT_MODULE)
 _sample_reference_r = _SCRIPT_MODULE._sample_reference_r
+_mean_log_prob_parts = _SCRIPT_MODULE._mean_log_prob_parts
 
 
 def _synthetic_train(group: str, d: int, seed: int = 0) -> tuple[TrainingSet, np.ndarray, np.ndarray]:
@@ -388,7 +389,7 @@ def test_m2_division_10_log_prob_parts() -> None:
 
 
 def test_m2_division_11_epoch_callback_is_inert() -> None:
-    train, _, _ = _synthetic_train("A", 64)
+    train, _, _ = _synthetic_train("A", 512)
     plain = DivisionOperator("A")
     with_callback = DivisionOperator("A")
     plain_loss = plain.fit(train, 0.0, 3, seed=19)
@@ -432,3 +433,19 @@ def test_m2_division_12_reference_r_samples_same_mother_candidates() -> None:
     }
     for record, p_first, p_second in zip(records, first, second):
         assert (float(p_first[0]), float(p_second[0])) in allowed[record["mother"]]
+
+
+def test_m2_division_13_nll_curve_is_negative_mean_log_prob() -> None:
+    train, _, _ = _synthetic_train("B2", 32, seed=23)
+    op = DivisionOperator("B2")
+    op.fit(train, 0.0, 1, seed=29)
+    assert op.net is not None
+    sample_idx = np.arange(len(train.division.frame_idx), dtype=np.int64)
+    observed = _mean_log_prob_parts(op.net, "B2", train, sample_idx)
+    tf, mother_rows, delta, log_s, u = make_division_batch(
+        train, sample_idx, "B2", 0.0, np.random.default_rng(0)
+    )
+    with torch.no_grad():
+        params = op.net(tf, mother_rows)
+        expected = float(-division_log_prob(params, delta, log_s, u, symmetric=False).mean())
+    assert observed["total"] == pytest.approx(expected, rel=0.0, abs=1e-7)

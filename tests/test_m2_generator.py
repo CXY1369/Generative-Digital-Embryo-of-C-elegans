@@ -8,12 +8,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+import torch
 
 from embryo4d.baselines.base import B2TestInputs, build_b2_test_inputs
 from embryo4d.baselines.l2 import L2Generator
 from embryo4d.eval.harness_m2 import build_inner_split, build_unit_train_tables, load_harness_data
 from embryo4d.eval.runner import _validate_sample_output_completeness
-from embryo4d.models.features import DT_MIN
+from embryo4d.models.features import DT_MIN, apply_lineage_step, t0_attrs_b2
 from embryo4d.models.generator import M2Generator
 
 
@@ -71,6 +72,7 @@ class _StubDivision:
     def __init__(self, group: str) -> None:
         self.group = group
         self.calls: list[tuple[np.ndarray, np.ndarray]] = []
+        self.outputs: list[tuple[np.ndarray, np.ndarray]] = []
 
     def sample(self, feats, mother_idx, mother_pos, generator):
         import torch
@@ -83,6 +85,7 @@ class _StubDivision:
         noise = torch.randn((len(pos), 3), dtype=torch.float64, generator=generator).numpy()
         first = pos + noise
         second = pos - noise
+        self.outputs.append((first.copy(), second.copy()))
         return first, second
 
 
@@ -187,7 +190,62 @@ def test_m2_generator_05_one_step_cursor_and_positions(real_bundle, monkeypatch)
     assert len(calls) == 13
     assert len(gen.division_op.calls) == sum(bool(divs) for _, (divs, _) in calls)
     assert all(len(pos) == len(idx) for idx, pos in gen.division_op.calls)
-    assert not out.empty
+
+    expected_event_calls = []
+    for k in range(13):
+        lo, hi = k * DT_MIN, (k + 1) * DT_MIN
+        divisions = [
+            (float(ev[0]), str(ev[1]), str(ev[2]), str(ev[3]))
+            for ev in real_bundle["grid_inputs"].lineage_events
+            if lo < ev[0] <= hi + 1e-9
+        ]
+        disappear = sorted(
+            str(key)
+            for key, lifespan in real_bundle["grid_inputs"].cell_lifespans.items()
+            if lifespan.get("end_reason") == "no_daughters"
+            and lo < float(lifespan["end_t_min"]) + 0.5 * DT_MIN <= hi + 1e-9
+        )
+        expected_event_calls.append((divisions, disappear))
+    observed_event_calls = [
+        (
+            [(float(d.t_min), d.mother_key, d.daughter_keys[0], d.daughter_keys[1]) for d in divs],
+            sorted(disappear),
+        )
+        for _, (divs, disappear) in calls
+    ]
+    assert observed_event_calls == expected_event_calls
+
+    attrs, pos = t0_attrs_b2(real_bundle["grid_inputs"])
+    pos = pos - pos.mean(axis=0, keepdims=True)
+    reference_rng = torch.Generator().manual_seed(106)
+    expected_by_grid = {0: {key: pos[i].copy() for i, key in enumerate(attrs.keys)}}
+    for grid, (_, (divisions, disappear)) in enumerate(calls, start=1):
+        if divisions:
+            mothers = np.asarray([attrs.keys.index(d.mother_key) for d in divisions], dtype=np.int64)
+            mother_pos = pos[mothers]
+            noise = torch.randn((len(divisions), 3), dtype=torch.float64, generator=reference_rng).numpy()
+            first, second = mother_pos + noise, mother_pos - noise
+        else:
+            first = np.empty((0, 3), dtype=np.float64)
+            second = np.empty((0, 3), dtype=np.float64)
+        new_attrs, kept_idx = apply_lineage_step(attrs, divisions, disappear)
+        kept_keys = [attrs.keys[int(i)] for i in kept_idx]
+        kept_pos = pos[kept_idx] + gen.migration_plug.displacement(kept_keys, real_bundle["grid_inputs"].cell_lifespans)
+        daughters = np.stack([first, second], axis=1).reshape((-1, 3)) if divisions else np.empty((0, 3))
+        pos = np.concatenate([kept_pos, daughters], axis=0)
+        pos = pos - pos.mean(axis=0, keepdims=True)
+        attrs = new_attrs
+        expected_by_grid[grid] = {key: pos[i].copy() for i, key in enumerate(attrs.keys)}
+    for grid, (_, _, t_min, active) in enumerate(real_bundle["grid_inputs"].eval_schedule):
+        got = out[out["t_min"] == t_min].set_index("cell_key")
+        assert set(got.index) == set(active)
+        for key in active:
+            np.testing.assert_allclose(
+                got.loc[key, ["ap", "lr", "dv"]].to_numpy(dtype=np.float64),
+                expected_by_grid[grid][key],
+                rtol=0.0,
+                atol=1e-9,
+            )
 
 
 def test_m2_generator_06_migration_plugin_matches_l2(real_bundle) -> None:
