@@ -1,0 +1,249 @@
+"""T4 tests for the M2 B2 generator path."""
+
+from __future__ import annotations
+
+import dataclasses
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from embryo4d.baselines.base import B2TestInputs, build_b2_test_inputs
+from embryo4d.baselines.l2 import L2Generator
+from embryo4d.eval.harness_m2 import build_inner_split, build_unit_train_tables, load_harness_data
+from embryo4d.eval.runner import _validate_sample_output_completeness
+from embryo4d.models.features import DT_MIN
+from embryo4d.models.generator import M2Generator
+
+
+@pytest.fixture(scope="module")
+def real_bundle() -> dict[str, Any]:
+    data = load_harness_data()
+    _, train_embryos, _ = build_inner_split(0, data.embryos)
+    train_b2, _ = build_unit_train_tables(
+        data.traj_df,
+        data.cells_df,
+        data.events_df,
+        train_embryos,
+        0,
+        "centered",
+        data.seeds["b1_anonymization_base"],
+    )
+    registration = {
+        "train_embryos": sorted(train_embryos),
+        "train_envelopes": {e: data.envelopes_by_embryo[e] for e in sorted(train_embryos)},
+    }
+    emb = "Sample08"
+    et = data.traj_df[data.traj_df["embryo"] == emb]
+    ec = data.cells_df[data.cells_df["embryo"] == emb]
+    ee = data.events_df[data.events_df["embryo"] == emb]
+    eval_frames = data.eval_frames_df[
+        (data.eval_frames_df["embryo"] == emb) & (data.eval_frames_df["stage_min"] <= 50)
+    ]
+    schedule = [
+        (int(row.stage_min), int(row.frame), float(row.t_min))
+        for row in eval_frames.sort_values("t_min").itertuples(index=False)
+    ]
+    test_inputs = build_b2_test_inputs(emb, et, ec, ee, schedule, frame="centered")
+    grid_inputs = build_b2_test_inputs(
+        emb,
+        et,
+        ec,
+        ee,
+        [
+            (None, int(et.loc[np.isclose(et["t_min"], k * DT_MIN), "frame"].iloc[0]), k * DT_MIN)
+            for k in range(14)
+        ],
+        frame="centered",
+    )
+    return {
+        "data": data,
+        "train_tables": train_b2,
+        "registration": registration,
+        "test_inputs": test_inputs,
+        "grid_inputs": grid_inputs,
+        "train_embryos": sorted(train_embryos),
+    }
+
+
+class _StubDivision:
+    def __init__(self, group: str) -> None:
+        self.group = group
+        self.calls: list[tuple[np.ndarray, np.ndarray]] = []
+
+    def sample(self, feats, mother_idx, mother_pos, generator):
+        import torch
+
+        idx = np.asarray(mother_idx, dtype=np.int64).copy()
+        pos = np.asarray(mother_pos, dtype=np.float64).copy()
+        self.calls.append((idx, pos))
+        if len(pos) == 0:
+            return pos.copy(), pos.copy()
+        noise = torch.randn((len(pos), 3), dtype=torch.float64, generator=generator).numpy()
+        first = pos + noise
+        second = pos - noise
+        return first, second
+
+
+class _StubMigration:
+    def __init__(self) -> None:
+        self.calls: list[tuple[tuple[str, ...], np.ndarray]] = []
+
+    def displacement(self, keys, cell_lifespans):
+        key_tuple = tuple(str(k) for k in keys)
+        out = np.asarray([[0.01 * (i + 1), 0.02 * (i + 1), -0.03 * (i + 1)] for i in range(len(key_tuple))])
+        if len(out) == 0:
+            out = np.empty((0, 3), dtype=np.float64)
+        self.calls.append((key_tuple, out.copy()))
+        return out
+
+
+def _fit_generator(bundle: dict[str, Any], division: str, group: str = "B2") -> M2Generator:
+    gen = M2Generator(group, division, "l2_velocity", 0, 1, bundle["data"].embryos, epochs_div=1)
+    gen.fit(bundle["train_tables"], bundle["registration"], "B2", "centered")
+    return gen
+
+
+def _expected_by_time(inputs: B2TestInputs) -> dict[float, tuple[str, ...]]:
+    return {float(t): tuple(active) for _, _, t, active in inputs.eval_schedule}
+
+
+def test_m2_generator_01_output_complete_m2_c2_l2(real_bundle) -> None:
+    for group, division in (("B2", "m2"), ("C2", "m2"), ("B2", "l2")):
+        gen = _fit_generator(real_bundle, division, group)
+        out = gen.sample(real_bundle["test_inputs"], 1, [101])
+        _validate_sample_output_completeness(
+            out,
+            _expected_by_time(real_bundle["test_inputs"]),
+            generator=f"{division}-{group}",
+            embryo="Sample08",
+            frame="centered",
+            mode="B2",
+            n_samples=1,
+        )
+
+
+def test_m2_generator_02_lifespan_fields_do_not_pollute_rollout(real_bundle) -> None:
+    polluted = dataclasses.replace(
+        real_bundle["test_inputs"],
+        cell_lifespans={
+            key: {**value, "div_t_min": np.nan, "end_t_min": np.nan}
+            for key, value in real_bundle["test_inputs"].cell_lifespans.items()
+            if value.get("end_reason") == "no_daughters" or True
+        },
+    )
+    for division in ("m2", "l2"):
+        gen = _fit_generator(real_bundle, division)
+        a = gen.sample(real_bundle["test_inputs"], 1, [102])
+        b = gen.sample(polluted, 1, [102])
+        pd.testing.assert_frame_equal(a, b, check_exact=True)
+
+
+def test_m2_generator_03_truncation_is_prefix_stable(real_bundle) -> None:
+    for limit in (15.0, 30.0, 45.0):
+        truncated = dataclasses.replace(
+            real_bundle["test_inputs"],
+            eval_schedule=tuple(q for q in real_bundle["test_inputs"].eval_schedule if q[2] <= limit),
+            lineage_events=tuple(ev for ev in real_bundle["test_inputs"].lineage_events if ev[0] <= limit),
+        )
+        gen = _fit_generator(real_bundle, "m2")
+        full = gen.sample(real_bundle["test_inputs"], 1, [103])
+        short = gen.sample(truncated, 1, [103])
+        pd.testing.assert_frame_equal(full[full.t_min <= limit].reset_index(drop=True), short.reset_index(drop=True), check_exact=True)
+
+
+def test_m2_generator_04_seeds_separate_m2_c2_l2(real_bundle) -> None:
+    for group, division in (("B2", "m2"), ("C2", "m2"), ("B2", "l2")):
+        gen = _fit_generator(real_bundle, division, group)
+        a = gen.sample(real_bundle["test_inputs"], 1, [104])
+        b = gen.sample(real_bundle["test_inputs"], 1, [104])
+        c = gen.sample(real_bundle["test_inputs"], 1, [105])
+        pd.testing.assert_frame_equal(a, b, check_exact=True)
+        first_div_t = min(ev[0] for ev in real_bundle["test_inputs"].lineage_events)
+        assert not np.array_equal(
+            a.loc[a["t_min"] > first_div_t, ["ap", "lr", "dv"]].to_numpy(),
+            c.loc[c["t_min"] > first_div_t, ["ap", "lr", "dv"]].to_numpy(),
+        )
+
+
+def test_m2_generator_05_one_step_cursor_and_positions(real_bundle, monkeypatch) -> None:
+    import embryo4d.models.generator as generator_module
+
+    gen = _fit_generator(real_bundle, "m2")
+    gen.division_op = _StubDivision("B2")
+    gen.migration_plug = _StubMigration()
+    calls = []
+    original_cursor = generator_module.B2EventCursor
+
+    class RecordingCursor(original_cursor):
+        def pop_until(self, t_hi):
+            value = super().pop_until(t_hi)
+            calls.append((float(t_hi), value))
+            return value
+
+    monkeypatch.setattr(generator_module, "B2EventCursor", RecordingCursor)
+    out = gen.sample(real_bundle["grid_inputs"], 1, [106])
+    assert len(calls) == 13
+    assert len(gen.division_op.calls) == sum(bool(divs) for _, (divs, _) in calls)
+    assert all(len(pos) == len(idx) for idx, pos in gen.division_op.calls)
+    assert not out.empty
+
+
+def test_m2_generator_06_migration_plugin_matches_l2(real_bundle) -> None:
+    gen = _fit_generator(real_bundle, "m2")
+    l2 = L2Generator()
+    l2.fit(real_bundle["train_tables"], real_bundle["registration"], "B2", "centered")
+    keys = tuple(real_bundle["test_inputs"].t0_state)
+    got = gen.migration_plug.displacement(keys, real_bundle["test_inputs"].cell_lifespans)
+    want = np.stack(
+        [
+            l2._get_vel(
+                key,
+                real_bundle["test_inputs"].cell_lifespans[key]["founder"],
+                real_bundle["test_inputs"].cell_lifespans[key]["generation"],
+            )
+            * DT_MIN
+            for key in keys
+        ]
+    )
+    np.testing.assert_allclose(got, want, rtol=0.0, atol=1e-12)
+
+
+def test_m2_generator_07_off_grid_query_is_rejected(real_bundle) -> None:
+    bad = dataclasses.replace(
+        real_bundle["test_inputs"],
+        eval_schedule=((None, 0, 0.5, tuple(real_bundle["test_inputs"].t0_state)),),
+    )
+    gen = _fit_generator(real_bundle, "m2")
+    with pytest.raises(ValueError, match="grid"):
+        gen.sample(bad, 1, [107])
+
+
+def test_m2_generator_08_fit_checks(real_bundle, tmp_path) -> None:
+    base = dict(
+        group="B2", division="m2", migration="l2_velocity", fold_id=0, c=1,
+        all_embryos=real_bundle["data"].embryos, epochs_div=1,
+    )
+    cases = [
+        (dict(fold_id=1), "fold"),
+        (dict(registration={"train_embryos": []}), "registration"),
+        (dict(group="B1"), "group"),
+        (dict(frame="fixed"), "frame"),
+        (dict(migration="cfm"), "migration"),
+        (dict(division="l2", group="C2"), "division"),
+    ]
+    for overrides, _ in cases:
+        kwargs = dict(base)
+        registration = real_bundle["registration"]
+        kwargs.update({k: v for k, v in overrides.items() if k not in {"registration", "frame"}})
+        gen = M2Generator(**kwargs)
+        with pytest.raises(ValueError):
+            gen.fit(real_bundle["train_tables"], overrides.get("registration", registration), "B2", overrides.get("frame", "centered"))
+
+    metadata = tmp_path / "weights.json"
+    metadata.write_text("{}\n", encoding="utf-8")
+    gen = M2Generator(**base, division_weights=str(tmp_path / "weights.pt"))
+    with pytest.raises(ValueError, match="metadata"):
+        gen.fit(real_bundle["train_tables"], real_bundle["registration"], "B2", "centered")
+
