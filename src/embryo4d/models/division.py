@@ -1,0 +1,266 @@
+"""M2 level-1 probabilistic division operator."""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import CosineAnnealingLR
+
+from embryo4d.models.features import (
+    GROUPS,
+    POS_SCALE_UM,
+    DivisionSamples,
+    FrameFeatures,
+    TrainingSet,
+    encode_frame,
+)
+from embryo4d.models.networks import HIDDEN_DIM, Backbone, TorchFeatures, collate_frames
+
+
+KAPPA_FLOOR: float = 1e-3
+LOGVAR_MIN, LOGVAR_MAX = -12.0, 6.0
+DIV_OUT_DIM = 12
+
+
+def vmf_log_normalizer(kappa: torch.Tensor) -> torch.Tensor:
+    return torch.log(kappa) - math.log(2.0 * math.pi) - kappa - torch.log(-torch.expm1(-2.0 * kappa))
+
+
+def vmf_log_prob(u: torch.Tensor, mu: torch.Tensor, kappa: torch.Tensor) -> torch.Tensor:
+    return vmf_log_normalizer(kappa) + kappa * (mu * u).sum(dim=-1)
+
+
+def symmetric_vmf_log_prob(u: torch.Tensor, mu: torch.Tensor, kappa: torch.Tensor) -> torch.Tensor:
+    lp = torch.stack([vmf_log_prob(u, mu, kappa), vmf_log_prob(-u, mu, kappa)], dim=-1)
+    return torch.logsumexp(lp, dim=-1) - math.log(2.0)
+
+
+def _orthonormal_basis(mu: torch.Tensor) -> torch.Tensor:
+    z = mu / mu.norm(dim=-1, keepdim=True).clamp(min=1e-12)
+    ref = torch.zeros_like(z)
+    use_x = z[:, 0].abs() < 0.9
+    ref[:, 0] = torch.where(use_x, torch.ones_like(z[:, 0]), torch.zeros_like(z[:, 0]))
+    ref[:, 1] = torch.where(use_x, torch.zeros_like(z[:, 0]), torch.ones_like(z[:, 0]))
+    x = torch.linalg.cross(ref, z, dim=-1)
+    x = x / x.norm(dim=-1, keepdim=True).clamp(min=1e-12)
+    y = torch.linalg.cross(z, x, dim=-1)
+    return torch.stack([x, y, z], dim=-1)
+
+
+def sample_vmf(mu: torch.Tensor, kappa: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
+    mu = mu.to(dtype=torch.float64)
+    kappa = kappa.to(dtype=torch.float64).clamp(min=KAPPA_FLOOR)
+    d = mu.shape[0]
+    u_rand = torch.rand(d, dtype=torch.float64, generator=generator, device=mu.device)
+    theta = torch.rand(d, dtype=torch.float64, generator=generator, device=mu.device) * (2.0 * math.pi)
+    w = 1.0 + torch.log(torch.clamp(u_rand, min=1e-15) + (1.0 - u_rand) * torch.exp(-2.0 * kappa)) / kappa
+    w = w.clamp(-1.0, 1.0)
+    r_xy = torch.sqrt((1.0 - w * w).clamp(min=0.0))
+    local = torch.stack([r_xy * torch.cos(theta), r_xy * torch.sin(theta), w], dim=-1)
+    samples = torch.bmm(local[:, None, :], _orthonormal_basis(mu).transpose(1, 2)).squeeze(1)
+    return samples / samples.norm(dim=-1, keepdim=True).clamp(min=1e-12)
+
+
+@dataclass
+class DivisionParams:
+    delta_mu: torch.Tensor
+    delta_logvar: torch.Tensor
+    logs_mu: torch.Tensor
+    logs_logvar: torch.Tensor
+    mu: torch.Tensor
+    kappa: torch.Tensor
+
+
+class DivisionNet(nn.Module):
+    def __init__(self, group: str, hidden: int = HIDDEN_DIM) -> None:
+        super().__init__()
+        self.group = group
+        self.backbone = Backbone(group, DIV_OUT_DIM, hidden=hidden)
+
+    def forward(self, tf: TorchFeatures, mother_rows: torch.Tensor) -> DivisionParams:
+        raw = self.backbone(tf)[mother_rows]
+        delta_mu = raw[:, 0:3]
+        delta_logvar = raw[:, 3:6].clamp(LOGVAR_MIN, LOGVAR_MAX)
+        logs_mu = raw[:, 6]
+        logs_logvar = raw[:, 7].clamp(LOGVAR_MIN, LOGVAR_MAX)
+        mu_raw = raw[:, 8:11]
+        mu = mu_raw / mu_raw.norm(dim=-1, keepdim=True).clamp(min=1e-12)
+        kappa = F.softplus(raw[:, 11]) + KAPPA_FLOOR
+        return DivisionParams(delta_mu, delta_logvar, logs_mu, logs_logvar, mu, kappa)
+
+
+def division_targets(
+    mother_pos: torch.Tensor,
+    d_first: torch.Tensor,
+    d_second: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    midpoint = 0.5 * (d_first + d_second)
+    delta = midpoint - mother_pos
+    vector = d_second - d_first
+    distance = vector.norm(dim=-1).clamp(min=1e-12)
+    return delta, torch.log(distance), vector / distance[:, None]
+
+
+def division_log_prob(
+    p: DivisionParams,
+    delta: torch.Tensor,
+    log_s: torch.Tensor,
+    u: torch.Tensor,
+    symmetric: bool,
+) -> torch.Tensor:
+    delta_lp = -0.5 * (math.log(2.0 * math.pi) + p.delta_logvar + (delta - p.delta_mu) ** 2 / torch.exp(p.delta_logvar)).sum(dim=-1)
+    logs_lp = -0.5 * (math.log(2.0 * math.pi) + p.logs_logvar + (log_s - p.logs_mu) ** 2 / torch.exp(p.logs_logvar))
+    dir_lp = symmetric_vmf_log_prob(u, p.mu, p.kappa) if symmetric else vmf_log_prob(u, p.mu, p.kappa)
+    return delta_lp + logs_lp + dir_lp
+
+
+def _division_frame_rows(train: TrainingSet, sample_idx: np.ndarray) -> dict[int, np.ndarray]:
+    result: dict[int, np.ndarray] = {}
+    for idx in sample_idx:
+        frame_idx = int(train.division.frame_idx[idx])
+        result.setdefault(frame_idx, []).append(int(train.division.mother_idx[idx]))
+    return {frame: np.asarray(rows, dtype=np.int64) for frame, rows in result.items()}
+
+
+def make_division_batch(
+    train: TrainingSet,
+    sample_idx: np.ndarray,
+    group: str,
+    sigma_aug_um: float,
+    rng: np.random.Generator,
+) -> tuple[TorchFeatures, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    sample_idx = np.sort(np.asarray(sample_idx, dtype=np.int64))
+    frame_rows = _division_frame_rows(train, sample_idx)
+    frame_indices = np.array(sorted(frame_rows), dtype=np.int64)
+    feats: list[FrameFeatures] = []
+    for frame_idx in frame_indices:
+        state = train.frames[int(frame_idx)]
+        pos = state.pos if sigma_aug_um <= 0.0 else state.pos + rng.normal(0.0, sigma_aug_um, size=state.pos.shape)
+        feats.append(encode_frame(state, group, train.envelope_axes, pos=pos))
+    if GROUPS[group].graph:
+        tf = collate_frames(feats)
+        offsets = {int(frame): int(sum(len(feat.x_rel) for feat in feats[:i])) for i, frame in enumerate(frame_indices)}
+        mother_rows = torch.as_tensor(
+            [offsets[int(frame)] + int(train.division.mother_idx[idx]) for idx in sample_idx for frame in [train.division.frame_idx[idx]]],
+            dtype=torch.int64,
+        )
+    else:
+        rows = [frame_rows[int(frame)] for frame in frame_indices]
+        tf = collate_frames(feats, rows=rows)
+        mother_rows = torch.arange(len(sample_idx), dtype=torch.int64)
+    mother = np.asarray([train.frames[int(train.division.frame_idx[idx])].pos[int(train.division.mother_idx[idx])] for idx in sample_idx], dtype=np.float64)
+    d_first = train.division.d_first[sample_idx]
+    d_second = train.division.d_second[sample_idx]
+    delta, log_s, u = division_targets(
+        torch.as_tensor(mother, dtype=torch.float32),
+        torch.as_tensor(d_first, dtype=torch.float32),
+        torch.as_tensor(d_second, dtype=torch.float32),
+    )
+    return tf, mother_rows, delta, log_s, u
+
+
+def division_batches(train: TrainingSet, batch_size: int, rng: np.random.Generator) -> list[np.ndarray]:
+    fidx = train.division.frame_idx
+    div_frames = np.unique(fidx)
+    fperm = rng.permutation(len(div_frames))
+    rank = np.empty(len(div_frames), dtype=np.int64)
+    rank[fperm] = np.arange(len(div_frames))
+    r = rank[np.searchsorted(div_frames, fidx)]
+    order = np.lexsort((np.arange(len(fidx)), r))
+    return [order[i:i + batch_size] for i in range(0, len(order), batch_size)]
+
+
+class DivisionOperator:
+    def __init__(self, group: str, hidden: int = HIDDEN_DIM) -> None:
+        if group not in GROUPS:
+            raise KeyError(group)
+        self.group = group
+        self.hidden = hidden
+        self.net: DivisionNet | None = None
+        self.epoch_seconds: list[float] = []
+
+    def fit(
+        self,
+        train: TrainingSet,
+        sigma_aug_um: float,
+        epochs: int,
+        seed: int,
+        batch_size: int = 256,
+        lr: float = 1e-3,
+        lr_min: float = 1e-5,
+        weight_decay: float = 1e-4,
+    ) -> list[float]:
+        if train.mode != GROUPS[self.group].mode:
+            raise ValueError(f"group {self.group} requires mode {GROUPS[self.group].mode}, got {train.mode}")
+        torch.use_deterministic_algorithms(True)
+        torch.manual_seed(seed)
+        rng = np.random.default_rng(seed)
+        self.net = DivisionNet(self.group, hidden=self.hidden)
+        optimizer = AdamW(self.net.parameters(), lr=lr, weight_decay=weight_decay)
+        steps_per_epoch = int(np.ceil(len(train.division.frame_idx) / batch_size))
+        scheduler = CosineAnnealingLR(optimizer, T_max=max(1, epochs * steps_per_epoch), eta_min=lr_min)
+        losses: list[float] = []
+        self.epoch_seconds = []
+        self.net.train()
+        for _ in range(epochs):
+            epoch_start = time.perf_counter()
+            total = 0.0
+            count = 0
+            for batch in division_batches(train, batch_size, rng):
+                tf, mother_rows, delta, log_s, u = make_division_batch(train, batch, self.group, sigma_aug_um, rng)
+                params = self.net(tf, mother_rows)
+                loss = -division_log_prob(params, delta, log_s, u, symmetric=GROUPS[self.group].symmetric).mean()
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+                scheduler.step()
+                n = len(batch)
+                total += float(loss.detach()) * n
+                count += n
+            losses.append(total / count)
+            self.epoch_seconds.append(time.perf_counter() - epoch_start)
+        return losses
+
+    def sample(
+        self,
+        feats: FrameFeatures,
+        mother_idx: np.ndarray,
+        mother_pos: np.ndarray,
+        generator: torch.Generator,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if self.net is None:
+            raise RuntimeError("fit must be called before sample")
+        mother_idx = np.asarray(mother_idx, dtype=np.int64)
+        if GROUPS[self.group].graph:
+            tf = collate_frames([feats])
+            mother_rows = torch.as_tensor(mother_idx, dtype=torch.int64)
+        else:
+            tf = collate_frames([feats], rows=[mother_idx])
+            mother_rows = torch.arange(len(mother_idx), dtype=torch.int64)
+        with torch.no_grad():
+            params = self.net(tf, mother_rows)
+            delta_mu = params.delta_mu.to(torch.float64)
+            delta_logvar = params.delta_logvar.to(torch.float64)
+            logs_mu = params.logs_mu.to(torch.float64)
+            logs_logvar = params.logs_logvar.to(torch.float64)
+            mu = params.mu.to(torch.float64)
+            kappa = params.kappa.to(torch.float64)
+            eps_delta = torch.randn((len(mother_idx), 3), dtype=torch.float64, generator=generator)
+            eps_s = torch.randn(len(mother_idx), dtype=torch.float64, generator=generator)
+            direction = sample_vmf(mu, kappa, generator)
+            if GROUPS[self.group].symmetric:
+                flip = torch.rand(len(mother_idx), dtype=torch.float64, generator=generator) < 0.5
+                direction[flip] = -direction[flip]
+            delta = delta_mu + torch.exp(0.5 * delta_logvar) * eps_delta
+            spacing = torch.exp(logs_mu + torch.exp(0.5 * logs_logvar) * eps_s)
+            mother = torch.as_tensor(np.asarray(mother_pos, dtype=np.float64), dtype=torch.float64)
+            first = mother + delta - 0.5 * spacing[:, None] * direction
+            second = mother + delta + 0.5 * spacing[:, None] * direction
+        return first.numpy(), second.numpy()

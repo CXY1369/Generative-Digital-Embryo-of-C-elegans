@@ -1,0 +1,201 @@
+"""M2 level-1 neural backbones."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Sequence
+
+import numpy as np
+import torch
+from torch import nn
+
+from embryo4d.models.features import (
+    B1_ANCESTORS,
+    B2_LETTERS,
+    B2_ROOTS,
+    B2_SPECIAL,
+    GROUPS,
+    KNN_K,
+    MAX_LETTER_DEPTH,
+    POS_SCALE_UM,
+    FrameFeatures,
+)
+
+
+ID_EMBED_DIM: int = 16
+HIDDEN_DIM: int = 128
+
+
+@dataclass
+class TorchFeatures:
+    x_rel: torch.Tensor
+    scalars: torch.Tensor
+    b1_ancestor: torch.Tensor | None
+    b2_root: torch.Tensor | None
+    b2_letters: torch.Tensor | None
+    b2_special: torch.Tensor | None
+    nbr: torch.Tensor | None
+
+
+def _cat_numpy(values: list[np.ndarray], dtype: torch.dtype) -> torch.Tensor:
+    return torch.as_tensor(np.concatenate(values, axis=0), dtype=dtype)
+
+
+def collate_frames(
+    feats: Sequence[FrameFeatures],
+    rows: Sequence[np.ndarray] | None = None,
+) -> TorchFeatures:
+    if rows is not None and len(rows) != len(feats):
+        raise ValueError("rows must have one index array per frame")
+    selected: list[tuple[FrameFeatures, np.ndarray | None]] = []
+    for i, feat in enumerate(feats):
+        row_idx = None if rows is None else np.asarray(rows[i], dtype=np.int64)
+        if row_idx is not None and feat.nbr is not None:
+            raise ValueError("row-filtered collation cannot carry graph neighbors")
+        selected.append((feat, row_idx))
+
+    def take(array: np.ndarray, row_idx: np.ndarray | None) -> np.ndarray:
+        return array if row_idx is None else array[row_idx]
+
+    x_rel = _cat_numpy([take(f.x_rel, r) for f, r in selected], torch.float32)
+    scalars = _cat_numpy([take(f.scalars, r) for f, r in selected], torch.float32)
+
+    def optional_int(name: str) -> torch.Tensor | None:
+        arrays = [getattr(f, name) for f, _ in selected]
+        if any(x is None for x in arrays):
+            if not all(x is None for x in arrays):
+                raise ValueError(f"inconsistent optional field {name}")
+            return None
+        return torch.as_tensor(np.concatenate([take(x, r) for x, (_, r) in zip(arrays, selected)], axis=0), dtype=torch.int64)
+
+    nbr_parts: list[np.ndarray] = []
+    if rows is None and any(f.nbr is not None for f, _ in selected):
+        if not all(f.nbr is not None for f, _ in selected):
+            raise ValueError("inconsistent graph fields")
+        offset = 0
+        for feat, _ in selected:
+            assert feat.nbr is not None
+            part = feat.nbr.copy()
+            mask = part >= 0
+            part[mask] += offset
+            nbr_parts.append(part)
+            offset += len(feat.x_rel)
+        nbr = torch.as_tensor(np.concatenate(nbr_parts, axis=0), dtype=torch.int64)
+    else:
+        if any(f.nbr is not None for f, _ in selected):
+            raise ValueError("row-filtered collation cannot carry graph neighbors")
+        nbr = None
+
+    return TorchFeatures(
+        x_rel=x_rel,
+        scalars=scalars,
+        b1_ancestor=optional_int("b1_ancestor"),
+        b2_root=optional_int("b2_root"),
+        b2_letters=optional_int("b2_letters"),
+        b2_special=optional_int("b2_special"),
+        nbr=nbr,
+    )
+
+
+class CellInputEncoder(nn.Module):
+    def __init__(self, group: str) -> None:
+        super().__init__()
+        if group not in GROUPS:
+            raise KeyError(group)
+        self.group = group
+        spec = GROUPS[group]
+        scalar_dim = {"A": 4, "B1": 5, "B2": 4, "C1": 6, "C2": 5}[group]
+        self.id_dim = 0 if spec.identity is None else ID_EMBED_DIM
+        if spec.identity == "B1":
+            self.b1_embedding = nn.Embedding(len(B1_ANCESTORS), ID_EMBED_DIM)
+        elif spec.identity == "B2":
+            self.b2_root_embedding = nn.Embedding(len(B2_ROOTS), ID_EMBED_DIM)
+            self.b2_letter_embedding = nn.Embedding(MAX_LETTER_DEPTH * len(B2_LETTERS), ID_EMBED_DIM)
+            self.b2_special_embedding = nn.Embedding(len(B2_SPECIAL), ID_EMBED_DIM)
+        self.in_dim = 3 + scalar_dim + self.id_dim
+
+    def forward(self, tf: TorchFeatures) -> torch.Tensor:
+        pieces = [tf.x_rel / POS_SCALE_UM, tf.scalars]
+        spec = GROUPS[self.group]
+        if spec.identity == "B1":
+            if tf.b1_ancestor is None:
+                raise ValueError("B1 identity tensor is missing")
+            pieces.append(self.b1_embedding(tf.b1_ancestor))
+        elif spec.identity == "B2":
+            if tf.b2_root is None or tf.b2_letters is None or tf.b2_special is None:
+                raise ValueError("B2 identity tensors are missing")
+            ident = self.b2_root_embedding(tf.b2_root)
+            letter_idx = tf.b2_letters.clamp(min=0)
+            depth = torch.arange(MAX_LETTER_DEPTH, device=letter_idx.device, dtype=torch.int64)
+            letter_emb = self.b2_letter_embedding(letter_idx + depth[None, :] * len(B2_LETTERS))
+            ident = ident + (letter_emb * (tf.b2_letters >= 0).unsqueeze(-1)).sum(dim=1)
+            special_idx = tf.b2_special.clamp(min=0)
+            ident = ident + self.b2_special_embedding(special_idx) * (tf.b2_special >= 0).unsqueeze(-1)
+            pieces.append(ident)
+        return torch.cat(pieces, dim=-1)
+
+
+class CellMLP(nn.Module):
+    def __init__(self, in_dim: int, out_dim: int, hidden: int = HIDDEN_DIM) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, out_dim),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class MessagePassingNet(nn.Module):
+    def __init__(self, in_dim: int, out_dim: int, hidden: int = HIDDEN_DIM, n_layers: int = 3) -> None:
+        super().__init__()
+        self.hidden = hidden
+        self.inp = nn.Linear(in_dim, hidden)
+        self.edge_mlps = nn.ModuleList(
+            [nn.Sequential(nn.Linear(2 * hidden + 4, hidden), nn.SiLU(), nn.Linear(hidden, hidden)) for _ in range(n_layers)]
+        )
+        self.node_mlps = nn.ModuleList(
+            [nn.Sequential(nn.Linear(2 * hidden, hidden), nn.SiLU(), nn.Linear(hidden, hidden)) for _ in range(n_layers)]
+        )
+        self.out = nn.Linear(hidden, out_dim)
+
+    def forward(self, h0: torch.Tensor, x_rel: torch.Tensor, nbr: torch.Tensor) -> torch.Tensor:
+        if nbr.ndim != 2 or nbr.shape[1] != KNN_K:
+            raise ValueError(f"nbr must have shape (N, {KNN_K})")
+        h = self.inp(h0)
+        mask = nbr >= 0
+        idx = nbr.clamp(min=0)
+        dx = (x_rel[idx] - x_rel[:, None, :]) / POS_SCALE_UM
+        dist = dx.norm(dim=-1, keepdim=True)
+        k_eff = mask.sum(dim=1, keepdim=True).clamp(min=1).to(h.dtype)
+        for edge_mlp, node_mlp in zip(self.edge_mlps, self.node_mlps):
+            hi = h[:, None, :].expand(-1, idx.shape[1], -1)
+            m = edge_mlp(torch.cat([hi, h[idx], dx, dist], dim=-1)) * mask[..., None]
+            agg = m.sum(dim=1) / k_eff
+            h = h + node_mlp(torch.cat([h, agg], dim=-1))
+        return self.out(h)
+
+
+class Backbone(nn.Module):
+    def __init__(self, group: str, out_dim: int, hidden: int = HIDDEN_DIM) -> None:
+        super().__init__()
+        self.group = group
+        self.encoder = CellInputEncoder(group)
+        if GROUPS[group].graph:
+            self.net = MessagePassingNet(self.encoder.in_dim, out_dim, hidden=hidden)
+        else:
+            self.net = CellMLP(self.encoder.in_dim, out_dim, hidden=hidden)
+
+    def forward(self, tf: TorchFeatures) -> torch.Tensor:
+        h0 = self.encoder(tf)
+        if GROUPS[self.group].graph:
+            if tf.nbr is None:
+                raise ValueError("graph group requires nbr")
+            return self.net(h0, tf.x_rel, tf.nbr)
+        if tf.nbr is not None:
+            raise ValueError("non-graph group must not receive nbr")
+        return self.net(h0)
