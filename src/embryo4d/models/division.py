@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
+from typing import Callable
 
 import numpy as np
 import torch
@@ -121,6 +122,24 @@ def division_log_prob(
     return delta_lp + logs_lp + dir_lp
 
 
+def division_log_prob_parts(
+    p: DivisionParams,
+    delta: torch.Tensor,
+    log_s: torch.Tensor,
+    u: torch.Tensor,
+    symmetric: bool,
+) -> dict[str, torch.Tensor]:
+    """Return the three division log-density terms and their sum."""
+    delta_lp = -0.5 * (
+        math.log(2.0 * math.pi) + p.delta_logvar + (delta - p.delta_mu) ** 2 / torch.exp(p.delta_logvar)
+    ).sum(dim=-1)
+    logs_lp = -0.5 * (
+        math.log(2.0 * math.pi) + p.logs_logvar + (log_s - p.logs_mu) ** 2 / torch.exp(p.logs_logvar)
+    )
+    dir_lp = symmetric_vmf_log_prob(u, p.mu, p.kappa) if symmetric else vmf_log_prob(u, p.mu, p.kappa)
+    return {"delta": delta_lp, "log_s": logs_lp, "u": dir_lp, "total": delta_lp + logs_lp + dir_lp}
+
+
 def _division_frame_rows(train: TrainingSet, sample_idx: np.ndarray) -> dict[int, np.ndarray]:
     result: dict[int, np.ndarray] = {}
     for idx in sample_idx:
@@ -196,6 +215,7 @@ class DivisionOperator:
         lr: float = 1e-3,
         lr_min: float = 1e-5,
         weight_decay: float = 1e-4,
+        on_epoch_end: Callable[[int, DivisionNet], None] | None = None,
     ) -> list[float]:
         if train.mode != GROUPS[self.group].mode:
             raise ValueError(f"group {self.group} requires mode {GROUPS[self.group].mode}, got {train.mode}")
@@ -209,7 +229,7 @@ class DivisionOperator:
         losses: list[float] = []
         self.epoch_seconds = []
         self.net.train()
-        for _ in range(epochs):
+        for epoch in range(epochs):
             epoch_start = time.perf_counter()
             total = 0.0
             count = 0
@@ -226,6 +246,9 @@ class DivisionOperator:
                 count += n
             losses.append(total / count)
             self.epoch_seconds.append(time.perf_counter() - epoch_start)
+            if on_epoch_end is not None:
+                assert self.net is not None
+                on_epoch_end(epoch + 1, self.net)
         return losses
 
     def sample(

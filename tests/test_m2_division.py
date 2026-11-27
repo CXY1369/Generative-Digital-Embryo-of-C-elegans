@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib.util
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -16,6 +18,7 @@ from embryo4d.models.division import (
     DivisionParams,
     division_batches,
     division_log_prob,
+    division_log_prob_parts,
     division_targets,
     make_division_batch,
     sample_vmf,
@@ -32,6 +35,15 @@ from embryo4d.models.features import (
     TrainingSet,
     encode_frame,
 )
+
+
+_SCRIPT_SPEC = importlib.util.spec_from_file_location(
+    "run_m2_division_check", Path(__file__).resolve().parents[1] / "scripts" / "run_m2_division_check.py"
+)
+assert _SCRIPT_SPEC is not None and _SCRIPT_SPEC.loader is not None
+_SCRIPT_MODULE = importlib.util.module_from_spec(_SCRIPT_SPEC)
+_SCRIPT_SPEC.loader.exec_module(_SCRIPT_MODULE)
+_sample_reference_r = _SCRIPT_MODULE._sample_reference_r
 
 
 def _synthetic_train(group: str, d: int, seed: int = 0) -> tuple[TrainingSet, np.ndarray, np.ndarray]:
@@ -333,3 +345,90 @@ def test_m2_division_09_sampling_matches_params() -> None:
             np.testing.assert_allclose(np.abs(alignment).mean(), a3_func(20.0), rtol=0.0, atol=0.01)
         else:
             np.testing.assert_allclose(alignment.mean(), a3_func(20.0), rtol=0.0, atol=0.01)
+
+
+def test_m2_division_10_log_prob_parts() -> None:
+    torch.manual_seed(17)
+    params = DivisionParams(
+        torch.randn(7, 3),
+        torch.randn(7, 3).clamp(-2.0, 2.0),
+        torch.randn(7),
+        torch.randn(7).clamp(-2.0, 2.0),
+        torch.nn.functional.normalize(torch.randn(7, 3), dim=-1),
+        torch.rand(7) * 8.0 + 0.2,
+    )
+    delta = torch.randn(7, 3)
+    log_s = torch.randn(7)
+    u = torch.nn.functional.normalize(torch.randn(7, 3), dim=-1)
+    for symmetric in (False, True):
+        parts = division_log_prob_parts(params, delta, log_s, u, symmetric=symmetric)
+        assert set(parts) == {"delta", "log_s", "u", "total"}
+        torch.testing.assert_close(
+            parts["total"], division_log_prob(params, delta, log_s, u, symmetric=symmetric), atol=1e-6, rtol=0.0
+        )
+        expected_delta = -0.5 * (
+            math.log(2.0 * math.pi)
+            + params.delta_logvar
+            + (delta - params.delta_mu) ** 2 / torch.exp(params.delta_logvar)
+        ).sum(dim=-1)
+        expected_log_s = -0.5 * (
+            math.log(2.0 * math.pi)
+            + params.logs_logvar
+            + (log_s - params.logs_mu) ** 2 / torch.exp(params.logs_logvar)
+        )
+        torch.testing.assert_close(parts["delta"], expected_delta, atol=1e-6, rtol=0.0)
+        torch.testing.assert_close(parts["log_s"], expected_log_s, atol=1e-6, rtol=0.0)
+        directed = vmf_log_normalizer(params.kappa) + params.kappa * (params.mu * u).sum(dim=-1)
+        if symmetric:
+            reverse = vmf_log_normalizer(params.kappa) + params.kappa * (params.mu * -u).sum(dim=-1)
+            expected_u = torch.logsumexp(torch.stack([directed, reverse], dim=-1), dim=-1) - math.log(2.0)
+        else:
+            expected_u = directed
+        torch.testing.assert_close(parts["u"], expected_u, atol=1e-6, rtol=0.0)
+
+
+def test_m2_division_11_epoch_callback_is_inert() -> None:
+    train, _, _ = _synthetic_train("A", 64)
+    plain = DivisionOperator("A")
+    with_callback = DivisionOperator("A")
+    plain_loss = plain.fit(train, 0.0, 3, seed=19)
+
+    def callback(epoch: int, net: torch.nn.Module) -> None:
+        assert epoch in (1, 2, 3)
+        net.eval()
+        with torch.no_grad():
+            tf, rows, _, _, _ = make_division_batch(
+                train, np.arange(len(train.division.frame_idx)), "A", 0.0, np.random.default_rng(0)
+            )
+            _ = net(tf, rows)
+        net.train()
+
+    callback_loss = with_callback.fit(train, 0.0, 3, seed=19, on_epoch_end=callback)
+    assert plain_loss == callback_loss
+    assert plain.net is not None and with_callback.net is not None
+    for key, value in plain.net.state_dict().items():
+        torch.testing.assert_close(value, with_callback.net.state_dict()[key], rtol=0, atol=0)
+
+
+def test_m2_division_12_reference_r_samples_same_mother_candidates() -> None:
+    candidates = {
+        "ABa": [
+            {"first": np.array([100.0, 0.0, 0.0]), "second": np.array([101.0, 0.0, 0.0])},
+            {"first": np.array([200.0, 0.0, 0.0]), "second": np.array([201.0, 0.0, 0.0])},
+        ],
+        "ABp": [
+            {"first": np.array([-100.0, 0.0, 0.0]), "second": np.array([-101.0, 0.0, 0.0])},
+            {"first": np.array([-200.0, 0.0, 0.0]), "second": np.array([-201.0, 0.0, 0.0])},
+        ],
+    }
+    records = [
+        {"mother": "ABa", "mother_pos": np.zeros(3)},
+        {"mother": "ABp", "mother_pos": np.zeros(3)},
+    ] * 32
+    first, second = _sample_reference_r(candidates, records, [7]) [0]
+    allowed = {
+        "ABa": {(100.0, 101.0), (200.0, 201.0)},
+        "ABp": {(-100.0, -101.0), (-200.0, -201.0)},
+    }
+    for record, p_first, p_second in zip(records, first, second):
+        assert (float(p_first[0]), float(p_second[0])) in allowed[record["mother"]]
