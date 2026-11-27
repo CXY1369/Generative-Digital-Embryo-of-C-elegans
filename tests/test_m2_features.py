@@ -24,6 +24,7 @@ from embryo4d.models.features import (
     B2EventCursor,
     DivisionRecord,
     GROUPS,
+    KNN_K,
     apply_lineage_step,
     b1_identity,
     b2_identity,
@@ -186,6 +187,25 @@ def _merged_b2_tables(real_tables, embryos) -> TrainTables:
         frame="centered",
         mode="B2",
     )
+
+
+def _knn_reference(pos: np.ndarray, k: int = KNN_K) -> np.ndarray:
+    pos = np.asarray(pos, dtype=np.float64)
+    if pos.ndim != 2 or pos.shape[1] != 3:
+        raise ValueError(f"positions must have shape (N, 3), got {pos.shape}")
+    n = len(pos)
+    out = np.full((n, k), -1, dtype=np.int64)
+    k_eff = min(k, n - 1)
+    if k_eff <= 0:
+        return out
+    diff = pos[None, :, :] - pos[:, None, :]
+    d2 = diff[..., 0] ** 2 + diff[..., 1] ** 2 + diff[..., 2] ** 2
+    idx = np.arange(n)
+    for i in range(n):
+        cand = idx[idx != i]
+        order = np.lexsort((cand, pos[cand, 2], pos[cand, 1], pos[cand, 0], d2[i, cand]))
+        out[i, :k_eff] = cand[order[:k_eff]]
+    return out
 
 
 def test_m2_features_01_b1_identity_and_generation(real_tables) -> None:
@@ -469,3 +489,27 @@ def test_m2_features_12_training_sample_structure(real_tables) -> None:
         assert int(r.mother_end_frame) == s.frame, (s.embryo, s.frame, m)
         assert np.array_equal(division.d_first[i], r[["d1_birth_ap", "d1_birth_lr", "d1_birth_dv"]].to_numpy(dtype=np.float64)), (s.embryo, s.frame, m)
         assert np.array_equal(division.d_second[i], r[["d2_birth_ap", "d2_birth_lr", "d2_birth_dv"]].to_numpy(dtype=np.float64)), (s.embryo, s.frame, m)
+
+
+def test_m2_features_13_knn_vectorized_matches_reference(real_tables) -> None:
+    train = build_training_set(real_tables["tables"]["Sample05"], {"Sample05": real_tables["envelopes"]["Sample05"]})
+    rng = np.random.default_rng(13)
+    for state in train.frames:
+        pos = state.pos + rng.normal(0.0, 0.5, size=state.pos.shape)
+        np.testing.assert_array_equal(knn_neighbors(pos), _knn_reference(pos))
+
+    random_rng = np.random.default_rng(14)
+    for n in (1, 2, 3, 17, 180, 400):
+        pos = random_rng.normal(size=(n, 3))
+        np.testing.assert_array_equal(knn_neighbors(pos), _knn_reference(pos))
+        rounded = np.round(pos / 0.5) * 0.5
+        np.testing.assert_array_equal(knn_neighbors(rounded), _knn_reference(rounded))
+
+    duplicate = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        dtype=np.float64,
+    )
+    actual = knn_neighbors(duplicate, k=3)
+    np.testing.assert_array_equal(actual, _knn_reference(duplicate, k=3))
+    assert actual[0, 0] == 2
+    assert actual[2, 0] == 0

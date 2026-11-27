@@ -320,7 +320,6 @@ def knn_neighbors(pos: np.ndarray, k: int = KNN_K) -> np.ndarray:
     pos = np.asarray(pos, dtype=np.float64)
     if pos.ndim != 2 or pos.shape[1] != 3:
         raise ValueError(f"positions must have shape (N, 3), got {pos.shape}")
-    _validate_no_duplicate_positions(pos)
     n = len(pos)
     out = np.full((n, k), -1, dtype=np.int64)
     k_eff = min(k, n - 1)
@@ -329,10 +328,14 @@ def knn_neighbors(pos: np.ndarray, k: int = KNN_K) -> np.ndarray:
     diff = pos[None, :, :] - pos[:, None, :]
     d2 = diff[..., 0] ** 2 + diff[..., 1] ** 2 + diff[..., 2] ** 2
     idx = np.arange(n)
-    for i in range(n):
-        cand = idx[idx != i]
-        order = np.lexsort((cand, pos[cand, 2], pos[cand, 1], pos[cand, 0], d2[i, cand]))
-        out[i, :k_eff] = cand[order[:k_eff]]
+    d2 = d2.copy()
+    d2[idx, idx] = np.inf
+    idx_key = np.broadcast_to(idx, (n, n))
+    ap_key = np.broadcast_to(pos[:, 0], (n, n))
+    lr_key = np.broadcast_to(pos[:, 1], (n, n))
+    dv_key = np.broadcast_to(pos[:, 2], (n, n))
+    order = np.lexsort((idx_key, dv_key, lr_key, ap_key, d2), axis=1)
+    out[:, :k_eff] = order[:, :k_eff]
     return out
 
 

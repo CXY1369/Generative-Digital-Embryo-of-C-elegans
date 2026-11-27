@@ -25,6 +25,7 @@ from embryo4d.models.division import (
 from embryo4d.models.features import (
     CellAttrs,
     DivisionSamples,
+    FrameFeatures,
     FrameState,
     GROUPS,
     MigrationSamples,
@@ -257,3 +258,78 @@ def test_m2_division_08_sampling_is_reproducible_and_separated() -> None:
         np.testing.assert_array_equal(a[1], b[1])
         assert a[0].shape == (1, 3)
         assert float(np.linalg.norm(a[1] - a[0])) > 0.0
+
+
+def test_m2_division_09_sampling_matches_params() -> None:
+    n = 20000
+    delta_mu = torch.tensor([[0.3, -0.2, 0.1]], dtype=torch.float64)
+    delta_logvar = torch.full((1, 3), math.log(0.04), dtype=torch.float64)
+    logs_mu = torch.tensor([math.log(4.0)], dtype=torch.float64)
+    logs_logvar = torch.tensor([math.log(0.01)], dtype=torch.float64)
+    mu = torch.tensor([[0.0, 1.0, 0.0]], dtype=torch.float64)
+    kappa = torch.tensor([20.0], dtype=torch.float64)
+    params = DivisionParams(delta_mu, delta_logvar, logs_mu, logs_logvar, mu, kappa)
+
+    class StubNet(torch.nn.Module):
+        def __init__(self, fixed: DivisionParams) -> None:
+            super().__init__()
+            self.fixed = fixed
+
+        def forward(self, tf, mother_rows) -> DivisionParams:
+            count = int(mother_rows.numel())
+            return DivisionParams(
+                self.fixed.delta_mu.expand(count, -1),
+                self.fixed.delta_logvar.expand(count, -1),
+                self.fixed.logs_mu.expand(count),
+                self.fixed.logs_logvar.expand(count),
+                self.fixed.mu.expand(count, -1),
+                self.fixed.kappa.expand(count),
+            )
+
+    def virtual_features(group: str) -> FrameFeatures:
+        if group == "B1":
+            return FrameFeatures(
+                np.zeros((1, 3)), np.zeros((1, 5)), np.array([0]), None, None, None, None
+            )
+        return FrameFeatures(
+            np.zeros((1, 3)),
+            np.zeros((1, 4)),
+            None,
+            np.array([0]),
+            np.full((1, 10), -1),
+            np.array([-1]),
+            None,
+        )
+
+    mother_idx = np.zeros(n, dtype=np.int64)
+    for group in ("B2", "B1"):
+        op = DivisionOperator(group)
+        op.net = StubNet(params)
+        features = virtual_features(group)
+        outputs = []
+        for mother in (np.array([1.0, 2.0, 3.0]), np.array([-4.0, 5.0, 6.0])):
+            first, second = op.sample(
+                features,
+                mother_idx,
+                np.repeat(mother[None, :], n, axis=0),
+                torch.Generator().manual_seed(123),
+            )
+            delta_hat = 0.5 * (first + second) - mother
+            spacing = np.linalg.norm(second - first, axis=1)
+            direction = (second - first) / spacing[:, None]
+            outputs.append((delta_hat, np.log(spacing), direction))
+
+        delta_hat, log_spacing, direction = outputs[0]
+        np.testing.assert_allclose(delta_hat, outputs[1][0], rtol=0.0, atol=1e-9)
+        np.testing.assert_allclose(
+            delta_hat.mean(axis=0), [0.3, -0.2, 0.1], rtol=0.0, atol=4.0 * 0.2 / math.sqrt(n)
+        )
+        np.testing.assert_allclose(delta_hat.var(axis=0), 0.04, rtol=0.05, atol=0.0)
+        np.testing.assert_allclose(log_spacing.mean(), math.log(4.0), rtol=0.0, atol=4.0 * 0.1 / math.sqrt(n))
+        np.testing.assert_allclose(log_spacing.var(), 0.01, rtol=0.05, atol=0.0)
+        alignment = direction @ np.array([0.0, 1.0, 0.0])
+        if GROUPS[group].symmetric:
+            assert abs(float(alignment.mean())) < 0.03
+            np.testing.assert_allclose(np.abs(alignment).mean(), a3_func(20.0), rtol=0.0, atol=0.01)
+        else:
+            np.testing.assert_allclose(alignment.mean(), a3_func(20.0), rtol=0.0, atol=0.01)
