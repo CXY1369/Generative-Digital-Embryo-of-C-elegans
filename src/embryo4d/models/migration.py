@@ -1,0 +1,533 @@
+"""M2 conditional-flow-matching migration operator."""
+
+from __future__ import annotations
+
+import time
+from typing import Callable
+
+import numpy as np
+import torch
+from torch import nn
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import CosineAnnealingLR
+
+from embryo4d.baselines.base import TrainTables
+from embryo4d.models.features import (
+    GROUPS,
+    DivisionRecord,
+    FrameFeatures,
+    FrameState,
+    TrainingSet,
+    apply_lineage_step,
+    encode_frame,
+    torch_frame_features,
+)
+from embryo4d.models.networks import HIDDEN_DIM, Backbone, TorchFeatures, collate_frames
+
+
+MIGRATION_BATCH_SIZE = 4096
+C_MIGRATION_BATCH_FRAMES = 8
+EULER_STEPS = 8
+
+
+class MigrationNet(nn.Module):
+    def __init__(self, group: str, hidden: int = HIDDEN_DIM) -> None:
+        super().__init__()
+        if group not in GROUPS:
+            raise KeyError(group)
+        self.group = group
+        self.extra_dim = 5 if GROUPS[group].graph else 4
+        self.backbone = Backbone(group, out_dim=3, hidden=hidden, extra_dim=self.extra_dim)
+
+    def forward(self, tf: TorchFeatures, extra: torch.Tensor) -> torch.Tensor:
+        return self.backbone(tf, extra)
+
+
+def _sigma_tensor(sigma_z: np.ndarray, device: torch.device | None = None) -> torch.Tensor:
+    sigma = torch.as_tensor(np.asarray(sigma_z, dtype=np.float32), dtype=torch.float32, device=device)
+    return sigma.clamp(min=1e-12)
+
+
+def _torch_features_from_numpy(feat: FrameFeatures) -> TorchFeatures:
+    def optional_int(value: np.ndarray | None) -> torch.Tensor | None:
+        return None if value is None else torch.as_tensor(value, dtype=torch.int64)
+
+    return TorchFeatures(
+        x_rel=torch.as_tensor(feat.x_rel, dtype=torch.float32),
+        scalars=torch.as_tensor(feat.scalars, dtype=torch.float32),
+        b1_ancestor=optional_int(feat.b1_ancestor),
+        b2_root=optional_int(feat.b2_root),
+        b2_letters=optional_int(feat.b2_letters),
+        b2_special=optional_int(feat.b2_special),
+        nbr=optional_int(feat.nbr),
+    )
+
+
+def _migration_rows_by_frame(train: TrainingSet) -> dict[int, dict[int, int]]:
+    result: dict[int, dict[int, int]] = {}
+    for row, (frame, cell) in enumerate(zip(train.migration.frame_idx, train.migration.cell_idx, strict=True)):
+        result.setdefault(int(frame), {})[int(cell)] = int(row)
+    return result
+
+
+def _moving_cells_by_frame(train: TrainingSet) -> dict[int, np.ndarray]:
+    rows = _migration_rows_by_frame(train)
+    return {frame: np.asarray(sorted(cells), dtype=np.int64) for frame, cells in rows.items()}
+
+
+def _make_extra(
+    tau: torch.Tensor,
+    z: torch.Tensor,
+    delta: torch.Tensor,
+    sigma_z: np.ndarray,
+    is_moving: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    sigma = _sigma_tensor(sigma_z, z.device)
+    y_tau = (1.0 - tau[:, None]) * z + tau[:, None] * delta
+    y_scaled = y_tau / sigma[None, :]
+    if is_moving is None:
+        return torch.cat([y_scaled, tau[:, None]], dim=1), y_tau
+    extra = torch.cat([y_scaled, tau[:, None], is_moving[:, None].to(torch.float32)], dim=1)
+    return extra, y_tau
+
+
+def make_migration_batch(
+    train: TrainingSet,
+    batch: np.ndarray,
+    group: str,
+    sigma_aug_um: float,
+    rng: np.random.Generator,
+) -> tuple[TorchFeatures, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Construct one deterministic migration batch.
+
+    A/B batches contain migration sample indices; C batches contain frame indices.
+    """
+    if train.mode != GROUPS[group].mode:
+        raise ValueError(f"group {group} requires mode {GROUPS[group].mode}, got {train.mode}")
+    batch = np.asarray(batch, dtype=np.int64)
+    sigma_z = train.sigma_z
+    if GROUPS[group].graph:
+        frames = np.sort(batch)
+        moving_by_frame = _moving_cells_by_frame(train)
+        rows_by_frame = _migration_rows_by_frame(train)
+        feats: list[FrameFeatures] = []
+        extras: list[torch.Tensor] = []
+        moving_rows: list[int] = []
+        deltas: list[np.ndarray] = []
+        taus: list[float] = []
+        zs: list[np.ndarray] = []
+        offset = 0
+        for frame_idx in frames:
+            state = train.frames[int(frame_idx)]
+            if sigma_aug_um > 0.0:
+                noise = rng.normal(0.0, sigma_aug_um, size=state.pos.shape)
+                pos = state.pos + noise
+            else:
+                pos = state.pos
+            feat = encode_frame(state, group, train.envelope_axes, pos=pos)
+            feats.append(feat)
+            cells = moving_by_frame.get(int(frame_idx), np.empty(0, dtype=np.int64))
+            if len(cells) == 0:
+                raise ValueError(f"C group batch contains frame without migration samples: {frame_idx}")
+            tau_f = float(rng.uniform(0.0, 1.0))
+            z_f = rng.normal(0.0, 1.0, size=(len(cells), 3)) * sigma_z[None, :]
+            delta_f = np.stack([train.migration.delta[rows_by_frame[int(frame_idx)][int(cell)]] for cell in cells])
+            tau_f_t = torch.full((len(state.attrs.keys),), tau_f, dtype=torch.float32)
+            z_full = torch.zeros((len(state.attrs.keys), 3), dtype=torch.float32)
+            delta_full = torch.zeros((len(state.attrs.keys), 3), dtype=torch.float32)
+            is_moving = torch.zeros(len(state.attrs.keys), dtype=torch.bool)
+            z_full[cells] = torch.as_tensor(z_f, dtype=torch.float32)
+            delta_full[cells] = torch.as_tensor(delta_f, dtype=torch.float32)
+            is_moving[cells] = True
+            extra_f, _ = _make_extra(tau_f_t, z_full, delta_full, sigma_z, is_moving)
+            extras.append(extra_f)
+            moving_rows.extend((offset + cells).tolist())
+            deltas.append(delta_f)
+            taus.extend([tau_f] * len(cells))
+            zs.append(z_f)
+            offset += len(state.attrs.keys)
+        tf = collate_frames(feats)
+        extra = torch.cat(extras, dim=0)
+        return (
+            tf,
+            extra,
+            torch.as_tensor(moving_rows, dtype=torch.int64),
+            torch.as_tensor(np.concatenate(deltas, axis=0), dtype=torch.float32),
+            torch.as_tensor(taus, dtype=torch.float32),
+            torch.as_tensor(np.concatenate(zs, axis=0), dtype=torch.float32),
+        )
+
+    ordered = np.lexsort((batch, train.migration.frame_idx[batch]))
+    sample_idx = batch[ordered]
+    frame_idx = train.migration.frame_idx[sample_idx]
+    frames = np.unique(frame_idx)
+    feats: list[FrameFeatures] = []
+    rows: list[np.ndarray] = []
+    for frame in frames:
+        state = train.frames[int(frame)]
+        if sigma_aug_um > 0.0:
+            noise = rng.normal(0.0, sigma_aug_um, size=state.pos.shape)
+            pos = state.pos + noise
+        else:
+            pos = state.pos
+        feats.append(encode_frame(state, group, train.envelope_axes, pos=pos))
+        rows.append(train.migration.cell_idx[sample_idx[frame_idx == frame]])
+    tf = collate_frames(feats, rows=rows)
+    tau = torch.as_tensor(rng.uniform(0.0, 1.0, len(sample_idx)), dtype=torch.float32)
+    z = torch.as_tensor(rng.normal(0.0, 1.0, size=(len(sample_idx), 3)), dtype=torch.float32) * _sigma_tensor(sigma_z)
+    delta = torch.as_tensor(train.migration.delta[sample_idx], dtype=torch.float32)
+    extra, _ = _make_extra(tau, z, delta, sigma_z)
+    return tf, extra, torch.arange(len(sample_idx), dtype=torch.int64), delta, tau, z
+
+
+def division_daughter_keys(tables: TrainTables) -> dict[tuple[str, int, str], tuple[str, str]]:
+    required = {"embryo", "mother", "daughter_1", "daughter_2", "mother_end_frame", "t_div_min"}
+    missing = required - set(tables.events.columns)
+    if missing:
+        raise ValueError(f"events table is missing columns: {sorted(missing)}")
+    result: dict[tuple[str, int, str], tuple[str, str]] = {}
+    for row in tables.events.itertuples(index=False):
+        if not np.isfinite(float(row.t_div_min)) or float(row.t_div_min) <= 0.0:
+            continue
+        key = (str(row.embryo), int(row.mother_end_frame), str(row.mother))
+        daughters = (str(row.daughter_1), str(row.daughter_2))
+        if key in result and result[key] != daughters:
+            raise ValueError(f"duplicate division event for {key}")
+        result[key] = daughters
+    return result
+
+
+def _division_records_by_frame(tables: TrainTables) -> dict[tuple[str, int], list[DivisionRecord]]:
+    result: dict[tuple[str, int], list[DivisionRecord]] = {}
+    for row in tables.events.itertuples(index=False):
+        if not np.isfinite(float(row.t_div_min)) or float(row.t_div_min) <= 0.0:
+            continue
+        record = DivisionRecord(
+            float(row.t_div_min),
+            str(row.mother),
+            (str(row.daughter_1), str(row.daughter_2)),
+        )
+        result.setdefault((str(row.embryo), int(row.mother_end_frame)), []).append(record)
+    for records in result.values():
+        records.sort(key=lambda record: (record.t_min, record.mother_key, record.daughter_keys))
+    return result
+
+
+def _assert_is_moving_consistent(train: TrainingSet, tables: TrainTables | None = None) -> None:
+    division_mothers: dict[tuple[str, int], set[str]] = {}
+    if tables is not None:
+        for key in division_daughter_keys(tables):
+            division_mothers.setdefault((key[0], key[1]), set()).add(key[2])
+    else:
+        for frame_idx, mother_idx in zip(train.division.frame_idx, train.division.mother_idx, strict=True):
+            state = train.frames[int(frame_idx)]
+            division_mothers.setdefault((state.embryo, state.frame), set()).add(state.attrs.keys[int(mother_idx)])
+    observed = _moving_cells_by_frame(train)
+    for frame_idx, state in enumerate(train.frames):
+        next_state = next(
+            (candidate for candidate in train.frames if candidate.embryo == state.embryo and candidate.frame == state.frame + 1),
+            None,
+        )
+        if next_state is None:
+            continue
+        next_keys = set(next_state.attrs.keys)
+        mothers = division_mothers.get((state.embryo, state.frame), set())
+        expected = {i for i, key in enumerate(state.attrs.keys) if key in next_keys and key not in mothers}
+        actual = set(observed.get(frame_idx, np.empty(0, dtype=np.int64)).tolist())
+        if actual != expected:
+            missing = sorted(state.attrs.keys[i] for i in expected - actual)
+            unexpected = sorted(state.attrs.keys[i] for i in actual - expected)
+            raise ValueError(
+                f"{state.embryo} frame {state.frame}: is_moving mismatch; "
+                f"missing={missing}, unexpected={unexpected}"
+            )
+
+
+class MigrationOperator:
+    def __init__(self, group: str, hidden: int = HIDDEN_DIM) -> None:
+        if group not in GROUPS:
+            raise KeyError(group)
+        self.group = group
+        self.hidden = int(hidden)
+        self.net: MigrationNet | None = None
+        self.sigma_z = np.zeros(3, dtype=np.float64)
+        self.epoch_seconds: list[float] = []
+
+    def fit(
+        self,
+        train: TrainingSet,
+        sigma_aug_um: float,
+        epochs: int,
+        seed: int,
+        lr: float = 1e-3,
+        lr_min: float = 1e-5,
+        weight_decay: float = 1e-4,
+        on_epoch_end: Callable[[int, MigrationNet], None] | None = None,
+        validation_tables: TrainTables | None = None,
+    ) -> list[float]:
+        if train.mode != GROUPS[self.group].mode:
+            raise ValueError(f"group {self.group} requires mode {GROUPS[self.group].mode}, got {train.mode}")
+        if len(train.migration.delta) == 0:
+            raise ValueError("migration training set is empty")
+        _assert_is_moving_consistent(train, validation_tables)
+        torch.use_deterministic_algorithms(True)
+        torch.manual_seed(seed)
+        rng = np.random.default_rng(seed)
+        self.sigma_z = np.asarray(train.sigma_z, dtype=np.float64).copy()
+        self.net = MigrationNet(self.group, hidden=self.hidden)
+        optimizer = AdamW(self.net.parameters(), lr=lr, weight_decay=weight_decay)
+        if GROUPS[self.group].graph:
+            batch_count = len(np.unique(train.migration.frame_idx))
+            batch_size = C_MIGRATION_BATCH_FRAMES
+        else:
+            batch_count = len(train.migration.frame_idx)
+            batch_size = MIGRATION_BATCH_SIZE
+        steps_per_epoch = int(np.ceil(batch_count / batch_size))
+        scheduler = CosineAnnealingLR(optimizer, T_max=max(1, epochs * steps_per_epoch), eta_min=lr_min)
+        losses: list[float] = []
+        self.epoch_seconds = []
+        self.net.train()
+        frame_candidates = np.unique(train.migration.frame_idx)
+        for epoch in range(int(epochs)):
+            epoch_start = time.perf_counter()
+            perm = rng.permutation(frame_candidates if GROUPS[self.group].graph else len(train.migration.frame_idx))
+            batches = [perm[i:i + batch_size] for i in range(0, len(perm), batch_size)]
+            total = 0.0
+            count = 0
+            for batch in batches:
+                tf, extra, moving_rows, delta, tau, z = make_migration_batch(train, batch, self.group, sigma_aug_um, rng)
+                del tau
+                raw = self.net(tf, extra)[moving_rows]
+                velocity = raw * _sigma_tensor(self.sigma_z)
+                loss = ((velocity - (delta - z)) ** 2).mean()
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+                scheduler.step()
+                n = len(moving_rows)
+                total += float(loss.detach()) * n
+                count += n
+            losses.append(total / count)
+            self.epoch_seconds.append(time.perf_counter() - epoch_start)
+            if on_epoch_end is not None:
+                self.net.eval()
+                try:
+                    on_epoch_end(epoch + 1, self.net)
+                finally:
+                    self.net.train()
+        return losses
+
+    def _extra_for_state(
+        self,
+        y: torch.Tensor,
+        tau: float,
+        moving_idx: np.ndarray,
+        n_cells: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        moving_idx = np.asarray(moving_idx, dtype=np.int64)
+        y_full = torch.zeros((n_cells, 3), dtype=torch.float64, device=device)
+        y_full[moving_idx] = y
+        tau_full = torch.full((n_cells,), float(tau), dtype=torch.float32, device=device)
+        sigma = _sigma_tensor(self.sigma_z, device)
+        extra = torch.cat([(y_full.to(torch.float32) / sigma[None, :]), tau_full[:, None]], dim=1)
+        if GROUPS[self.group].graph:
+            moving = torch.zeros(n_cells, dtype=torch.float32, device=device)
+            moving[moving_idx] = 1.0
+            extra = torch.cat([extra, moving[:, None]], dim=1)
+        return extra
+
+    def _sample_torch(
+        self,
+        tf: TorchFeatures,
+        moving_idx: np.ndarray,
+        generator: torch.Generator,
+        *,
+        z_scale: float = 1.0,
+        differentiable: bool = False,
+    ) -> torch.Tensor:
+        if self.net is None:
+            raise RuntimeError("fit must be called before sample")
+        moving_idx = np.asarray(moving_idx, dtype=np.int64)
+        n_cells = int(tf.x_rel.shape[0])
+        z = torch.randn((len(moving_idx), 3), generator=generator, dtype=torch.float64) * torch.as_tensor(self.sigma_z, dtype=torch.float64)
+        y = float(z_scale) * z
+        for i in range(EULER_STEPS):
+            tau = i / EULER_STEPS
+            extra = self._extra_for_state(y, tau, moving_idx, n_cells, tf.x_rel.device)
+            raw = self.net(tf, extra)
+            velocity = raw[moving_idx] * _sigma_tensor(self.sigma_z, raw.device).to(raw.dtype)
+            y = y + velocity.to(torch.float64) / EULER_STEPS
+        return y
+
+    def sample(
+        self,
+        feats: FrameFeatures,
+        moving_idx: np.ndarray,
+        generator: torch.Generator,
+        *,
+        z_scale: float = 1.0,
+    ) -> np.ndarray:
+        if self.net is None:
+            raise RuntimeError("fit must be called before sample")
+        moving_idx = np.asarray(moving_idx, dtype=np.int64)
+        if GROUPS[self.group].graph:
+            tf = _torch_features_from_numpy(feats)
+        else:
+            tf = _torch_features_from_numpy(
+                FrameFeatures(
+                    feats.x_rel[moving_idx],
+                    feats.scalars[moving_idx],
+                    None if feats.b1_ancestor is None else feats.b1_ancestor[moving_idx],
+                    None if feats.b2_root is None else feats.b2_root[moving_idx],
+                    None if feats.b2_letters is None else feats.b2_letters[moving_idx],
+                    None if feats.b2_special is None else feats.b2_special[moving_idx],
+                    None,
+                )
+            )
+        self.net.eval()
+        with torch.no_grad():
+            y = self._sample_torch(tf, np.arange(len(moving_idx), dtype=np.int64) if not GROUPS[self.group].graph else moving_idx, generator, z_scale=z_scale)
+        return y.detach().cpu().numpy()
+
+    @staticmethod
+    def _legal_starts(train: TrainingSet, tables: TrainTables) -> tuple[list[tuple[str, int]], int]:
+        frame_map = {(state.embryo, state.frame): state for state in train.frames}
+        events = _division_records_by_frame(tables)
+        legal: list[tuple[str, int]] = []
+        candidates = [(state.embryo, state.frame) for state in train.frames]
+        for embryo, frame in candidates:
+            states = [frame_map.get((embryo, frame + h)) for h in range(5)]
+            if any(state is None for state in states):
+                continue
+            ok = True
+            for h in range(4):
+                current = states[h]
+                following = states[h + 1]
+                assert current is not None and following is not None
+                records = events.get((embryo, current.frame), [])
+                daughters = {key for record in records for key in record.daughter_keys}
+                new_keys = set(following.attrs.keys) - set(current.attrs.keys)
+                if not new_keys.issubset(daughters):
+                    ok = False
+                    break
+            if ok:
+                legal.append((embryo, frame))
+        return legal, len(candidates) - len(legal)
+
+    def _rollout_window(
+        self,
+        train: TrainingSet,
+        tables: TrainTables,
+        start: tuple[str, int],
+        division_op,
+        generator: torch.Generator,
+    ) -> tuple[torch.Tensor, list[FrameState]]:
+        embryo, frame_no = start
+        frame_map = {(state.embryo, state.frame): state for state in train.frames}
+        true_states = [frame_map[(embryo, frame_no + h)] for h in range(5)]
+        current = true_states[0]
+        pos_t = torch.as_tensor(current.pos, dtype=torch.float32).clone().requires_grad_(True)
+        generated = [FrameState(current.embryo, current.frame, current.t_min, current.attrs, current.pos.copy())]
+        event_map = _division_records_by_frame(tables)
+        losses: list[torch.Tensor] = []
+        stable = set(true_states[0].attrs.keys)
+        for state in true_states[1:]:
+            stable &= set(state.attrs.keys)
+        for h in range(4):
+            next_true = true_states[h + 1]
+            records = event_map.get((embryo, current.frame), [])
+            next_keys = set(next_true.attrs.keys)
+            divisions = [record for record in records if record.mother_key in current.attrs.keys and set(record.daughter_keys).issubset(next_keys)]
+            daughter_keys = {key for record in divisions for key in record.daughter_keys}
+            unexpected = next_keys - set(current.attrs.keys) - daughter_keys
+            if unexpected:
+                raise ValueError(f"{embryo} frame {current.frame}: unexpected new cells {sorted(unexpected)}")
+            disappear = [key for key in current.attrs.keys if key not in next_keys and all(key != record.mother_key for record in divisions)]
+            division_idx = np.asarray([current.attrs.keys.index(record.mother_key) for record in divisions], dtype=np.int64)
+            current_state_for_features = FrameState(current.embryo, current.frame, current.t_min, current.attrs, pos_t.detach().cpu().numpy())
+            if divisions:
+                d_first, d_second = division_op.sample(
+                    encode_frame(current_state_for_features, division_op.group, train.envelope_axes, pos=current_state_for_features.pos),
+                    division_idx,
+                    current_state_for_features.pos[division_idx],
+                    generator,
+                )
+            else:
+                d_first = np.empty((0, 3), dtype=np.float64)
+                d_second = np.empty((0, 3), dtype=np.float64)
+            new_attrs, kept_idx = apply_lineage_step(current.attrs, divisions, disappear)
+            tf = torch_frame_features(current.attrs, current.t_min, pos_t, self.group, train.envelope_axes)
+            displacement = self._sample_torch(tf, kept_idx, generator)
+            kept_pos = pos_t[kept_idx] + displacement.to(pos_t.dtype)
+            daughters = torch.as_tensor(np.stack([d_first, d_second], axis=1).reshape((-1, 3)), dtype=torch.float32)
+            raw_pos = torch.cat([kept_pos, daughters], dim=0)
+            pos_t = raw_pos - raw_pos.mean(dim=0)
+            current = FrameState(embryo, current.frame + 1, next_true.t_min, new_attrs, pos_t.detach().cpu().numpy())
+            generated.append(current)
+            if stable:
+                generated_by_key = {key: pos_t[i] for i, key in enumerate(new_attrs.keys)}
+                true_by_key = {key: torch.as_tensor(next_true.pos[i], dtype=torch.float32) for i, key in enumerate(next_true.attrs.keys)}
+                values = [((generated_by_key[key] - true_by_key[key]) ** 2).mean() for key in stable]
+                losses.append(torch.stack(values).mean())
+            # Keep the graph through all four steps; ``current.pos`` is only
+            # the detached view used for division features on the next step.
+        return torch.stack(losses).mean(), generated
+
+    def finetune(
+        self,
+        train_tables: TrainTables,
+        train: TrainingSet,
+        division_op,
+        steps: int = 2000,
+        n_start: int = 4,
+        horizon: int = 4,
+        seed: int = 0,
+        lr: float = 1e-4,
+        weight_decay: float = 1e-4,
+    ) -> dict[str, object]:
+        if horizon != 4:
+            raise ValueError("3b-1 finetune requires horizon=4")
+        if self.net is None:
+            raise RuntimeError("fit must be called before finetune")
+        legal, excluded = self._legal_starts(train, train_tables)
+        if len(legal) < n_start:
+            raise ValueError(f"only {len(legal)} legal starts available, need {n_start}")
+        if division_op.net is None:
+            raise RuntimeError("division operator must be fitted before finetune")
+        for parameter in division_op.net.parameters():
+            parameter.requires_grad_(False)
+        division_op.net.eval()
+        self.net.train()
+        optimizer = AdamW(self.net.parameters(), lr=lr, weight_decay=weight_decay)
+        rng = np.random.default_rng(seed)
+        generator = torch.Generator().manual_seed(seed)
+        losses: list[float] = []
+        legal_counts: list[int] = []
+        excluded_counts: list[int] = []
+        for _ in range(int(steps)):
+            selected = rng.choice(len(legal), size=n_start, replace=False)
+            window_losses: list[torch.Tensor] = []
+            for selected_idx in selected:
+                loss, _ = self._rollout_window(train, train_tables, legal[int(selected_idx)], division_op, generator)
+                window_losses.append(loss)
+            loss = torch.stack(window_losses).mean()
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            losses.append(float(loss.detach()))
+            legal_counts.append(len(legal))
+            excluded_counts.append(excluded)
+        return {
+            "loss": losses,
+            "losses": losses,
+            "n_legal_starts": len(legal),
+            "legal_starts": legal_counts,
+            "excluded_windows": excluded,
+            "excluded_windows_by_step": excluded_counts,
+            "n_steps": int(steps),
+            "n_start": int(n_start),
+            "horizon": int(horizon),
+            "lr": float(lr),
+            "weight_decay": float(weight_decay),
+        }

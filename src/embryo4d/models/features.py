@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Mapping, Sequence
 
 import numpy as np
+import torch
 
 from embryo4d.baselines.base import B2TestInputs, TrainTables
 from embryo4d.eval.anonymize import KNOWN_B1_NAMES, is_valid_b1_key
@@ -383,6 +384,74 @@ def encode_frame(
     scalar_array = np.column_stack(scalars).astype(np.float64, copy=False)
     nbr = knn_neighbors(p) if spec.graph else None
     return FrameFeatures(x_rel, scalar_array, b1_ancestor, b2_root, b2_letters, b2_special, nbr)
+
+
+def torch_frame_features(
+    attrs: CellAttrs,
+    t_min: float,
+    pos_t: torch.Tensor,
+    group: str,
+    envelope_axes: Sequence[float] | np.ndarray,
+):
+    """Build frame features from a torch position tensor without detaching positions."""
+    from embryo4d.models.networks import TorchFeatures
+
+    if group not in GROUPS:
+        raise KeyError(group)
+    if pos_t.ndim != 2 or pos_t.shape[1] != 3 or pos_t.dtype != torch.float32:
+        raise ValueError("pos_t must be a float32 tensor with shape (N, 3)")
+    if pos_t.shape[0] != len(attrs.keys):
+        raise ValueError("pos_t row count must match attrs")
+    spec = GROUPS[group]
+    pos_work = pos_t.to(torch.float64)
+    x_rel_work = pos_work - pos_work.mean(dim=0)
+    x_rel = x_rel_work.to(torch.float32)
+    t = pos_t.new_full((len(attrs.keys),), float(t_min) / TIME_SCALE_MIN)
+    generation = torch.as_tensor(attrs.generation, dtype=torch.float32, device=pos_t.device) / GEN_SCALE
+    birth = torch.as_tensor(attrs.birth_t_min, dtype=torch.float32, device=pos_t.device)
+    is_t0 = torch.as_tensor(attrs.is_t0, dtype=torch.bool, device=pos_t.device)
+    age = torch.where(
+        is_t0,
+        pos_t.new_full((len(attrs.keys),), float(t_min) / AGE_SCALE_MIN),
+        (pos_t.new_tensor(float(t_min)) - birth) / AGE_SCALE_MIN,
+    )
+    scalars_list = [t, generation, age, is_t0.to(torch.float32)]
+
+    b1_ancestor = None
+    b2_root = None
+    b2_letters = None
+    b2_special = None
+    if spec.identity == "B1":
+        b1_values = [b1_identity(key) for key in attrs.keys]
+        b1_ancestor = torch.as_tensor([x[0] for x in b1_values], dtype=torch.int64, device=pos_t.device)
+        if group in {"B1", "C1"}:
+            scalars_list.append(torch.as_tensor([x[1] for x in b1_values], dtype=torch.float32, device=pos_t.device) / DEPTH_SCALE)
+    elif spec.identity == "B2":
+        encoded = [b2_identity(key) for key in attrs.keys]
+        b2_root = torch.as_tensor([x[0] for x in encoded], dtype=torch.int64, device=pos_t.device)
+        b2_letters = torch.as_tensor(np.stack([x[1] for x in encoded], axis=0), dtype=torch.int64, device=pos_t.device)
+        b2_special = torch.as_tensor([x[2] for x in encoded], dtype=torch.int64, device=pos_t.device)
+    if spec.graph:
+        axes = np.asarray(envelope_axes, dtype=np.float32)
+        if axes.shape != (3,) or np.any(axes <= 0.0):
+            raise ValueError("envelope_axes must be three positive semi-axes")
+        axes_t = torch.as_tensor(axes, dtype=pos_t.dtype, device=pos_t.device)
+        axes_work = axes_t.to(torch.float64)
+        rho = torch.sqrt(torch.sum((x_rel_work / axes_work[None, :]) ** 2, dim=1)).to(torch.float32)
+        scalars_list.append(rho)
+    scalars = torch.stack(scalars_list, dim=1)
+    nbr = None
+    if spec.graph:
+        nbr = torch.as_tensor(knn_neighbors(pos_t.detach().cpu().numpy()), dtype=torch.int64, device=pos_t.device)
+    return TorchFeatures(
+        x_rel=x_rel,
+        scalars=scalars,
+        b1_ancestor=b1_ancestor,
+        b2_root=b2_root,
+        b2_letters=b2_letters,
+        b2_special=b2_special,
+        nbr=nbr,
+    )
 
 
 @dataclass(frozen=True)
