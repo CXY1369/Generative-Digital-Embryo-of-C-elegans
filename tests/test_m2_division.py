@@ -348,6 +348,55 @@ def test_m2_division_09_sampling_matches_params() -> None:
             np.testing.assert_allclose(alignment.mean(), a3_func(20.0), rtol=0.0, atol=0.01)
 
 
+def test_m2_division_14_sampling_diagnostics_preserve_random_draws() -> None:
+    params = DivisionParams(
+        torch.tensor([[0.3, -0.2, 0.1]], dtype=torch.float64),
+        torch.log(torch.full((1, 3), 0.04, dtype=torch.float64)),
+        torch.tensor([math.log(4.0)], dtype=torch.float64),
+        torch.log(torch.full((1,), 0.01, dtype=torch.float64)),
+        torch.tensor([[0.0, 1.0, 0.0]], dtype=torch.float64),
+        torch.tensor([20.0], dtype=torch.float64),
+    )
+
+    class StubNet(torch.nn.Module):
+        def forward(self, tf, mother_rows) -> DivisionParams:
+            count = int(mother_rows.numel())
+            values = (
+                params.delta_mu,
+                params.delta_logvar,
+                params.logs_mu,
+                params.logs_logvar,
+                params.mu,
+                params.kappa,
+            )
+            return DivisionParams(*(x.expand(count, *x.shape[1:]) for x in values))
+
+    op = DivisionOperator("B2")
+    op.net = StubNet()
+    features = FrameFeatures(
+        np.zeros((4, 3)), np.zeros((4, 4)), None, np.zeros(4, dtype=np.int64),
+        np.full((4, 10), -1, dtype=np.int64), np.full(4, -1, dtype=np.int64), None,
+    )
+    mother_idx = np.arange(4, dtype=np.int64)
+    mother_pos = np.zeros((4, 3), dtype=np.float64)
+    seed = 123
+    states = []
+    outputs = []
+    for kwargs in ({}, {"mean": True}, {"delta_noise_mask": np.array([False, True, False, True])}):
+        generator = torch.Generator().manual_seed(seed)
+        outputs.append(op.sample(features, mother_idx, mother_pos, generator, **kwargs))
+        states.append(generator.get_state())
+    torch.testing.assert_close(states[0], states[1])
+    torch.testing.assert_close(states[0], states[2])
+    expected_first = params.delta_mu.numpy() - 0.5 * np.exp(params.logs_mu.numpy())[:, None] * params.mu.numpy()
+    expected_second = params.delta_mu.numpy() + 0.5 * np.exp(params.logs_mu.numpy())[:, None] * params.mu.numpy()
+    np.testing.assert_allclose(outputs[1][0], expected_first.repeat(4, axis=0))
+    np.testing.assert_allclose(outputs[1][1], expected_second.repeat(4, axis=0))
+    masked_mid = 0.5 * (outputs[2][0] + outputs[2][1])
+    np.testing.assert_allclose(masked_mid[[0, 2]], np.repeat(params.delta_mu.numpy(), 2, axis=0))
+    assert not np.array_equal(masked_mid[[1, 3]], np.repeat(params.delta_mu.numpy(), 2, axis=0))
+
+
 def test_m2_division_10_log_prob_parts() -> None:
     torch.manual_seed(17)
     params = DivisionParams(

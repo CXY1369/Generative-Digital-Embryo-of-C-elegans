@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import torch
 from torch import nn
 
@@ -103,3 +104,17 @@ def test_m2_networks_04_singleton_graph_has_zero_aggregate() -> None:
     net(h0, x_rel, nbr)
     assert seen
     torch.testing.assert_close(seen[0][:, net.hidden:], torch.zeros_like(seen[0][:, net.hidden:]))
+
+
+def test_m2_networks_05_extra_inputs_are_appended_and_validated() -> None:
+    state = _frame("C2", n=4)
+    tf = collate_frames([encode_frame(state, "C2", (20.0, 15.0, 12.0))])
+    net = Backbone("C2", 3, extra_dim=2)
+    extra = torch.zeros((4, 2), dtype=torch.float32)
+    assert net(tf, extra).shape == (4, 3)
+    with pytest.raises(ValueError, match="extra"):
+        net(tf)
+    with pytest.raises(ValueError, match="float32"):
+        net(tf, extra.double())
+    with pytest.raises(ValueError, match="extra must be None"):
+        Backbone("C2", 3)(collate_frames([encode_frame(state, "C2", (20.0, 15.0, 12.0))]), extra[:, :0])

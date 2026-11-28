@@ -1064,6 +1064,9 @@ def _aggregate_inner(
                             "p3_common_cells_sum", "p3_true_cells_sum",
                         )
                     },
+                    "p3_full_macro": rec["p3_full_agg"]["macro"],
+                    "coverage_90_macro": rec["secondary"]["coverage_90_macro"],
+                    "width_90_um_macro": rec["secondary"]["width_90_um_macro"],
                 })
     rows.sort(key=lambda row: (int(row["fold_id"]), str(row["embryo"]), gen_names.index(row["generator"])))
     return {"rows": rows}

@@ -34,6 +34,7 @@ from embryo4d.eval.harness_m2 import (
     evaluate,
     load_harness_data,
     m1_baseline_specs,
+    _aggregate_inner,
 )
 
 
@@ -289,3 +290,37 @@ def test_m2_harness_16_reference_r_is_bitwise_same(real_eval_bundle) -> None:
     rows_b2 = [row for row in out_b2["inner"]["rows"] if row["generator"] == "R"]
     assert rows_b1 == rows_b2
     assert all(row["p1_delta_vs_R_macro"] == 0 for row in rows_b1)
+
+
+def test_m2_harness_17_inner_row_appends_new_fields_without_changing_old_values() -> None:
+    rec = {
+        "rmse_by_stage": {0: 2.0},
+        "n_cells_by_stage": {0: 1},
+        "p3_local_agg": {"macro": 1.0},
+        "p3_full_agg": {"macro": 3.0},
+        "p4_f1_by_thr": {"1.0": {"agg": {"macro": 4.0}}},
+        "secondary": {
+            "overlap_lt_2um_macro": 5.0,
+            "overlap_lt_p01_real_macro": 6.0,
+            "envelope_oob_macro": 7.0,
+            "coverage_90_macro": 8.0,
+            "width_90_um_macro": 9.0,
+        },
+    }
+    unit = {
+        "fold_id": 0,
+        "eval_embryos": ["E"],
+        "per_embryo": {"E": {"G": rec, "R": {**rec, "rmse_by_stage": {0: 1.0}}}},
+    }
+    out = _aggregate_inner(
+        [unit],
+        [GeneratorSpec("G", RecordingGenerator, {}, "B2", "B2", 98, 2)],
+        {"r_s_centered_um": {0: 1.0}},
+        stages=(0,),
+    )
+    row = out["rows"][0]
+    assert row["p1_delta_vs_R_macro"] == 1.0
+    assert row["p3_local_macro"] == 1.0
+    assert row["p3_full_macro"] == 3.0
+    assert row["coverage_90_macro"] == 8.0
+    assert row["width_90_um_macro"] == 9.0

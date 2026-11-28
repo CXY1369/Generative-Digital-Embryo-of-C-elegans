@@ -257,10 +257,17 @@ class DivisionOperator:
         mother_idx: np.ndarray,
         mother_pos: np.ndarray,
         generator: torch.Generator,
+        *,
+        mean: bool = False,
+        delta_noise_mask: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         if self.net is None:
             raise RuntimeError("fit must be called before sample")
         mother_idx = np.asarray(mother_idx, dtype=np.int64)
+        if delta_noise_mask is not None:
+            delta_noise_mask = np.asarray(delta_noise_mask, dtype=bool)
+            if delta_noise_mask.shape != (len(mother_idx),):
+                raise ValueError("delta_noise_mask must have one value per mother")
         if GROUPS[self.group].graph:
             tf = collate_frames([feats])
             mother_rows = torch.as_tensor(mother_idx, dtype=torch.int64)
@@ -281,8 +288,16 @@ class DivisionOperator:
             if GROUPS[self.group].symmetric:
                 flip = torch.rand(len(mother_idx), dtype=torch.float64, generator=generator) < 0.5
                 direction[flip] = -direction[flip]
-            delta = delta_mu + torch.exp(0.5 * delta_logvar) * eps_delta
-            spacing = torch.exp(logs_mu + torch.exp(0.5 * logs_logvar) * eps_s)
+            if mean:
+                delta = delta_mu
+                spacing = torch.exp(logs_mu)
+                direction = mu
+            else:
+                delta = delta_mu + torch.exp(0.5 * delta_logvar) * eps_delta
+                spacing = torch.exp(logs_mu + torch.exp(0.5 * logs_logvar) * eps_s)
+                if delta_noise_mask is not None:
+                    mask = torch.as_tensor(delta_noise_mask, dtype=torch.bool)
+                    delta = torch.where(mask[:, None], delta, delta_mu)
             mother = torch.as_tensor(np.asarray(mother_pos, dtype=np.float64), dtype=torch.float64)
             first = mother + delta - 0.5 * spacing[:, None] * direction
             second = mother + delta + 0.5 * spacing[:, None] * direction

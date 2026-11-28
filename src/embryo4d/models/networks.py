@@ -181,17 +181,32 @@ class MessagePassingNet(nn.Module):
 
 
 class Backbone(nn.Module):
-    def __init__(self, group: str, out_dim: int, hidden: int = HIDDEN_DIM) -> None:
+    def __init__(self, group: str, out_dim: int, hidden: int = HIDDEN_DIM, extra_dim: int = 0) -> None:
         super().__init__()
         self.group = group
+        self.extra_dim = int(extra_dim)
+        if self.extra_dim < 0:
+            raise ValueError("extra_dim must be non-negative")
         self.encoder = CellInputEncoder(group)
+        net_in_dim = self.encoder.in_dim + self.extra_dim
         if GROUPS[group].graph:
-            self.net = MessagePassingNet(self.encoder.in_dim, out_dim, hidden=hidden)
+            self.net = MessagePassingNet(net_in_dim, out_dim, hidden=hidden)
         else:
-            self.net = CellMLP(self.encoder.in_dim, out_dim, hidden=hidden)
+            self.net = CellMLP(net_in_dim, out_dim, hidden=hidden)
 
-    def forward(self, tf: TorchFeatures) -> torch.Tensor:
+    def forward(self, tf: TorchFeatures, extra: torch.Tensor | None = None) -> torch.Tensor:
         h0 = self.encoder(tf)
+        if self.extra_dim == 0:
+            if extra is not None:
+                raise ValueError("extra must be None when extra_dim == 0")
+        else:
+            if extra is None:
+                raise ValueError("extra is required when extra_dim > 0")
+            if extra.ndim != 2 or extra.shape != (h0.shape[0], self.extra_dim):
+                raise ValueError(f"extra must have shape ({h0.shape[0]}, {self.extra_dim})")
+            if extra.dtype != torch.float32:
+                raise ValueError("extra must be float32")
+            h0 = torch.cat([h0, extra], dim=-1)
         if GROUPS[self.group].graph:
             if tf.nbr is None:
                 raise ValueError("graph group requires nbr")
