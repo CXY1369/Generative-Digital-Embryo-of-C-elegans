@@ -324,3 +324,11 @@ def test_m2_harness_17_inner_row_appends_new_fields_without_changing_old_values(
     assert row["p3_full_macro"] == 3.0
     assert row["coverage_90_macro"] == 8.0
     assert row["width_90_um_macro"] == 9.0
+
+
+def test_m2_harness_18_run_unit_m_by_gen_preserves_rows_and_reports_m(real_eval_bundle) -> None:
+    _, _, _, out_b2, _ = real_eval_bundle
+    unit = out_b2["units"][0]
+    assert unit["m_by_gen"]["R"] == 13
+    assert unit["m_by_gen"]["REC_B2"] == 2
+    assert all("p1_delta_vs_R_macro" in row for row in out_b2["inner"]["rows"])

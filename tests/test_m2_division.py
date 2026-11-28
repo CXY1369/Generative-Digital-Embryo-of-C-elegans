@@ -396,6 +396,17 @@ def test_m2_division_14_sampling_diagnostics_preserve_random_draws() -> None:
     np.testing.assert_allclose(masked_mid[[0, 2]], np.repeat(params.delta_mu.numpy(), 2, axis=0))
     assert not np.array_equal(masked_mid[[1, 3]], np.repeat(params.delta_mu.numpy(), 2, axis=0))
 
+    reference_generator = torch.Generator().manual_seed(seed)
+    eps_delta = torch.randn((4, 3), dtype=torch.float64, generator=reference_generator)
+    eps_s = torch.randn(4, dtype=torch.float64, generator=reference_generator)
+    direction = sample_vmf(params.mu.expand(4, -1), params.kappa.expand(4), reference_generator)
+    delta = params.delta_mu.expand(4, -1) + torch.exp(0.5 * params.delta_logvar.expand(4, -1)) * eps_delta
+    spacing = torch.exp(params.logs_mu.expand(4) + torch.exp(0.5 * params.logs_logvar.expand(4)) * eps_s)
+    expected_first = torch.as_tensor(mother_pos) + delta - 0.5 * spacing[:, None] * direction
+    expected_second = torch.as_tensor(mother_pos) + delta + 0.5 * spacing[:, None] * direction
+    np.testing.assert_array_equal(outputs[0][0], expected_first.numpy())
+    np.testing.assert_array_equal(outputs[0][1], expected_second.numpy())
+
 
 def test_m2_division_10_log_prob_parts() -> None:
     torch.manual_seed(17)

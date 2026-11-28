@@ -495,6 +495,8 @@ class MigrationOperator:
             raise ValueError(f"only {len(legal)} legal starts available, need {n_start}")
         if division_op.net is None:
             raise RuntimeError("division operator must be fitted before finetune")
+        torch.use_deterministic_algorithms(True)
+        torch.manual_seed(seed)
         for parameter in division_op.net.parameters():
             parameter.requires_grad_(False)
         division_op.net.eval()

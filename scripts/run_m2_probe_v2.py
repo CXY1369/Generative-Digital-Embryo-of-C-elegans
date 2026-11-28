@@ -733,6 +733,8 @@ def _persistence_diagnostics(
 
     true_slopes = {10: [], 30: []}
     generated_slopes = {10: [], 30: []}
+    true_dropped_total = 0
+    generated_dropped_total = 0
     for embryo in v0_embryos:
         embryo_traj = data.traj_df[data.traj_df["embryo"].astype(str) == str(embryo)]
         embryo_cells = data.cells_df[data.cells_df["embryo"].astype(str) == str(embryo)]
@@ -747,12 +749,14 @@ def _persistence_diagnostics(
             {embryo: data.envelopes_by_embryo[embryo]},
         ).frames]
         true_track, true_dropped = _tracks_by_grid_with_dropped(true_states, reference_mean)
+        true_dropped_total += true_dropped
         for lag in (10, 30):
             true_slopes[lag].append(slope(true_track, lag))
         seeds = make_sample_seeds(data.seeds["sampling_base"], 0, 12 if group == "B2" else 13, n_samples)
         for seed in seeds:
             generated = generator.rollout_trajectory(test_inputs, int(seed))
             generated_track, generated_dropped = _tracks_by_grid_with_dropped(generated, reference_mean)
+            generated_dropped_total += generated_dropped
             for lag in (10, 30):
                 generated_slopes[lag].append(slope(generated_track, lag))
     return {
@@ -760,8 +764,8 @@ def _persistence_diagnostics(
         "group": group,
         "n_samples": n_samples,
         "reference_keys": int(len(reference_mean)),
-        "true_track_points_dropped": int(true_dropped),
-        "generated_track_points_dropped": int(generated_dropped),
+        "true_track_points_dropped": int(true_dropped_total),
+        "generated_track_points_dropped": int(generated_dropped_total),
         "true": {str(lag): np.nanmean(np.asarray(values), axis=0).tolist() for lag, values in true_slopes.items()},
         "generated": {str(lag): np.nanmean(np.asarray(values), axis=0).tolist() for lag, values in generated_slopes.items()},
     }

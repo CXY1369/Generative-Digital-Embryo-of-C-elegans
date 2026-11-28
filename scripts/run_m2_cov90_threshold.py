@@ -11,8 +11,9 @@ from typing import Any
 import numpy as np
 import torch
 
+from embryo4d.config import load_config
 from embryo4d.eval.harness_m2 import evaluate, load_harness_data, m1_baseline_specs
-from embryo4d.manifest import get_git_info
+from embryo4d.manifest import create_run_dir, get_git_info
 
 
 M_COV_OFFSET = 0.054
@@ -50,15 +51,20 @@ def compute_threshold(evaluated: dict[str, Any]) -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default=None)
-    parser.add_argument("--output", type=Path, default=Path("runs/cov90_threshold/cov90_threshold.json"))
+    parser.add_argument("--run-dir", type=Path, default=None)
+    parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
     torch.set_num_threads(1)
+    cfg = load_config(args.config)
+    run_dir = args.run_dir or create_run_dir(cfg.runs_dir, "run_m2_cov90_threshold")
+    output = args.output or run_dir / "cov90_threshold.json"
     data = load_harness_data(args.config)
-    evaluated = evaluate(m1_baseline_specs(), "inner", "centered", data, folds=list(range(17)), max_workers=1)
+    l0_spec = next(spec for spec in m1_baseline_specs() if spec.name == "L0")
+    evaluated = evaluate([l0_spec], "inner", "centered", data, folds=list(range(17)), max_workers=1)
     payload = compute_threshold(evaluated)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
-    print(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    print(output)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -55,6 +57,7 @@ def test_m2_scripts_02_r1_boundaries_and_summary() -> None:
     module = _load("run_m2_probe_v2")
     assert module.r1_decide(_block([0.11, 0.11, 0.0]), _block([0.0, 0.0, 0.0]), 0.77)["decision"] == "pass"
     assert module.r1_decide(_block([0.11, 0.0, 0.0]), _block([0.11, 0.11, 0.0]), 0.77)["decision"] == "pass"
+    assert module.r1_decide(_block([0.4, 0.0, 0.0]), _block([0.12, 0.12, 0.12]), 0.77)["decision"] == "pass"
     assert module.r1_decide(_block([0.10, 0.10, 0.10]), _block([0.10, 0.10, 0.10]), 0.77)["decision"] == "pass"
     assert module.r1_decide(_block([0.12, 0.12, 0.12], p3_g=3.0, p3_c=3.0), _block([0.12, 0.12, 0.12], p3_g=3.0, p3_c=3.0), 0.77)["decision"] == "hard_stop"
     assert module.r1_decide(_block([0.12, 0.12, 0.12], cov=0.77), _block([0.12, 0.12, 0.12], cov=0.77), 0.77)["decision"] == "report"
@@ -68,6 +71,45 @@ def test_m2_scripts_02_r1_boundaries_and_summary() -> None:
     assert module.r1_summarize({"c50": {"decision": "hard_stop"}, "c51": {"decision": "pass"}}) == "continue"
     assert module.r1_summarize({"c50": {"decision": "report"}, "c51": {"decision": "hard_stop"}}) == "report"
     assert module.r1_summarize({"c50": {"decision": "hard_stop"}, "c51": {"decision": "hard_stop"}}) == "back_to_division"
+
+    late_only_1 = _block([0.0, 0.0, 0.0], p3_g=1.0, p3_c=2.0, cov=0.8)
+    late_only_2 = _block([0.0, 0.0, 0.0], p3_g=1.0, p3_c=2.0, cov=0.8)
+    for block in (late_only_1, late_only_2):
+        block["D"]["late"] = [{"embryo": f"E{i}", "W_group": 0.12, "W_control": 0.0} for i in range(3)]
+    assert module.r1_decide(late_only_1, late_only_2, 0.77)["decision"] == "report"
+    assert module.r1_decide(_block([0.12, 0.12, 0.12], p3_g=2.0, p3_c=1.0), _block([0.12, 0.12, 0.12], p3_g=2.0, p3_c=1.0), 0.77)["decision"] == "hard_stop"
+    assert module.r1_decide(_block([0.12, 0.12, 0.12], p3_g=1.0, p3_c=2.0, cov=0.7), _block([0.12, 0.12, 0.12], p3_g=1.0, p3_c=2.0, cov=0.7), 0.77)["decision"] == "hard_stop"
+
+
+def test_m2_scripts_03_holdout_real_i0_and_tie_break() -> None:
+    module = _load("run_m2_ediv_holdout")
+    i0 = ["Sample05", "Sample06", "Sample07", "Sample09", "Sample10", "Sample11", "Sample12", "Sample13", "Sample14", "Sample15", "Sample16", "Sample17", "Sample19"]
+    train, holdout = module.holdout_split(i0)
+    assert holdout == ["Sample11", "Sample14"]
+    assert set(train).isdisjoint(holdout)
+    assert sorted(train + holdout) == sorted(i0)
+    tied = [
+        {"group": "B2", "epochs": 100, "holdout_nll": {"total": 1.0}},
+        {"group": "B2", "epochs": 150, "holdout_nll": {"total": 1.0}},
+        {"group": "C2", "epochs": 40, "holdout_nll": {"total": 2.0}},
+        {"group": "C2", "epochs": 60, "holdout_nll": {"total": 2.0}},
+    ]
+    assert module.summarize(tied)["selected"] == {"AB": 100, "C": 40}
+
+
+def test_m2_scripts_04_cov90_runs_only_l0_and_uses_create_run_dir(monkeypatch, tmp_path) -> None:
+    module = _load("run_m2_cov90_threshold")
+    captured = {}
+    monkeypatch.setattr(module, "load_config", lambda config: type("Cfg", (), {"runs_dir": tmp_path})())
+    monkeypatch.setattr(module, "load_harness_data", lambda config: object())
+    monkeypatch.setattr(module, "evaluate", lambda specs, *args, **kwargs: captured.setdefault("specs", specs) or {"units": [], "inner": {"rows": []}})
+    monkeypatch.setattr(module, "compute_threshold", lambda evaluated: {"raw": 0.7})
+    run_dir = tmp_path / "run_m2_cov90_threshold" / "20261128_010101"
+    monkeypatch.setattr(module, "create_run_dir", lambda runs_dir, name: run_dir)
+    monkeypatch.setattr(sys, "argv", ["run_m2_cov90_threshold.py"])
+    module.main()
+    assert [spec.name for spec in captured["specs"]] == ["L0"]
+    assert json.loads((run_dir / "cov90_threshold.json").read_text()) == {"raw": 0.7}
 
 
 def test_m2_scripts_p1_diagnostics_use_v0_and_disjoint_train(monkeypatch) -> None:

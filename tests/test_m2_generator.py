@@ -14,7 +14,7 @@ from embryo4d.baselines.base import B2TestInputs, build_b2_test_inputs
 from embryo4d.baselines.l2 import L2Generator
 from embryo4d.eval.harness_m2 import build_inner_split, build_unit_train_tables, load_harness_data
 from embryo4d.eval.runner import _validate_sample_output_completeness
-from embryo4d.models.features import DT_MIN, apply_lineage_step, t0_attrs_b2
+from embryo4d.models.features import B2EventCursor, DT_MIN, apply_lineage_step, t0_attrs_b2
 from embryo4d.models.generator import M2Generator
 
 
@@ -100,6 +100,54 @@ class _StubMigration:
             out = np.empty((0, 3), dtype=np.float64)
         self.calls.append((key_tuple, out.copy()))
         return out
+
+
+class _RecordedM2Migration:
+    def __init__(self) -> None:
+        self.calls: list[tuple[np.ndarray, bool, float]] = []
+        self.zs: list[np.ndarray] = []
+
+    def sample(self, feats, moving_idx, generator, *, z_scale=1.0):
+        moving_idx = np.asarray(moving_idx, dtype=np.int64).copy()
+        self.calls.append((moving_idx, feats.nbr is not None, float(z_scale)))
+        self.zs.append(torch.randn((len(moving_idx), 3), generator=generator).numpy())
+        return np.asarray(
+            [[0.01 * (i + 1), 0.02 * (i + 1), -0.03 * (i + 1)] for i in range(len(moving_idx))],
+            dtype=np.float64,
+        )
+
+
+class _StubL2:
+    def _get_div_params(self, mother, founder, generation, letter_axis):
+        return {
+            "mu": np.asarray([1.0, 0.0, 0.0]),
+            "kappa": 20.0,
+            "dists": np.asarray([1.0]),
+            "mid_offset": np.zeros(3),
+        }
+
+
+class _MeanDivision:
+    group = "B2"
+
+    def sample(self, feats, mother_idx, mother_pos, generator, *, mean=False, delta_noise_mask=None):
+        del feats, mother_idx, generator, delta_noise_mask
+        assert mean
+        return mother_pos + 0.1, mother_pos - 0.1
+
+
+def _stub_m2_generator(bundle: dict[str, Any], group: str, division: str, sampling_mode: str = "full"):
+    gen = M2Generator(
+        group, division, "m2", 0, 50, bundle["data"].embryos,
+        epochs_div=1, base_c=50, sampling_mode=sampling_mode,
+    )
+    migration = _RecordedM2Migration()
+    gen.migration_op = migration
+    if division == "m2":
+        gen.division_op = _StubDivision(group)
+    else:
+        gen.l2 = _StubL2()
+    return gen, migration
 
 
 def _fit_generator(bundle: dict[str, Any], division: str, group: str = "B2") -> M2Generator:
@@ -304,4 +352,91 @@ def test_m2_generator_08_fit_checks(real_bundle, tmp_path) -> None:
     gen = M2Generator(**base, division_weights=str(tmp_path / "weights.pt"))
     with pytest.raises(ValueError, match="metadata"):
         gen.fit(real_bundle["train_tables"], real_bundle["registration"], "B2", "centered")
+
+
+def test_m2_generator_09_m2_migration_kept_cells_and_c2_graph(real_bundle) -> None:
+    b2, b2_migration = _stub_m2_generator(real_bundle, "B2", "m2")
+    c2, c2_migration = _stub_m2_generator(real_bundle, "C2", "l2")
+    b2.rollout_trajectory(real_bundle["grid_inputs"], 201)
+    c2.rollout_trajectory(real_bundle["grid_inputs"], 201)
+    assert len(b2_migration.calls) == 13
+    assert len(c2_migration.calls) == 13
+    assert all(not has_graph for _, has_graph, _ in b2_migration.calls)
+    assert all(has_graph for _, has_graph, _ in c2_migration.calls)
+    for migration in (b2_migration, c2_migration):
+        attrs, _ = t0_attrs_b2(real_bundle["grid_inputs"])
+        cursor = B2EventCursor(real_bundle["grid_inputs"])
+        expected_kept = []
+        for grid in range(13):
+            divisions, disappear = cursor.pop_until((grid + 1) * DT_MIN)
+            attrs, kept_idx = apply_lineage_step(attrs, divisions, disappear)
+            expected_kept.append(len(kept_idx))
+        assert [len(idx) for idx, _, _ in migration.calls] == expected_kept
+
+
+def test_m2_generator_10_m2_rollout_prefix_and_lifespan_fields_are_stable(real_bundle) -> None:
+    full_inputs = real_bundle["grid_inputs"]
+    short_inputs = dataclasses.replace(
+        full_inputs,
+        eval_schedule=tuple(q for q in full_inputs.eval_schedule if q[2] <= 10 * DT_MIN),
+        lineage_events=tuple(ev for ev in full_inputs.lineage_events if ev[0] <= 10 * DT_MIN),
+    )
+    polluted = dataclasses.replace(
+        full_inputs,
+        cell_lifespans={key: {**value, "div_t_min": np.nan, "end_t_min": np.nan} for key, value in full_inputs.cell_lifespans.items()},
+    )
+    gen, _ = _stub_m2_generator(real_bundle, "B2", "m2")
+    full = gen.sample(full_inputs, 1, [202])
+    short = gen.sample(short_inputs, 1, [202])
+    polluted_out = gen.sample(polluted, 1, [202])
+    pd.testing.assert_frame_equal(full[full.t_min <= 10 * DT_MIN].reset_index(drop=True), short.reset_index(drop=True), check_exact=True)
+    pd.testing.assert_frame_equal(full, polluted_out, check_exact=True)
+
+
+def test_m2_generator_11_sample_is_projection_of_full_trajectory(real_bundle) -> None:
+    gen, _ = _stub_m2_generator(real_bundle, "B2", "m2")
+    trajectory = gen.rollout_trajectory(real_bundle["test_inputs"], 203)
+    sampled = gen.sample(real_bundle["test_inputs"], 1, [203])
+    rows = []
+    for frame in trajectory:
+        active = next((q[3] for q in real_bundle["test_inputs"].eval_schedule if q[2] == frame.t_min), ())
+        for key in active:
+            idx = frame.attrs.keys.index(key)
+            rows.append((0, key, frame.t_min, *frame.pos[idx]))
+    expected = pd.DataFrame(rows, columns=["sample_id", "cell_key", "t_min", "ap", "lr", "dv"])
+    pd.testing.assert_frame_equal(sampled.reset_index(drop=True), expected.reset_index(drop=True), check_exact=True)
+
+
+def test_m2_generator_12_all_mean_is_seed_independent(real_bundle) -> None:
+    gen, _ = _stub_m2_generator(real_bundle, "B2", "l2", sampling_mode="all_mean")
+    gen.division_op = _MeanDivision()
+    a = gen.sample(real_bundle["test_inputs"], 1, [204])
+    b = gen.sample(real_bundle["test_inputs"], 1, [205])
+    pd.testing.assert_frame_equal(a, b, check_exact=True)
+
+
+def test_m2_generator_13_c51_metadata_and_weighted_fit_contract() -> None:
+    gen = M2Generator("B2", "m2", "m2", 0, 51, ["A", "B"], base_c=50, multistep=True)
+    metadata = gen._expected_migration_metadata(["A", "B"], np.ones(3))
+    assert metadata["multistep"] is True
+    assert metadata["finetune"] == {
+        "seed": gen._seed(51), "steps": 2000, "n_start": 4, "horizon": 4,
+        "lr": 1e-4, "division_seed": gen._seed(50), "division_epochs": gen.epochs_div,
+    }
+    with pytest.raises(ValueError, match="base_c"):
+        M2Generator("B2", "m2", "m2", 0, 51, ["A", "B"], base_c=50, multistep=False)._validate_fit(
+            None, None, "B2", "centered"
+        )
+
+
+def test_m2_generator_14_migration_rng_is_independent_of_division_rng(real_bundle) -> None:
+    m2, m2_migration = _stub_m2_generator(real_bundle, "B2", "m2")
+    l2, l2_migration = _stub_m2_generator(real_bundle, "B2", "l2")
+    m2.rollout_trajectory(real_bundle["grid_inputs"], 206)
+    l2.rollout_trajectory(real_bundle["grid_inputs"], 206)
+    assert len(m2_migration.calls) == len(l2_migration.calls)
+    for (m2_idx, _, _), (l2_idx, _, _) in zip(m2_migration.calls, l2_migration.calls):
+        np.testing.assert_array_equal(m2_idx, l2_idx)
+    for m2_z, l2_z in zip(m2_migration.zs, l2_migration.zs):
+        np.testing.assert_array_equal(m2_z, l2_z)
 
