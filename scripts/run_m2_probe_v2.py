@@ -27,9 +27,10 @@ from embryo4d.eval.harness_m2 import (
 from embryo4d.eval.runner import compute_p1_delta
 from embryo4d.manifest import get_git_info
 from embryo4d.models.division import DivisionOperator
-from embryo4d.models.features import FrameState, GROUPS, build_training_set, encode_frame
+from embryo4d.models.features import DT_MIN, FrameFeatures, FrameState, GROUPS, build_training_set, encode_frame
 from embryo4d.models.generator import M2Generator
 from embryo4d.models.migration import MigrationNet, MigrationOperator, make_migration_batch
+from embryo4d.models.networks import TorchFeatures, collate_frames
 
 
 def _window_decision(block: dict[str, Any], window: str) -> dict[str, Any]:
@@ -121,6 +122,19 @@ def _weight_paths(weights_dir: Path, group: str, variant: str) -> tuple[Path, Pa
     return weights_dir / f"div_{group}_{variant}.pt", weights_dir / f"mig_{group}_{variant}.pt"
 
 
+def _inner_train_v0_embryos(data) -> tuple[list[str], list[str]]:
+    """Return I_0 and V_0, with an explicit guard against split inversion."""
+    _, train_embryos, v0_embryos = build_inner_split(0, data.embryos)
+    train_embryos = list(train_embryos)
+    v0_embryos = list(v0_embryos)
+    expected_v0 = ["Sample08", "Sample18", "Sample20"]
+    if sorted(v0_embryos) != expected_v0:
+        raise AssertionError(f"fold 0 V_0 mismatch: {v0_embryos!r}")
+    if set(train_embryos) & set(v0_embryos):
+        raise AssertionError("fold 0 I_0 and V_0 overlap")
+    return train_embryos, v0_embryos
+
+
 def _write_weight(path: Path, state_dict: dict[str, torch.Tensor], metadata: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(state_dict, path)
@@ -163,11 +177,10 @@ def _load_migration_operator(group: str, hidden: int, path: Path, sigma_z: np.nd
 
 
 def _train_operator_weights(data, weights_dir: Path, group: str, ediv: int, variant: str) -> dict[str, Any]:
-    _, train_embryos, _ = build_inner_split(0, data.embryos)
+    train_embryos, v0_embryos = _inner_train_v0_embryos(data)
     train_b2, _ = build_unit_train_tables(
         data.traj_df, data.cells_df, data.events_df, train_embryos, 0, "centered", data.seeds["b1_anonymization_base"]
     )
-    _, v0_embryos, _ = build_inner_split(0, data.embryos)
     v0_b2, _ = build_unit_train_tables(
         data.traj_df, data.cells_df, data.events_df, v0_embryos, 0, "centered", data.seeds["b1_anonymization_base"]
     )
@@ -398,6 +411,141 @@ def _persistence_task(args: tuple[str | None, Path, str, str, int, int]) -> tupl
     return f"{variant}_{group}", _persistence_diagnostics(data, weights_dir, variant, group, ediv_ab, ediv_c, n_samples=32)
 
 
+def _sampling_features(feats: FrameFeatures, group: str, moving_idx: np.ndarray) -> TorchFeatures:
+    """Build the same TorchFeatures shape used by MigrationOperator.sample."""
+    if GROUPS[group].graph:
+        return collate_frames([feats])
+    moving_idx = np.asarray(moving_idx, dtype=np.int64)
+    return collate_frames(
+        [
+            FrameFeatures(
+                feats.x_rel[moving_idx],
+                feats.scalars[moving_idx],
+                None if feats.b1_ancestor is None else feats.b1_ancestor[moving_idx],
+                None if feats.b2_root is None else feats.b2_root[moving_idx],
+                None if feats.b2_letters is None else feats.b2_letters[moving_idx],
+                None if feats.b2_special is None else feats.b2_special[moving_idx],
+                None,
+            )
+        ]
+    )
+
+
+def _repeat_torch_features(tf: TorchFeatures, repeats: int) -> TorchFeatures:
+    if repeats <= 0:
+        raise ValueError("repeats must be positive")
+    n = int(tf.x_rel.shape[0])
+
+    def repeat_rows(value: torch.Tensor | None) -> torch.Tensor | None:
+        return None if value is None else value.repeat((repeats,) + (1,) * (value.ndim - 1))
+
+    nbr = None
+    if tf.nbr is not None:
+        offsets = torch.arange(repeats, dtype=tf.nbr.dtype).view(-1, 1) * n
+        nbr = tf.nbr.repeat((repeats, 1))
+        valid = nbr >= 0
+        nbr = torch.where(valid, nbr + offsets.repeat_interleave(n, dim=0), nbr)
+    return TorchFeatures(
+        x_rel=tf.x_rel.repeat((repeats, 1)),
+        scalars=tf.scalars.repeat((repeats, 1)),
+        b1_ancestor=repeat_rows(tf.b1_ancestor),
+        b2_root=repeat_rows(tf.b2_root),
+        b2_letters=repeat_rows(tf.b2_letters),
+        b2_special=repeat_rows(tf.b2_special),
+        nbr=nbr,
+    )
+
+
+def _sample_many_z(
+    operator: MigrationOperator,
+    feats: FrameFeatures,
+    moving_idx: np.ndarray,
+    seed: int,
+    n_z: int,
+) -> np.ndarray:
+    """Sample n_z draws in one network batch, preserving sequential RNG order."""
+    moving_idx = np.asarray(moving_idx, dtype=np.int64)
+    if len(moving_idx) == 0:
+        return np.empty((n_z, 0, 3), dtype=np.float64)
+    tf = _sampling_features(feats, operator.group, moving_idx)
+    repeated = _repeat_torch_features(tf, n_z)
+    n_cells = int(tf.x_rel.shape[0])
+    if GROUPS[operator.group].graph:
+        offsets = np.arange(n_z, dtype=np.int64) * n_cells
+        expanded_idx = np.concatenate([moving_idx + offset for offset in offsets])
+    else:
+        expanded_idx = np.arange(n_z * len(moving_idx), dtype=np.int64)
+    generator = torch.Generator().manual_seed(int(seed))
+    if operator.net is None:
+        raise RuntimeError("fit must be called before diagnostic sampling")
+    z_parts = [
+        torch.randn((len(moving_idx), 3), generator=generator, dtype=torch.float64)
+        * torch.as_tensor(operator.sigma_z, dtype=torch.float64)
+        for _ in range(n_z)
+    ]
+    z = torch.cat(z_parts, dim=0)
+    y = z.clone()
+    operator.net.eval()
+    with torch.no_grad():
+        for step in range(8):
+            extra = operator._extra_for_state(y, step / 8.0, expanded_idx, int(repeated.x_rel.shape[0]), repeated.x_rel.device)
+            raw = operator.net(repeated, extra)
+            velocity = raw[expanded_idx] * torch.as_tensor(operator.sigma_z, dtype=raw.dtype)
+            y = y + velocity.to(torch.float64) / 8.0
+    return y.detach().cpu().numpy().reshape(n_z, len(moving_idx), 3)
+
+
+def _reference_mean_by_grid(states: list[FrameState], min_embryos: int = 3) -> dict[tuple[int, str], np.ndarray]:
+    values: dict[tuple[int, str], dict[str, np.ndarray]] = {}
+    for state in states:
+        grid = int(round(float(state.t_min) / DT_MIN))
+        for idx, key in enumerate(state.attrs.keys):
+            values.setdefault((grid, str(key)), {})[str(state.embryo)] = state.pos[idx]
+    return {
+        key: np.mean(np.asarray(list(by_embryo.values())), axis=0)
+        for key, by_embryo in values.items()
+        if len(by_embryo) >= min_embryos
+    }
+
+
+def _tracks_by_grid(
+    states: list[FrameState], reference_mean: dict[tuple[int, str], np.ndarray]
+) -> dict[str, dict[int, np.ndarray]]:
+    tracks, _ = _tracks_by_grid_with_dropped(states, reference_mean)
+    return tracks
+
+
+def _tracks_by_grid_with_dropped(
+    states: list[FrameState], reference_mean: dict[tuple[int, str], np.ndarray]
+) -> tuple[dict[str, dict[int, np.ndarray]], int]:
+    result: dict[str, dict[int, np.ndarray]] = {}
+    dropped = 0
+    for state in states:
+        grid = int(round(float(state.t_min) / DT_MIN))
+        for idx, key in enumerate(state.attrs.keys):
+            ref = reference_mean.get((grid, str(key)))
+            if ref is None:
+                dropped += 1
+                continue
+            result.setdefault(str(key), {})[grid] = state.pos[idx] - ref
+    return result, dropped
+
+
+def _contraction_label(
+    decision: str,
+    p1_c50: float,
+    p1_c51: float,
+    p3_c50: float,
+    p3_c51: float,
+    ratio: np.ndarray,
+    residual: np.ndarray,
+) -> bool:
+    del decision
+    if not p1_c51 < p1_c50:
+        return False
+    return bool(p3_c51 >= p3_c50 or np.any((ratio < 0.85) & (residual > 1.25)))
+
+
 def _stage_metrics(evaluated: dict[str, Any], data, generator: str) -> list[dict[str, Any]]:
     """Keep per-stage P1/P3/coverage metrics for the R4 tables and plots."""
     rs_map = data.rs_tables["r_s_centered_um"]
@@ -440,14 +588,14 @@ def _single_step_diagnostics(
     n_z: int = 64,
 ) -> dict[str, Any]:
     """Estimate local response and one-step calibration on the held-out V0 frames."""
-    _, train_embryos, _ = build_inner_split(0, data.embryos)
-    _, v0_embryos, _ = build_inner_split(0, data.embryos)
+    train_embryos, v0_embryos = _inner_train_v0_embryos(data)
     train_b2, _ = build_unit_train_tables(
         data.traj_df, data.cells_df, data.events_df, train_embryos, 0, "centered", data.seeds["b1_anonymization_base"]
     )
     v0_b2, _ = build_unit_train_tables(
         data.traj_df, data.cells_df, data.events_df, v0_embryos, 0, "centered", data.seeds["b1_anonymization_base"]
     )
+    train = build_training_set(train_b2, {e: data.envelopes_by_embryo[e] for e in train_embryos})
     v0 = build_training_set(v0_b2, {e: data.envelopes_by_embryo[e] for e in v0_embryos})
     _, mig_path = _weight_paths(weights_dir, group, variant)
     metadata = json.loads(mig_path.with_suffix(".json").read_text(encoding="utf-8"))
@@ -468,35 +616,31 @@ def _single_step_diagnostics(
     residual_z: list[np.ndarray] = []
     axis = np.eye(3, dtype=np.float64)
 
-    def one_position(state: FrameState, cell: int, moving_cells: np.ndarray, seed: int) -> np.ndarray:
-        features = encode_frame(state, group, v0.envelope_axes, pos=state.pos)
-        generator = torch.Generator().manual_seed(int(seed))
+    def one_position(pos: np.ndarray, state: FrameState, cell: int, moving_cells: np.ndarray, seed: int) -> np.ndarray:
+        features = encode_frame(state, group, train.envelope_axes, pos=pos)
+        values = _sample_many_z(operator, features, moving_cells, seed, n_z)
         if group == "C2":
-            values = operator.sample(features, moving_cells, generator)
-            return values[int(np.flatnonzero(moving_cells == cell)[0])]
-        return operator.sample(features, np.asarray([cell], dtype=np.int64), generator)[0]
+            return values[:, int(np.flatnonzero(moving_cells == cell)[0]), :]
+        return values[:, 0, :]
 
     for sample_no, row in enumerate(chosen):
         frame_idx = int(v0.migration.frame_idx[int(row)])
         cell = int(v0.migration.cell_idx[int(row)])
         state = v0.frames[frame_idx]
         moving_cells = np.asarray([cell_idx for _, cell_idx in rows_by_frame[frame_idx]], dtype=np.int64)
-        base_values: list[np.ndarray] = []
+        seed = 20261127 + sample_no * 10000
+        base = one_position(state.pos, state, cell, moving_cells, seed)
         plus_values: list[np.ndarray] = []
         minus_values: list[np.ndarray] = []
-        for z_no in range(n_z):
-            seed = 20261127 + sample_no * 10000 + z_no
-            base_values.append(one_position(state, cell, moving_cells, seed))
-            for direction in range(3):
-                plus_pos = state.pos.copy()
-                minus_pos = state.pos.copy()
-                plus_pos[cell] += axis[direction]
-                minus_pos[cell] -= axis[direction]
-                plus_values.append(one_position(FrameState(state.embryo, state.frame, state.t_min, state.attrs, plus_pos), cell, moving_cells, seed))
-                minus_values.append(one_position(FrameState(state.embryo, state.frame, state.t_min, state.attrs, minus_pos), cell, moving_cells, seed))
-        base = np.asarray(base_values, dtype=np.float64)
-        plus = np.asarray(plus_values, dtype=np.float64).reshape(n_z, 3, 3)
-        minus = np.asarray(minus_values, dtype=np.float64).reshape(n_z, 3, 3)
+        for direction in range(3):
+            plus_pos = state.pos.copy()
+            minus_pos = state.pos.copy()
+            plus_pos[cell] += axis[direction]
+            minus_pos[cell] -= axis[direction]
+            plus_values.append(one_position(plus_pos, state, cell, moving_cells, seed))
+            minus_values.append(one_position(minus_pos, state, cell, moving_cells, seed))
+        plus = np.stack(plus_values, axis=1)
+        minus = np.stack(minus_values, axis=1)
         model_means.append(base.mean(axis=0))
         model_stds.append(base.std(axis=0, ddof=0))
         true = np.asarray(v0.migration.delta[int(row)], dtype=np.float64)
@@ -544,8 +688,7 @@ def _persistence_diagnostics(
     n_samples: int = 32,
 ) -> dict[str, Any]:
     """Compare lagged deviation slopes for generated and V0 trajectories."""
-    _, train_embryos, _ = build_inner_split(0, data.embryos)
-    _, v0_embryos, _ = build_inner_split(0, data.embryos)
+    train_embryos, v0_embryos = _inner_train_v0_embryos(data)
     train_b2, _ = build_unit_train_tables(
         data.traj_df, data.cells_df, data.events_df, train_embryos, 0, "centered", data.seeds["b1_anonymization_base"]
     )
@@ -571,20 +714,7 @@ def _persistence_diagnostics(
         "train_envelopes": {e: data.envelopes_by_embryo[e] for e in train_embryos},
     }
     generator.fit(train_b2, registration, "B2", "centered")
-    reference: dict[tuple[int, str], list[np.ndarray]] = {}
-    for state in train.frames:
-        for idx, key in enumerate(state.attrs.keys):
-            reference.setdefault((int(state.frame), str(key)), []).append(state.pos[idx])
-    reference_mean = {key: np.mean(values, axis=0) for key, values in reference.items()}
-
-    def tracks(states: list[FrameState]) -> dict[str, dict[int, np.ndarray]]:
-        result: dict[str, dict[int, np.ndarray]] = {}
-        for state in states:
-            for idx, key in enumerate(state.attrs.keys):
-                ref = reference_mean.get((int(state.frame), str(key)))
-                if ref is not None:
-                    result.setdefault(str(key), {})[int(state.frame)] = state.pos[idx] - ref
-        return result
+    reference_mean = _reference_mean_by_grid(list(train.frames), min_embryos=3)
 
     def slope(track_map: dict[str, dict[int, np.ndarray]], lag: int) -> list[float]:
         x_values: list[np.ndarray] = []
@@ -616,19 +746,22 @@ def _persistence_diagnostics(
             )[0],
             {embryo: data.envelopes_by_embryo[embryo]},
         ).frames]
-        true_track = tracks(true_states)
+        true_track, true_dropped = _tracks_by_grid_with_dropped(true_states, reference_mean)
         for lag in (10, 30):
             true_slopes[lag].append(slope(true_track, lag))
         seeds = make_sample_seeds(data.seeds["sampling_base"], 0, 12 if group == "B2" else 13, n_samples)
         for seed in seeds:
             generated = generator.rollout_trajectory(test_inputs, int(seed))
-            generated_track = tracks(generated)
+            generated_track, generated_dropped = _tracks_by_grid_with_dropped(generated, reference_mean)
             for lag in (10, 30):
                 generated_slopes[lag].append(slope(generated_track, lag))
     return {
         "variant": variant,
         "group": group,
         "n_samples": n_samples,
+        "reference_keys": int(len(reference_mean)),
+        "true_track_points_dropped": int(true_dropped),
+        "generated_track_points_dropped": int(generated_dropped),
         "true": {str(lag): np.nanmean(np.asarray(values), axis=0).tolist() for lag, values in true_slopes.items()},
         "generated": {str(lag): np.nanmean(np.asarray(values), axis=0).tolist() for lag, values in generated_slopes.items()},
     }
@@ -760,10 +893,14 @@ def run_probe_v2(
         for variant in ("c50", "c51"):
             current = np.asarray(response[f"{variant}_{group}"]["single_step"]["std_z"], dtype=np.float64)
             response[f"{variant}_{group}"]["single_step"]["std_ratio_c51_to_c50"] = (current / base).tolist()
+            response[f"{variant}_{group}"]["response_slope"]["ratio_to_attenuation_upper"] = (
+                np.asarray(response[f"{variant}_{group}"]["response_slope"]["ratio_to_true_beta"], dtype=np.float64)
+                / np.asarray([0.89, 0.85, 0.93], dtype=np.float64)
+            ).tolist()
         ratio = np.asarray(response[f"c51_{group}"]["single_step"]["std_ratio_c51_to_c50"])
         residual = np.asarray(response[f"c51_{group}"]["single_step"]["residual_z_std"])
-        contraction = r1[group]["c51"]["decision"] == "pass" and p1_c51 < p1_c50 and (
-            p3_c51 >= p3_c50 or bool(np.any((ratio < 0.85) & (residual > 1.25)))
+        contraction = _contraction_label(
+            r1[group]["c51"]["decision"], p1_c50, p1_c51, p3_c50, p3_c51, ratio, residual
         )
         response[f"c51_{group}"]["contraction_label"] = bool(contraction)
     diagnostics = {
