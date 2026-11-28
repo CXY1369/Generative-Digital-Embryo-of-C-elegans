@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -362,6 +363,41 @@ def _diagnostic_specs(
     ]
 
 
+def _evaluate_block_task(args: tuple[str | None, str, int, Path, int, int]) -> tuple[str, int, dict[str, Any]]:
+    config, variant, block, weights_dir, ediv_ab, ediv_c = args
+    torch.set_num_threads(1)
+    data = load_harness_data(config)
+    specs = _block_specs(data, variant, block, weights_dir, ediv_ab, ediv_c)
+    return variant, block, evaluate(specs, "inner", "centered", data, folds=[0], max_workers=1)
+
+
+def _ablation_task(args: tuple[str | None, str, str, Path, int, int, str]) -> tuple[str, dict[str, Any]]:
+    config, variant, group, weights_dir, ediv_ab, ediv_c, sampling_mode = args
+    torch.set_num_threads(1)
+    data = load_harness_data(config)
+    specs = _diagnostic_specs(data, variant, group, weights_dir, ediv_ab, ediv_c, sampling_mode)
+    evaluated = evaluate(specs, "inner", "centered", data, folds=[0], max_workers=1)
+    target = f"M2_{group}_{variant}_{sampling_mode}"
+    return f"{variant}_{group}_{sampling_mode}", {
+        "stage_metrics": _stage_metrics(evaluated, data, target),
+        "rows": [row for row in evaluated["inner"]["rows"] if row["generator"] == target],
+    }
+
+
+def _single_step_task(args: tuple[str | None, Path, str, str]) -> tuple[str, dict[str, Any]]:
+    config, weights_dir, variant, group = args
+    torch.set_num_threads(1)
+    data = load_harness_data(config)
+    return f"{variant}_{group}", _single_step_diagnostics(data, weights_dir, variant, group)
+
+
+def _persistence_task(args: tuple[str | None, Path, str, str, int, int]) -> tuple[str, dict[str, Any]]:
+    config, weights_dir, variant, group, ediv_ab, ediv_c = args
+    torch.set_num_threads(1)
+    data = load_harness_data(config)
+    return f"{variant}_{group}", _persistence_diagnostics(data, weights_dir, variant, group, ediv_ab, ediv_c, n_samples=32)
+
+
 def _stage_metrics(evaluated: dict[str, Any], data, generator: str) -> list[dict[str, Any]]:
     """Keep per-stage P1/P3/coverage metrics for the R4 tables and plots."""
     rs_map = data.rs_tables["r_s_centered_um"]
@@ -641,73 +677,80 @@ def run_probe_v2(
     raw_blocks: dict[str, Any] = {}
     decisions: dict[str, Any] = {}
     stage_rows: dict[str, list[dict[str, Any]]] = {}
-    for variant in ("c50", "c51"):
-        for block in (1, 2):
-            specs = _block_specs(data, variant, block, weights_dir, ediv_ab, ediv_c)
-            evaluated = evaluate(specs, "inner", "centered", data, folds=[0], max_workers=1)
-            raw_blocks[f"{variant}_block{block}"] = evaluated
-            for group in ("B2", "C2"):
-                stage_rows[f"{variant}_{group}_block{block}"] = _stage_metrics(
-                    evaluated, data, f"M2_{group}_{variant}_b{block}"
-                )
-            rows = pd.DataFrame(evaluated["inner"]["rows"])
-            for group in ("B2", "C2"):
-                control = f"CTL_{group}mig_{variant}_b{block}"
-                experiment = f"M2_{group}_{variant}_b{block}"
-                control_rows = rows[rows["generator"] == control].copy()
-                group_rows = rows[rows["generator"] == experiment].copy()
-                merged = group_rows.merge(control_rows, on=["fold_id", "embryo"], suffixes=("_group", "_control"))
-                block_data = {"D": {window: [] for window in ("full", "early", "late")}, "rows": []}
-                stages = tuple(range(10, 210, 10))
-                for row in merged.to_dict(orient="records"):
-                    bg = {int(k): float(v) for k, v in row["p1_delta_vs_R_by_stage_group"].items()}
-                    bc = {int(k): float(v) for k, v in row["p1_delta_vs_R_by_stage_control"].items()}
-                    for window, use in (("full", stages), ("early", tuple(s for s in stages if 10 <= s <= 40)), ("late", tuple(s for s in stages if 150 <= s <= 200))):
-                        block_data["D"][window].append({"embryo": row["embryo"], "W_group": float(np.mean([bg[s] for s in use])), "W_control": float(np.mean([bc[s] for s in use]))})
-                    block_data["rows"].append({"embryo": row["embryo"], "p3_local_group": row["p3_local_macro_group"], "p3_local_control": row["p3_local_macro_control"], "cov90_group": row["coverage_90_macro_group"]})
-                decisions.setdefault(group, {}).setdefault(variant, {})[block] = block_data
+    block_tasks = [
+        (config, variant, block, weights_dir, ediv_ab, ediv_c)
+        for variant in ("c50", "c51")
+        for block in (1, 2)
+    ]
+    with ProcessPoolExecutor(max_workers=4) as executor:
+        block_results = list(executor.map(_evaluate_block_task, block_tasks))
+    for variant, block, evaluated in sorted(block_results, key=lambda item: (item[0], item[1])):
+        raw_blocks[f"{variant}_block{block}"] = evaluated
+        for group in ("B2", "C2"):
+            stage_rows[f"{variant}_{group}_block{block}"] = _stage_metrics(
+                evaluated, data, f"M2_{group}_{variant}_b{block}"
+            )
+        rows = pd.DataFrame(evaluated["inner"]["rows"])
+        for group in ("B2", "C2"):
+            control = f"CTL_{group}mig_{variant}_b{block}"
+            experiment = f"M2_{group}_{variant}_b{block}"
+            control_rows = rows[rows["generator"] == control].copy()
+            group_rows = rows[rows["generator"] == experiment].copy()
+            merged = group_rows.merge(control_rows, on=["fold_id", "embryo"], suffixes=("_group", "_control"))
+            block_data = {"D": {window: [] for window in ("full", "early", "late")}, "rows": []}
+            stages = tuple(range(10, 210, 10))
+            for row in merged.to_dict(orient="records"):
+                bg = {int(k): float(v) for k, v in row["p1_delta_vs_R_by_stage_group"].items()}
+                bc = {int(k): float(v) for k, v in row["p1_delta_vs_R_by_stage_control"].items()}
+                for window, use in (("full", stages), ("early", tuple(s for s in stages if 10 <= s <= 40)), ("late", tuple(s for s in stages if 150 <= s <= 200))):
+                    block_data["D"][window].append({"embryo": row["embryo"], "W_group": float(np.mean([bg[s] for s in use])), "W_control": float(np.mean([bc[s] for s in use]))})
+                block_data["rows"].append({"embryo": row["embryo"], "p3_local_group": row["p3_local_macro_group"], "p3_local_control": row["p3_local_macro_control"], "cov90_group": row["coverage_90_macro_group"]})
+            decisions.setdefault(group, {}).setdefault(variant, {})[block] = block_data
     r1 = {group: {variant: r1_decide(decisions[group][variant][1], decisions[group][variant][2], threshold) for variant in ("c50", "c51")} for group in ("B2", "C2")}
     r1["summary_C2"] = r1_summarize(r1["C2"])
+    pre_diagnostics = {
+        "blocks": raw_blocks,
+        "r1": r1,
+        "weights": weight_records,
+        "elapsed_seconds_to_r1": time.perf_counter() - started,
+        "commit": get_git_info(Path.cwd()).get("commit"),
+    }
+    (output_dir / "probe_v2.json").write_text(
+        json.dumps(pre_diagnostics, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    (output_dir / "r1_decision.json").write_text(
+        json.dumps(r1, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8"
+    )
     if r1["summary_C2"] != "continue":
-        early_payload = {
-            "blocks": raw_blocks,
-            "r1": r1,
-            "weights": weight_records,
-            "commit": get_git_info(Path.cwd()).get("commit"),
-        }
-        (output_dir / "probe_v2.json").write_text(
-            json.dumps(early_payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        (output_dir / "r1_decision.json").write_text(
-            json.dumps(r1, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
         raise RuntimeError(f"§8 stop: C2 R1 summary is {r1['summary_C2']}")
     ablations: dict[str, Any] = {}
-    for variant in ("c50", "c51"):
-        for group in ("B2", "C2"):
-            for sampling_mode in ("migration_mean", "all_mean", "no_delta_g2_5"):
-                specs = _diagnostic_specs(data, variant, group, weights_dir, ediv_ab, ediv_c, sampling_mode)
-                evaluated = evaluate(specs, "inner", "centered", data, folds=[0], max_workers=1)
-                name = f"{variant}_{group}_{sampling_mode}"
-                target = f"M2_{group}_{variant}_{sampling_mode}"
-                ablations[name] = {
-                    "stage_metrics": _stage_metrics(evaluated, data, target),
-                    "rows": [row for row in evaluated["inner"]["rows"] if row["generator"] == target],
-                }
-    response = {
-        f"{variant}_{group}": _single_step_diagnostics(data, weights_dir, variant, group)
+    ablation_tasks = [
+        (config, variant, group, weights_dir, ediv_ab, ediv_c, sampling_mode)
         for variant in ("c50", "c51")
         for group in ("B2", "C2")
-    }
-    persistence = {
-        f"{variant}_{group}": _persistence_diagnostics(
-            data, weights_dir, variant, group, ediv_ab, ediv_c, n_samples=32
-        )
+        for sampling_mode in ("migration_mean", "all_mean", "no_delta_g2_5")
+    ]
+    with ProcessPoolExecutor(max_workers=4) as executor:
+        for name, result in executor.map(_ablation_task, ablation_tasks):
+            ablations[name] = result
+    response: dict[str, Any] = {}
+    response_tasks = [
+        (config, weights_dir, variant, group)
         for variant in ("c50", "c51")
         for group in ("B2", "C2")
-    }
+    ]
+    with ProcessPoolExecutor(max_workers=4) as executor:
+        for name, result in executor.map(_single_step_task, response_tasks):
+            response[name] = result
+    persistence: dict[str, Any] = {}
+    persistence_tasks = [
+        (config, weights_dir, variant, group, ediv_ab, ediv_c)
+        for variant in ("c50", "c51")
+        for group in ("B2", "C2")
+    ]
+    with ProcessPoolExecutor(max_workers=4) as executor:
+        for name, result in executor.map(_persistence_task, persistence_tasks):
+            persistence[name] = result
     for group in ("B2", "C2"):
         base = np.asarray(response[f"c50_{group}"]["single_step"]["std_z"], dtype=np.float64)
         p1_c50 = np.mean([row["p1_delta_vs_R"] for row in stage_rows[f"c50_{group}_block1"]])
