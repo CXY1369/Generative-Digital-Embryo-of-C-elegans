@@ -49,7 +49,7 @@ def _train(group: str, n_frames: int = 6) -> TrainingSet:
             for cell in range(8):
                 frame_idx.append(frame)
                 cell_idx.append(cell)
-                delta.append([0.1 + 0.01 * cell, -0.05, 0.02])
+                delta.append([0.1 + 0.01 * cell, -0.05 + 0.005 * cell, 0.02 + 0.003 * cell])
     delta_a = np.asarray(delta, dtype=np.float64)
     empty_i = np.empty(0, dtype=np.int64)
     empty_v = np.empty((0, 3), dtype=np.float64)
@@ -169,6 +169,52 @@ def _sixteen_cell_state(group: str) -> FrameState:
     return FrameState("syn", 0, 0.0, attrs, pos)
 
 
+def _fit_training_set(group: str, kind: str, n_frames: int = 400) -> TrainingSet:
+    state = _sixteen_cell_state(group)
+    rng = np.random.default_rng(20261220 + (0 if kind == "constant" else 1))
+    frames = []
+    frame_idx = []
+    cell_idx = []
+    deltas = []
+    beta = np.asarray([-0.2, -0.2, -0.2], dtype=np.float64)
+    noise_std = np.asarray([0.3, 0.3, 0.3], dtype=np.float64)
+    if kind == "constant":
+        base_positions = rng.normal(0.0, 2.0, size=(16, 3))
+        base_positions -= base_positions.mean(axis=0, keepdims=True)
+        positions = np.repeat(base_positions[None, :, :], n_frames, axis=0)
+        step_mean = np.asarray([0.5, -0.4, 0.3], dtype=np.float64)
+        step_noise = rng.normal(0.0, [0.4, 0.3, 0.2], size=(n_frames - 1, 16, 3))
+        step_values = step_mean + step_noise
+    else:
+        positions = np.empty((n_frames, 16, 3), dtype=np.float64)
+        positions[0] = rng.normal(0.0, 0.75, size=(16, 3))
+        positions[0] -= positions[0].mean(axis=0, keepdims=True)
+        step_values = np.empty((n_frames - 1, 16, 3), dtype=np.float64)
+        for frame in range(n_frames - 1):
+            next_pos = positions[frame] + beta * positions[frame] + rng.normal(0.0, noise_std, size=(16, 3))
+            next_pos -= next_pos.mean(axis=0, keepdims=True)
+            step_values[frame] = next_pos - positions[frame]
+            positions[frame + 1] = next_pos
+    for frame in range(n_frames):
+        frames.append(FrameState("syn", frame, float(frame), state.attrs, positions[frame]))
+        if frame + 1 < n_frames:
+            for cell in range(16):
+                frame_idx.append(frame)
+                cell_idx.append(cell)
+                deltas.append(step_values[frame, cell])
+    delta = np.asarray(deltas, dtype=np.float64)
+    return TrainingSet(
+        "B2" if group == "C2" else "B1",
+        "centered",
+        ("syn",),
+        tuple(frames),
+        MigrationSamples(np.asarray(frame_idx), np.asarray(cell_idx), delta),
+        DivisionSamples(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty((0, 3)), np.empty((0, 3))),
+        np.asarray([10.0, 11.0, 12.0]),
+        delta.std(axis=0, ddof=0),
+    )
+
+
 @pytest.mark.parametrize("group", ["A", "C2"])
 def test_m2_migration_05_synthetic_constant_velocity_mean_and_variance(group: str) -> None:
     state = _sixteen_cell_state(group)
@@ -234,6 +280,28 @@ def test_m2_migration_07_synthetic_ou_response_is_in_range(group: str) -> None:
     assert np.all(slope <= np.maximum(0.6 * beta, 1.4 * beta))
 
 
+@pytest.mark.parametrize("group", ["A", "C2"])
+def test_m2_migration_M1_real_fit_sampling_on_known_field(group: str, monkeypatch) -> None:
+    import embryo4d.models.migration as migration_module
+
+    monkeypatch.setattr(migration_module, "MIGRATION_BATCH_SIZE", 128)
+    train = _fit_training_set(group, "constant")
+    operator = MigrationOperator(group, hidden=64)
+    operator.fit(train, 0.0, 20, seed=20261221)
+    samples = []
+    for frame_no in range(50):
+        pos = train.frames[0].pos.copy()
+        state = FrameState("new", frame_no, float(frame_no), train.frames[0].attrs, pos)
+        features = encode_frame(state, group, train.envelope_axes)
+        samples.append(np.stack([
+            operator.sample(features, np.arange(16), torch.Generator().manual_seed(20261400 + frame_no * 512 + draw))
+            for draw in range(512)
+        ]))
+    sampled = np.concatenate(samples, axis=0)
+    np.testing.assert_allclose(sampled.mean(axis=(0, 1)), [0.5, -0.4, 0.3], atol=0.1)
+    np.testing.assert_allclose(sampled.std(axis=(0, 1), ddof=0), [0.4, 0.3, 0.2], rtol=0.2)
+
+
 def test_m2_migration_08_euler_uses_tau_i_equal_i_over_eight() -> None:
     train = _train("A")
     feats = encode_frame(train.frames[0], "A", train.envelope_axes)
@@ -260,6 +328,92 @@ def test_m2_migration_09_targets_ignore_input_noise_and_keep_row_alignment(group
         ordered = batch[np.lexsort((batch, train.migration.frame_idx[batch]))]
         np.testing.assert_array_equal(zero[2].numpy(), np.arange(len(batch)))
         np.testing.assert_allclose(zero[3].numpy(), train.migration.delta[ordered])
+
+
+def _expected_ab_noise(train: TrainingSet, batch: np.ndarray, sigma: float, seed: int) -> np.ndarray:
+    ordered = batch[np.lexsort((batch, train.migration.frame_idx[batch]))]
+    frame_idx = train.migration.frame_idx[ordered]
+    rng = np.random.default_rng(seed)
+    rows = []
+    for frame in np.unique(frame_idx):
+        noise = rng.normal(0.0, sigma, size=train.frames[int(frame)].pos.shape)
+        rows.append(noise[train.migration.cell_idx[ordered[frame_idx == frame]]])
+    return np.concatenate(rows, axis=0)
+
+
+def _expected_c_noise(train: TrainingSet, batch: np.ndarray, sigma: float, seed: int) -> np.ndarray:
+    moving_by_frame = {}
+    for frame, cell in zip(train.migration.frame_idx, train.migration.cell_idx, strict=True):
+        moving_by_frame.setdefault(int(frame), set()).add(int(cell))
+    rng = np.random.default_rng(seed)
+    rows = []
+    for frame in np.sort(batch):
+        noise = rng.normal(0.0, sigma, size=train.frames[int(frame)].pos.shape)
+        rows.append(noise[np.asarray(sorted(moving_by_frame[int(frame)]), dtype=np.int64)])
+        rng.uniform(0.0, 1.0)
+        rng.normal(0.0, 1.0, size=(len(rows[-1]), 3))
+    return np.concatenate(rows, axis=0)
+
+
+@pytest.mark.parametrize("group", ["A", "C2"])
+def test_m2_migration_A1_noisy_current_aligns_noise_and_keeps_fit_sigma_z(group: str) -> None:
+    train = _train(group)
+    batch = np.asarray([17, 1, 9, 25, 3], dtype=np.int64) if group != "C2" else np.asarray([3, 1, 4], dtype=np.int64)
+    seed = 1201
+    clean = make_migration_batch(train, batch, group, 2.0, np.random.default_rng(seed), target_mode="clean")
+    noisy = make_migration_batch(train, batch, group, 2.0, np.random.default_rng(seed), target_mode="noisy_current")
+    assert clean[0].x_rel.numpy().tolist() == noisy[0].x_rel.numpy().tolist()
+    torch.testing.assert_close(clean[4], noisy[4], rtol=0.0, atol=0.0)
+    torch.testing.assert_close(clean[5], noisy[5], rtol=0.0, atol=0.0)
+    noise = _expected_ab_noise(train, batch, 2.0, seed) if group != "C2" else _expected_c_noise(train, batch, 2.0, seed)
+    np.testing.assert_allclose(clean[3].numpy() - noisy[3].numpy(), noise, rtol=0.0, atol=1e-6)
+    expected_y = (1.0 - clean[4][:, None]) * clean[5] + clean[4][:, None] * noisy[3]
+    expected_scaled = expected_y / torch.as_tensor(train.sigma_z, dtype=torch.float32).clamp(min=1e-12)[None, :]
+    torch.testing.assert_close(noisy[1][:, :3], expected_scaled, rtol=0.0, atol=1e-6)
+    clean_op = MigrationOperator(group, hidden=8)
+    noisy_op = MigrationOperator(group, hidden=8)
+    clean_op.fit(train, 2.0, 1, seed=1202, target_mode="clean")
+    noisy_op.fit(train, 2.0, 1, seed=1202, target_mode="noisy_current")
+    np.testing.assert_array_equal(clean_op.sigma_z, train.sigma_z)
+    np.testing.assert_array_equal(noisy_op.sigma_z, train.sigma_z)
+
+
+@pytest.mark.parametrize("group", ["A", "C2"])
+def test_m2_migration_A2_zero_augmentation_does_not_consume_noise(group: str) -> None:
+    train = _train(group)
+    batch = np.asarray([17, 1, 9, 25, 3], dtype=np.int64) if group != "C2" else np.asarray([3, 1, 4], dtype=np.int64)
+    clean_rng = np.random.default_rng(1203)
+    noisy_rng = np.random.default_rng(1203)
+    clean = make_migration_batch(train, batch, group, 0.0, clean_rng, target_mode="clean")
+    noisy = make_migration_batch(train, batch, group, 0.0, noisy_rng, target_mode="noisy_current")
+    assert clean_rng.bit_generator.state == noisy_rng.bit_generator.state
+    torch.testing.assert_close(clean[1], noisy[1], rtol=0.0, atol=0.0)
+    torch.testing.assert_close(clean[3], noisy[3], rtol=0.0, atol=0.0)
+    torch.testing.assert_close(clean[4], noisy[4], rtol=0.0, atol=0.0)
+    torch.testing.assert_close(clean[5], noisy[5], rtol=0.0, atol=0.0)
+    expected_rng = np.random.default_rng(1203)
+    if group == "C2":
+        expected_tau = []
+        for frame in np.sort(batch):
+            expected_tau.append(expected_rng.uniform(0.0, 1.0))
+            expected_rng.normal(0.0, 1.0, size=(8, 3))
+        np.testing.assert_array_equal(clean[4].numpy()[::8], np.asarray(expected_tau, dtype=np.float32))
+    else:
+        expected_tau = expected_rng.uniform(0.0, 1.0, len(batch))
+        expected_z = torch.as_tensor(expected_rng.normal(0.0, 1.0, size=(len(batch), 3)), dtype=torch.float32)
+        expected_z = expected_z * torch.as_tensor(train.sigma_z, dtype=torch.float32).clamp(min=1e-12)[None, :]
+        np.testing.assert_array_equal(clean[4].numpy(), expected_tau.astype(np.float32))
+        torch.testing.assert_close(clean[5], expected_z, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("group", ["A", "C2"])
+def test_m2_migration_A3_rejects_unknown_target_mode(group: str) -> None:
+    train = _train(group)
+    batch = np.asarray([0], dtype=np.int64)
+    with pytest.raises(ValueError, match="target_mode"):
+        make_migration_batch(train, batch, group, 0.0, np.random.default_rng(1), target_mode="foo")
+    with pytest.raises(ValueError, match="target_mode"):
+        MigrationOperator(group, hidden=8).fit(train, 0.0, 1, seed=1, target_mode="foo")
 
 
 def _finetune_division_stub() -> SimpleNamespace:

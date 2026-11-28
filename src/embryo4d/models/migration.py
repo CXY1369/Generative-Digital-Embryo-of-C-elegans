@@ -28,6 +28,13 @@ from embryo4d.models.networks import HIDDEN_DIM, Backbone, TorchFeatures, collat
 MIGRATION_BATCH_SIZE = 4096
 C_MIGRATION_BATCH_FRAMES = 8
 EULER_STEPS = 8
+MIGRATION_TARGETS = frozenset({"clean", "noisy_current"})
+
+
+def _validate_target_mode(target_mode: str) -> str:
+    if target_mode not in MIGRATION_TARGETS:
+        raise ValueError(f"target_mode must be one of {sorted(MIGRATION_TARGETS)!r}, got {target_mode!r}")
+    return target_mode
 
 
 class MigrationNet(nn.Module):
@@ -97,11 +104,14 @@ def make_migration_batch(
     group: str,
     sigma_aug_um: float,
     rng: np.random.Generator,
+    *,
+    target_mode: str = "clean",
 ) -> tuple[TorchFeatures, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Construct one deterministic migration batch.
 
     A/B batches contain migration sample indices; C batches contain frame indices.
     """
+    target_mode = _validate_target_mode(target_mode)
     if train.mode != GROUPS[group].mode:
         raise ValueError(f"group {group} requires mode {GROUPS[group].mode}, got {train.mode}")
     batch = np.asarray(batch, dtype=np.int64)
@@ -116,6 +126,7 @@ def make_migration_batch(
         deltas: list[np.ndarray] = []
         taus: list[float] = []
         zs: list[np.ndarray] = []
+        noise_rows: list[np.ndarray] = []
         offset = 0
         for frame_idx in frames:
             state = train.frames[int(frame_idx)]
@@ -123,6 +134,7 @@ def make_migration_batch(
                 noise = rng.normal(0.0, sigma_aug_um, size=state.pos.shape)
                 pos = state.pos + noise
             else:
+                noise = np.zeros_like(state.pos)
                 pos = state.pos
             feat = encode_frame(state, group, train.envelope_axes, pos=pos)
             feats.append(feat)
@@ -132,6 +144,8 @@ def make_migration_batch(
             tau_f = float(rng.uniform(0.0, 1.0))
             z_f = rng.normal(0.0, 1.0, size=(len(cells), 3)) * sigma_z[None, :]
             delta_f = np.stack([train.migration.delta[rows_by_frame[int(frame_idx)][int(cell)]] for cell in cells])
+            if target_mode == "noisy_current":
+                delta_f = delta_f - noise[cells]
             tau_f_t = torch.full((len(state.attrs.keys),), tau_f, dtype=torch.float32)
             z_full = torch.zeros((len(state.attrs.keys), 3), dtype=torch.float32)
             delta_full = torch.zeros((len(state.attrs.keys), 3), dtype=torch.float32)
@@ -145,6 +159,7 @@ def make_migration_batch(
             deltas.append(delta_f)
             taus.extend([tau_f] * len(cells))
             zs.append(z_f)
+            noise_rows.append(noise[cells])
             offset += len(state.attrs.keys)
         tf = collate_frames(feats)
         extra = torch.cat(extras, dim=0)
@@ -163,19 +178,26 @@ def make_migration_batch(
     frames = np.unique(frame_idx)
     feats: list[FrameFeatures] = []
     rows: list[np.ndarray] = []
+    noise_rows: list[np.ndarray] = []
     for frame in frames:
         state = train.frames[int(frame)]
         if sigma_aug_um > 0.0:
             noise = rng.normal(0.0, sigma_aug_um, size=state.pos.shape)
             pos = state.pos + noise
         else:
+            noise = np.zeros_like(state.pos)
             pos = state.pos
         feats.append(encode_frame(state, group, train.envelope_axes, pos=pos))
-        rows.append(train.migration.cell_idx[sample_idx[frame_idx == frame]])
+        cells = train.migration.cell_idx[sample_idx[frame_idx == frame]]
+        rows.append(cells)
+        noise_rows.append(noise[cells])
     tf = collate_frames(feats, rows=rows)
     tau = torch.as_tensor(rng.uniform(0.0, 1.0, len(sample_idx)), dtype=torch.float32)
     z = torch.as_tensor(rng.normal(0.0, 1.0, size=(len(sample_idx), 3)), dtype=torch.float32) * _sigma_tensor(sigma_z)
-    delta = torch.as_tensor(train.migration.delta[sample_idx], dtype=torch.float32)
+    delta_np = train.migration.delta[sample_idx]
+    if target_mode == "noisy_current":
+        delta_np = delta_np - np.concatenate(noise_rows, axis=0)
+    delta = torch.as_tensor(delta_np, dtype=torch.float32)
     extra, _ = _make_extra(tau, z, delta, sigma_z)
     return tf, extra, torch.arange(len(sample_idx), dtype=torch.int64), delta, tau, z
 
@@ -264,7 +286,9 @@ class MigrationOperator:
         weight_decay: float = 1e-4,
         on_epoch_end: Callable[[int, MigrationNet], None] | None = None,
         validation_tables: TrainTables | None = None,
+        target_mode: str = "clean",
     ) -> list[float]:
+        target_mode = _validate_target_mode(target_mode)
         if train.mode != GROUPS[self.group].mode:
             raise ValueError(f"group {self.group} requires mode {GROUPS[self.group].mode}, got {train.mode}")
         if len(train.migration.delta) == 0:
@@ -295,7 +319,9 @@ class MigrationOperator:
             total = 0.0
             count = 0
             for batch in batches:
-                tf, extra, moving_rows, delta, tau, z = make_migration_batch(train, batch, self.group, sigma_aug_um, rng)
+                tf, extra, moving_rows, delta, tau, z = make_migration_batch(
+                    train, batch, self.group, sigma_aug_um, rng, target_mode=target_mode
+                )
                 del tau
                 raw = self.net(tf, extra)[moving_rows]
                 velocity = raw * _sigma_tensor(self.sigma_z)

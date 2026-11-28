@@ -62,6 +62,8 @@ class M2Generator(BaseGenerator):
         c: int,
         all_embryos: Sequence[str],
         sigma_aug_um: float = 0.5,
+        migration_target: str = "clean",
+        sigma_aug_mig_um: float | None = None,
         epochs_div: int = 200,
         hidden: int = 128,
         division_weights: str | None = None,
@@ -78,6 +80,8 @@ class M2Generator(BaseGenerator):
         self.c = int(c)
         self.all_embryos = tuple(sorted(str(x) for x in all_embryos))
         self.sigma_aug_um = float(sigma_aug_um)
+        self.migration_target = str(migration_target)
+        self.sigma_aug_mig_um = float(self.sigma_aug_um if sigma_aug_mig_um is None else sigma_aug_mig_um)
         self.epochs_div = int(epochs_div)
         self.hidden = int(hidden)
         self.division_weights = division_weights
@@ -108,6 +112,8 @@ class M2Generator(BaseGenerator):
             raise ValueError(f"M2Generator requires frame='centered', got {frame!r}")
         if self.migration not in {"l2_velocity", "m2"}:
             raise ValueError(f"unsupported migration: {self.migration!r}")
+        if self.migration_target not in {"clean", "noisy_current"}:
+            raise ValueError(f"unsupported migration_target: {self.migration_target!r}")
         if self.division not in {"m2", "l2"}:
             raise ValueError(f"unsupported division: {self.division!r}")
         if self.division == "m2" and self.group not in {"B2", "C2"}:
@@ -118,7 +124,9 @@ class M2Generator(BaseGenerator):
             raise ValueError(f"M2 migration requires group B2 or C2, got {self.group!r}")
         if self.multistep and self.division != "m2" and self.migration_weights is None:
             raise ValueError("multistep finetune requires division='m2'")
-        if not self.multistep and self.base_c != self.c:
+        if self.multistep and self.migration_target != "clean":
+            raise ValueError("noisy_current migration_target cannot use multistep finetune")
+        if not self.multistep and self.base_c != self.c and self.migration_target == "clean":
             raise ValueError("base_c must equal c when multistep is False")
         if self.sampling_mode not in {"full", "migration_mean", "all_mean", "no_delta_g2_5"}:
             raise ValueError(f"unsupported sampling_mode: {self.sampling_mode!r}")
@@ -177,12 +185,13 @@ class M2Generator(BaseGenerator):
             "group": self.group,
             "seed": self._seed(self.base_c),
             "epochs": self.epochs_mig,
-            "sigma_aug_um": self.sigma_aug_um,
+            "sigma_aug_um": self.sigma_aug_mig_um,
             "train_embryos": sorted(str(x) for x in train_embryos),
             "hidden": self.hidden,
             "sigma_z": [float(x) for x in np.asarray(sigma_z, dtype=np.float64)],
             "multistep": self.multistep,
             "finetune": finetune,
+            "migration_target": self.migration_target,
         }
 
     def fit(
@@ -245,8 +254,16 @@ class M2Generator(BaseGenerator):
                 metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
                 expected = self._expected_migration_metadata(train_embryos, training.sigma_z)
                 for key, value in expected.items():
+                    if key == "migration_target":
+                        continue
                     if metadata.get(key) != value:
                         raise ValueError(f"migration weight metadata mismatch for {key}: {metadata.get(key)!r} != {value!r}")
+                metadata_target = metadata.get("migration_target", "clean")
+                if metadata_target != self.migration_target:
+                    raise ValueError(
+                        f"migration weight metadata mismatch for migration_target: "
+                        f"{metadata_target!r} != {self.migration_target!r}"
+                    )
                 self.migration_op.sigma_z = np.asarray(metadata["sigma_z"], dtype=np.float64)
                 self.migration_op.net = MigrationNet(self.group, hidden=self.hidden)
                 self.migration_op.net.load_state_dict(torch.load(weight_path, map_location="cpu"))
@@ -256,9 +273,10 @@ class M2Generator(BaseGenerator):
             else:
                 self.migration_loss_curve = self.migration_op.fit(
                     training,
-                    sigma_aug_um=self.sigma_aug_um,
+                    sigma_aug_um=self.sigma_aug_mig_um,
                     epochs=self.epochs_mig,
                     seed=seed,
+                    target_mode=self.migration_target,
                 )
                 if self.multistep:
                     assert self.division_op is not None

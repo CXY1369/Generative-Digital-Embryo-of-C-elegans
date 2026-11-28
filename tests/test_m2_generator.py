@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from typing import Any
 
 import numpy as np
@@ -14,8 +15,9 @@ from embryo4d.baselines.base import B2TestInputs, build_b2_test_inputs
 from embryo4d.baselines.l2 import L2Generator
 from embryo4d.eval.harness_m2 import build_inner_split, build_unit_train_tables, load_harness_data
 from embryo4d.eval.runner import _validate_sample_output_completeness
-from embryo4d.models.features import B2EventCursor, DT_MIN, apply_lineage_step, t0_attrs_b2
+from embryo4d.models.features import B2EventCursor, DT_MIN, apply_lineage_step, build_training_set, t0_attrs_b2
 from embryo4d.models.generator import M2Generator
+from embryo4d.models.migration import MigrationNet, MigrationOperator
 
 
 @pytest.fixture(scope="module")
@@ -439,4 +441,102 @@ def test_m2_generator_14_migration_rng_is_independent_of_division_rng(real_bundl
         np.testing.assert_array_equal(m2_idx, l2_idx)
     for m2_z, l2_z in zip(m2_migration.zs, l2_migration.zs):
         np.testing.assert_array_equal(m2_z, l2_z)
+
+
+def test_m2_generator_GA1_c52_target_contract(real_bundle) -> None:
+    kwargs = dict(
+        group="B2", division="m2", migration="m2", fold_id=0, c=52,
+        all_embryos=real_bundle["data"].embryos, base_c=50, epochs_div=1,
+        migration_target="noisy_current",
+    )
+    gen = M2Generator(**kwargs)
+    gen._validate_fit(real_bundle["train_tables"], real_bundle["registration"], "B2", "centered")
+    assert gen.sigma_aug_mig_um == 0.5
+    assert isinstance(gen.sigma_aug_mig_um, float)
+    with pytest.raises(ValueError, match="base_c"):
+        M2Generator(**{**kwargs, "migration_target": "clean"})._validate_fit(
+            real_bundle["train_tables"], real_bundle["registration"], "B2", "centered"
+        )
+    with pytest.raises(ValueError, match="multistep"):
+        M2Generator(**{**kwargs, "multistep": True})._validate_fit(
+            real_bundle["train_tables"], real_bundle["registration"], "B2", "centered"
+        )
+    with pytest.raises(ValueError, match="migration_target"):
+        M2Generator(**{**kwargs, "migration_target": "bad"})._validate_fit(
+            real_bundle["train_tables"], real_bundle["registration"], "B2", "centered"
+        )
+
+
+def test_m2_generator_GA3_c52_self_training_calls_real_fits(real_bundle, monkeypatch) -> None:
+    division_calls = []
+    migration_calls = []
+    from embryo4d.models.division import DivisionOperator
+
+    real_division_fit = DivisionOperator.fit
+    real_migration_fit = MigrationOperator.fit
+
+    def record_division(self, *args, **kwargs):
+        division_calls.append(dict(kwargs))
+        return real_division_fit(self, *args, **kwargs)
+
+    def record_migration(self, *args, **kwargs):
+        migration_calls.append(dict(kwargs))
+        return real_migration_fit(self, *args, **kwargs)
+
+    monkeypatch.setattr(DivisionOperator, "fit", record_division)
+    monkeypatch.setattr(MigrationOperator, "fit", record_migration)
+    gen = M2Generator(
+        "B2", "m2", "m2", 0, 52, real_bundle["data"].embryos,
+        epochs_div=1, epochs_mig=1, hidden=8, base_c=50,
+        migration_target="noisy_current", sigma_aug_mig_um=0.25,
+    )
+    gen.fit(real_bundle["train_tables"], real_bundle["registration"], "B2", "centered")
+    assert len(division_calls) == 1 and len(migration_calls) == 1
+    assert division_calls[0]["sigma_aug_um"] == 0.5
+    assert division_calls[0]["seed"] == gen._seed(50)
+    assert migration_calls[0]["sigma_aug_um"] == 0.25
+    assert migration_calls[0]["target_mode"] == "noisy_current"
+    assert migration_calls[0]["seed"] == gen._seed(50)
+    assert gen.division_op is not None and gen.division_op.net is not None
+    assert gen.migration_op is not None and gen.migration_op.net is not None
+    assert len(gen.division_loss_curve) == 1
+    assert len(gen.migration_loss_curve) == 1
+
+
+def test_m2_generator_GA2_migration_metadata_target_and_legacy_default(real_bundle, tmp_path) -> None:
+    training = build_training_set(real_bundle["train_tables"], real_bundle["registration"]["train_envelopes"])
+    clean = M2Generator(
+        "B2", "l2", "m2", 0, 50, real_bundle["data"].embryos,
+        hidden=8, epochs_mig=1, migration_target="clean",
+    )
+    net_path = tmp_path / "mig.pt"
+    torch.save(MigrationNet("B2", hidden=8).state_dict(), net_path)
+    metadata = clean._expected_migration_metadata(real_bundle["train_embryos"], training.sigma_z)
+    metadata.update({"loss_curve": [1.0], "v0_curve": [], "finetune_result": None})
+    legacy = dict(metadata)
+    legacy.pop("migration_target")
+    net_path.with_suffix(".json").write_text(json.dumps(legacy), encoding="utf-8")
+    clean_with_legacy = M2Generator(
+        "B2", "l2", "m2", 0, 50, real_bundle["data"].embryos,
+        hidden=8, epochs_mig=1, migration_weights=str(net_path), migration_target="clean",
+    )
+    clean_with_legacy.fit(real_bundle["train_tables"], real_bundle["registration"], "B2", "centered")
+    bad_target = dict(metadata)
+    bad_target["migration_target"] = "clean"
+    net_path.with_suffix(".json").write_text(json.dumps(bad_target), encoding="utf-8")
+    with pytest.raises(ValueError, match="migration_target"):
+        M2Generator(
+            "B2", "l2", "m2", 0, 52, real_bundle["data"].embryos,
+            hidden=8, epochs_mig=1, base_c=50, migration_target="noisy_current",
+            migration_weights=str(net_path),
+        ).fit(real_bundle["train_tables"], real_bundle["registration"], "B2", "centered")
+    bad_sigma = dict(metadata)
+    bad_sigma["migration_target"] = "noisy_current"
+    net_path.with_suffix(".json").write_text(json.dumps(bad_sigma), encoding="utf-8")
+    with pytest.raises(ValueError, match="sigma_aug_um"):
+        M2Generator(
+            "B2", "l2", "m2", 0, 52, real_bundle["data"].embryos,
+            hidden=8, epochs_mig=1, base_c=50, migration_target="noisy_current", sigma_aug_mig_um=0.25,
+            migration_weights=str(net_path),
+        ).fit(real_bundle["train_tables"], real_bundle["registration"], "B2", "centered")
 
