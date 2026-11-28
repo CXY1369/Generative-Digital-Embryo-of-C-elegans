@@ -1,0 +1,202 @@
+"""Tests for the direction-A synthetic OU precheck."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from embryo4d.models.features import CellAttrs, FrameState, TrainingSet, encode_frame
+from embryo4d.models.migration import _assert_is_moving_consistent
+from embryo4d.models.synthetic_ou import (
+    OU_BETA,
+    OU_NOISE_STD,
+    canonical_at,
+    make_canonical,
+    make_ou_training_set,
+    synthetic_keys,
+)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_ou_script():
+    spec = importlib.util.spec_from_file_location("run_m2_ou_sigma_aug_test", ROOT / "scripts" / "run_m2_ou_sigma_aug.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _canonical() -> tuple[tuple[str, ...], np.ndarray, np.ndarray]:
+    keys = synthetic_keys(7)
+    mu0, velocity = make_canonical(keys, np.asarray([0.84, 0.13, 0.59]), np.asarray([4.0, 3.0, 2.0]), np.asarray([0.1, 0.08, 0.06]), 17)
+    return keys, mu0, velocity
+
+
+def test_m2_ou_o1_small_data_is_centered_and_delta_aligned() -> None:
+    keys, mu0, velocity = _canonical()
+    train, deviations = make_ou_training_set(
+        "C2", keys, mu0, velocity, OU_BETA, OU_NOISE_STD, n_embryos=3, n_frames=20, seed=19
+    )
+    for state in train.frames:
+        np.testing.assert_allclose(state.pos.mean(axis=0), 0.0, atol=1e-9)
+        np.testing.assert_allclose(state.pos, state.pos - state.pos.mean(axis=0), atol=0.0)
+    for row, (frame_idx, cell_idx) in enumerate(zip(train.migration.frame_idx, train.migration.cell_idx, strict=True)):
+        state = train.frames[int(frame_idx)]
+        next_state = train.frames[int(frame_idx) + 1]
+        assert next_state.embryo == state.embryo
+        np.testing.assert_allclose(train.migration.delta[row], next_state.pos[int(cell_idx)] - state.pos[int(cell_idx)])
+        k = int(state.frame)
+        mu = canonical_at(mu0, velocity, k)
+        mu -= mu.mean(axis=0)
+        np.testing.assert_allclose(deviations[int(state.embryo[-2:]), k, int(cell_idx)], state.pos[int(cell_idx)] - mu[int(cell_idx)])
+    _assert_is_moving_consistent(train)
+
+
+def test_m2_ou_o1_large_data_recovers_beta() -> None:
+    keys, mu0, velocity = _canonical()
+    train, deviations = make_ou_training_set(
+        "B2", keys, mu0, velocity, OU_BETA, OU_NOISE_STD, n_embryos=13, n_frames=145, seed=23
+    )
+    x = deviations[:, :-1].reshape((-1, len(keys), 3))
+    y = (deviations[:, 1:] - deviations[:, :-1]).reshape((-1, len(keys), 3))
+    for axis, beta in enumerate(OU_BETA):
+        slope = float(np.dot(x[..., axis].ravel(), y[..., axis].ravel()) / np.dot(x[..., axis].ravel(), x[..., axis].ravel()))
+        assert slope == pytest.approx(float(beta), rel=0.20)
+    assert len(train.frames) == 13 * 145
+
+
+def test_m2_ou_o2_keys_features_and_canonical_r2() -> None:
+    keys = synthetic_keys(7)
+    assert len(keys) == 128
+    assert len(set(keys)) == 128
+    attrs = CellAttrs(keys, np.zeros(128, dtype=np.int64), np.zeros(128), np.ones(128, dtype=bool))
+    state = FrameState("syn00", 0, 0.0, attrs, np.arange(128 * 3, dtype=np.float64).reshape(128, 3))
+    for group in ("B2", "C2"):
+        features = encode_frame(state, group, np.asarray([25.0, 17.0, 15.0]))
+        assert features.b2_letters is not None
+        assert np.any(features.b2_letters >= 0)
+
+    for r2, expected in ((1.0, (0.999, 1.001)), (0.5, (0.4, 0.6))):
+        mu0, velocity = make_canonical(keys, np.full(3, r2), np.ones(3), np.ones(3), 29)
+        root = np.zeros((128, 1 + 10 + 6 * 7), dtype=np.float64)
+        for i, key in enumerate(keys):
+            root[i, 0] = 1.0
+            root[i, 1 + 0] = 1.0
+            for depth, letter in enumerate(key[2:]):
+                root[i, 1 + 10 + depth * 6 + (0 if letter == "a" else 1)] = 1.0
+        fitted = root @ np.linalg.lstsq(root, mu0, rcond=None)[0]
+        r2_axis = 1.0 - np.sum((mu0 - fitted) ** 2, axis=0) / np.sum((mu0 - mu0.mean(axis=0)) ** 2, axis=0)
+        assert np.all((r2_axis > expected[0]) & (r2_axis < expected[1]))
+        np.testing.assert_allclose(velocity.mean(axis=0), 0.0, atol=1e-12)
+
+
+def _candidate(group: str, target: str, sigma: float, ratios: list[float], score: float | None = None) -> dict:
+    result = {"group": group, "target": target, "sigma_aug_mig_um": sigma, "ratios": ratios}
+    if score is not None:
+        result["score"] = score
+    return result
+
+
+@pytest.mark.parametrize(
+    ("results", "selected", "stop_reasons", "notes"),
+    [
+        (
+            [_candidate("B2", "clean", 0.5, [1.0, 1.3, 0.9], 0.2), _candidate("B2", "noisy_current", 0.15, [0.95, 1.05, 1.0], 0.05), _candidate("B2", "noisy_current", 0.25, [0.97, 1.04, 1.0], 0.02), _candidate("B2", "noisy_current", 0.5, [0.8, 0.9, 1.0], 0.1)],
+            0.25,
+            [],
+            [],
+        ),
+        (
+            [_candidate("B2", "clean", 0.5, [1.0, 1.3, 0.9], 0.2), _candidate("B2", "noisy_current", 0.15, [1.0, 1.0, 1.0], 0.05), _candidate("B2", "noisy_current", 0.25, [1.0, 1.0, 1.0], 0.05)],
+            0.15,
+            [],
+            ["boundary_best_lower"],
+        ),
+        (
+            [_candidate("C2", "clean", 0.5, [1.0, 1.3, 0.9], 0.2), _candidate("C2", "noisy_current", 0.15, [0.69, 0.71, 1.0], 0.05), _candidate("C2", "noisy_current", 0.25, [0.8, 0.9, 1.0], 0.1), _candidate("C2", "noisy_current", 0.5, [0.85, 0.9, 1.0], 0.12)],
+            0.15,
+            ["best_out_of_range"],
+            ["boundary_best_lower"],
+        ),
+        (
+            [_candidate("C2", "clean", 0.5, [1.0, 1.1, 1.2], 0.2), _candidate("C2", "noisy_current", 0.15, [1.0, 1.0, 1.0], 0.05), _candidate("C2", "noisy_current", 0.25, [1.0, 1.0, 1.0], 0.06), _candidate("C2", "noisy_current", 0.5, [1.0, 1.0, 1.0], 0.07)],
+            0.15,
+            ["clean_not_reproduced"],
+            ["boundary_best_lower"],
+        ),
+        (
+            [_candidate("C2", "clean", 0.5, [1.0, 1.3, 0.9], 0.05), _candidate("C2", "noisy_current", 0.15, [1.0, 1.0, 1.0], 0.05), _candidate("C2", "noisy_current", 0.25, [1.0, 1.0, 1.0], 0.06), _candidate("C2", "noisy_current", 0.5, [1.0, 1.0, 1.0], 0.07)],
+            0.15,
+            ["noisy_not_better"],
+            ["boundary_best_lower"],
+        ),
+        (
+            [_candidate("C2", "clean", 0.5, [1.0, 1.3, 0.9], 0.2), _candidate("C2", "noisy_current", 0.15, [1.1, 1.1, 1.1], 0.3), _candidate("C2", "noisy_current", 0.25, [1.1, 1.1, 1.1], 0.25), _candidate("C2", "noisy_current", 0.5, [1.0, 1.0, 1.0], 0.05)],
+            0.5,
+            ["boundary_best_upper"],
+            [],
+        ),
+    ],
+)
+def test_m2_ou_o3_selection_rules(results, selected, stop_reasons, notes) -> None:
+    module = _load_ou_script()
+    result = module.select_sigma_aug(results)
+    assert result["selected"] == selected
+    assert result["stop_reasons"] == stop_reasons
+    assert result["notes"] == notes
+
+
+def test_m2_ou_o9_estimate_uses_i0_only(monkeypatch) -> None:
+    module = _load_ou_script()
+    keys = ("AB", "ABa", "ABp")
+    attrs = CellAttrs(keys, np.zeros(3, dtype=np.int64), np.zeros(3), np.ones(3, dtype=bool))
+    positions = {
+        "I0a": np.asarray([[0.0, 0.0, 0.0], [1.0, 2.0, 3.0], [-1.0, -2.0, -3.0]]),
+        "I0b": np.asarray([[0.0, 0.0, 0.0], [3.0, 1.0, 2.0], [-3.0, -1.0, -2.0]]),
+        "I0c": np.asarray([[0.0, 0.0, 0.0], [5.0, 4.0, 1.0], [-5.0, -4.0, -1.0]]),
+    }
+    ref_grids = [round(t / 1.39) for t in module.T_REF]
+    frames = []
+    frame_idx = []
+    cell_idx = []
+    deltas = []
+    for embryo, position in positions.items():
+        for frame_no, grid in enumerate(ref_grids):
+            frames.append(FrameState(embryo, frame_no, float(grid) * 1.39, attrs, position))
+            frame_idx.extend([len(frames) - 1] * 3)
+            cell_idx.extend(range(3))
+            deltas.extend([[0.0, 0.0, 0.0], [1.0, 2.0, 3.0], [-1.0, -2.0, -3.0]])
+    frame_idx = np.asarray(frame_idx, dtype=np.int64)
+    cell_idx = np.asarray(cell_idx, dtype=np.int64)
+    delta = np.asarray(deltas, dtype=np.float64)
+    tables = SimpleNamespace(mode="B2")
+    train = TrainingSet(
+        "B2", "centered", tuple(positions), tuple(frames),
+        SimpleNamespace(frame_idx=frame_idx, cell_idx=cell_idx, delta=delta),
+        SimpleNamespace(frame_idx=np.empty(0, dtype=np.int64), mother_idx=np.empty(0, dtype=np.int64), d_first=np.empty((0, 3)), d_second=np.empty((0, 3))),
+        np.asarray([25.0, 17.0, 15.0]), np.ones(3),
+    )
+    monkeypatch.setattr(module, "_inner_train_v0_embryos", lambda data: (list(positions), ["V0"]))
+    monkeypatch.setattr(module, "build_unit_train_tables", lambda *args: (tables, None))
+    monkeypatch.setattr(module, "build_training_set", lambda *args: train)
+    data = SimpleNamespace(
+        traj_df=None,
+        cells_df=None,
+        events_df=None,
+        seeds={"b1_anonymization_base": 1},
+        envelopes_by_embryo={embryo: {} for embryo in positions},
+    )
+    result = module.estimate_canonical_structure(data)
+    assert result["train_embryos"] == sorted(positions)
+    assert result["v0_embryos"] == ["V0"]
+    assert len(result["reference_times"]) == 3
+
+    monkeypatch.setattr(module, "_inner_train_v0_embryos", lambda data: (["I0a", "V0"], ["V0"]))
+    with pytest.raises(AssertionError, match="I_0 and V_0"):
+        module.estimate_canonical_structure(data)
