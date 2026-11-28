@@ -768,6 +768,7 @@ def _run_unit(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
         "train_embryos": sorted(train_es),
         "eval_embryos": list(unit["eval_embryos"]),
         "per_embryo": per_embryo,
+        "m_by_gen": m_by_gen,
         "r_queries": int(getattr(r_gen, "n_queries", 0)),
         "r_fallbacks": int(getattr(r_gen, "n_ancestor_fallbacks", 0)),
         "l0_unseen": int(getattr(l0_gen, "n_unseen_fallbacks", 0)) if l0_gen is not None else 0,

@@ -116,7 +116,7 @@ class M2Generator(BaseGenerator):
             raise ValueError("L2 division with l2_velocity is only available for group B2")
         if self.migration == "m2" and self.group not in {"B2", "C2"}:
             raise ValueError(f"M2 migration requires group B2 or C2, got {self.group!r}")
-        if self.multistep and self.division != "m2":
+        if self.multistep and self.division != "m2" and self.migration_weights is None:
             raise ValueError("multistep finetune requires division='m2'")
         if not self.multistep and self.base_c != self.c:
             raise ValueError("base_c must equal c when multistep is False")
