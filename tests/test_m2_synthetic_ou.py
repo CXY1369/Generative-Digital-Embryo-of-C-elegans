@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -200,3 +201,80 @@ def test_m2_ou_o9_estimate_uses_i0_only(monkeypatch) -> None:
     monkeypatch.setattr(module, "_inner_train_v0_embryos", lambda data: (["I0a", "V0"], ["V0"]))
     with pytest.raises(AssertionError, match="I_0 and V_0"):
         module.estimate_canonical_structure(data)
+
+
+def _small_known_anchor_run(module, output_dir: Path) -> dict:
+    return module.run_precheck(
+        None,
+        output_dir,
+        max_workers=1,
+        anchor="known",
+        combos=[("B2", "clean", 0.5)],
+        overrides={"train_embryos": 2, "train_frames": 5, "roll_embryos": 2, "roll_steps": 2, "epochs": 1},
+    )
+
+
+def test_m2_ou_o10_known_anchor_skips_real_data_and_uses_zero_anchor(monkeypatch, tmp_path) -> None:
+    module = _load_ou_script()
+
+    def fail(*args, **kwargs):
+        raise AssertionError("known anchor must not access real-data helpers")
+
+    monkeypatch.setattr(module, "load_harness_data", fail)
+    monkeypatch.setattr(module, "estimate_canonical_structure", fail)
+    payload = _small_known_anchor_run(module, tmp_path)
+
+    assert payload["constants"]["anchor"] == "known"
+    assert not (tmp_path / "canonical_structure.json").exists()
+    combo_paths = list(tmp_path.glob("combo_*.json"))
+    assert len(combo_paths) == 1
+    combo = json.loads(combo_paths[0].read_text(encoding="utf-8"))
+    np.testing.assert_allclose(combo["params"]["r2"], np.ones(3))
+    np.testing.assert_allclose(combo["params"]["scale"], np.zeros(3))
+    np.testing.assert_allclose(combo["params"]["sigma_v"], np.zeros(3))
+
+
+def test_m2_ou_o11_combo_json_records_commit_anchor_and_constants(tmp_path) -> None:
+    module = _load_ou_script()
+    _small_known_anchor_run(module, tmp_path)
+    combo_paths = list(tmp_path.glob("combo_*.json"))
+    assert len(combo_paths) == 1
+    combo = json.loads(combo_paths[0].read_text(encoding="utf-8"))
+    assert combo["commit"] == module.get_git_info(Path.cwd())["commit"]
+    assert combo["anchor"] == "known"
+    params = combo["params"]
+    assert params["group"] == "B2"
+    assert params["target"] == "clean"
+    assert params["sigma"] == pytest.approx(0.5)
+    expected = {
+        "n_letters": module.N_LETTERS,
+        "train_embryos": 2,
+        "train_frames": 5,
+        "roll_embryos": 2,
+        "roll_steps": 2,
+        "canon_seed": module.CANON_SEED,
+        "train_seed": module.TRAIN_SEED,
+        "roll_seed": module.ROLL_SEED,
+        "fit_seed": module.FIT_SEED,
+        "hidden": module.HIDDEN,
+        "epochs": 1,
+        "candidate_sigmas": list(module.CANDIDATE_SIGMAS),
+    }
+    for key, value in expected.items():
+        assert params[key] == value
+    np.testing.assert_allclose(params["beta"], module.OU_BETA)
+    np.testing.assert_allclose(params["noise_std"], module.OU_NOISE_STD)
+    np.testing.assert_allclose(params["envelope_axes"], module.SYN_ENVELOPE_AXES)
+
+
+def test_m2_ou_o12_slope_ratios_use_their_declared_denominators() -> None:
+    module = _load_ou_script()
+    result = {
+        "response_slope": {
+            "measured": [0.1, -0.2, 0.3],
+            "formula": [0.5, 0.4, -0.6],
+        }
+    }
+    module.add_slope_ratios(result)
+    np.testing.assert_allclose(result["slope_ratio_to_beta"], np.asarray([0.1, -0.2, 0.3]) / module.OU_BETA)
+    np.testing.assert_allclose(result["slope_ratio_to_formula"], np.asarray([0.1, -0.2, 0.3]) / np.asarray([0.5, 0.4, -0.6]))

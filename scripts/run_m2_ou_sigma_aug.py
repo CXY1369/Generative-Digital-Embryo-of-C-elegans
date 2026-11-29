@@ -16,7 +16,7 @@ import torch
 
 from embryo4d.config import load_config
 from embryo4d.eval.harness_m2 import build_inner_split, build_unit_train_tables, load_harness_data
-from embryo4d.manifest import create_run_dir, get_git_info
+from embryo4d.manifest import create_run_dir, get_git_info, write_manifest
 from embryo4d.models.features import (
     DT_MIN,
     GROUPS,
@@ -51,6 +51,61 @@ HIDDEN = 128
 EPOCHS = 20
 T_REF = (60, 100, 140)
 CANDIDATE_SIGMAS = (0.15, 0.25, 0.5)
+ANCHORS = frozenset({"estimated", "known"})
+
+
+def _experiment_values(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+    values: dict[str, Any] = {
+        "n_letters": N_LETTERS,
+        "train_embryos": TRAIN_EMBRYOS,
+        "train_frames": TRAIN_FRAMES,
+        "roll_embryos": ROLL_EMBRYOS,
+        "roll_steps": ROLL_STEPS,
+        "canon_seed": CANON_SEED,
+        "train_seed": TRAIN_SEED,
+        "roll_seed": ROLL_SEED,
+        "fit_seed": FIT_SEED,
+        "hidden": HIDDEN,
+        "epochs": EPOCHS,
+        "beta": OU_BETA.copy(),
+        "noise_std": OU_NOISE_STD.copy(),
+        "envelope_axes": SYN_ENVELOPE_AXES.copy(),
+        "candidate_sigmas": tuple(CANDIDATE_SIGMAS),
+        "t_ref": tuple(T_REF),
+    }
+    if overrides:
+        unknown = set(overrides) - set(values)
+        if unknown:
+            raise ValueError(f"unknown experiment override(s): {sorted(unknown)}")
+        values.update(overrides)
+    return values
+
+
+def _json_value(value: Any) -> Any:
+    return value.tolist() if isinstance(value, np.ndarray) else list(value) if isinstance(value, tuple) else value
+
+
+def _combo_params(
+    group: str,
+    target: str,
+    sigma: float,
+    r2: np.ndarray,
+    scale: np.ndarray,
+    sigma_v: np.ndarray,
+    anchor: str,
+    values: dict[str, Any],
+) -> dict[str, Any]:
+    params = {
+        "group": group,
+        "target": target,
+        "sigma": float(sigma),
+        "r2": np.asarray(r2, dtype=np.float64).tolist(),
+        "scale": np.asarray(scale, dtype=np.float64).tolist(),
+        "sigma_v": np.asarray(sigma_v, dtype=np.float64).tolist(),
+        "anchor": anchor,
+    }
+    params.update({key: _json_value(value) for key, value in values.items()})
+    return params
 
 
 def _inner_train_v0_embryos(data) -> tuple[list[str], list[str]]:
@@ -360,37 +415,72 @@ def _probe_samples(
     return np.diag(response), base
 
 
+def add_slope_ratios(result: dict[str, Any]) -> dict[str, Any]:
+    measured = np.asarray(result["response_slope"]["measured"], dtype=np.float64)
+    if measured.ndim == 2:
+        measured = np.diag(measured)
+    formula = np.asarray(result["response_slope"]["formula"], dtype=np.float64)
+    result["slope_ratio_to_beta"] = (measured / OU_BETA).tolist()
+    result["slope_ratio_to_formula"] = (measured / formula).tolist()
+    return result
+
+
 def _combo_task(args: tuple[Any, ...]) -> dict[str, Any]:
-    group, target, sigma, r2, scale, sigma_v, keys = args
+    if len(args) == 7:
+        group, target, sigma, r2, scale, sigma_v, keys = args
+        anchor = "estimated"
+        values = _experiment_values()
+        commit = get_git_info(Path.cwd()).get("commit")
+    else:
+        group, target, sigma, r2, scale, sigma_v, keys, anchor, values, commit = args
     torch.set_num_threads(1)
-    mu0, velocity = make_canonical(keys, r2, scale, sigma_v, CANON_SEED)
+    mu0, velocity = make_canonical(keys, r2, scale, sigma_v, values["canon_seed"])
+    if anchor == "known":
+        if not np.all(mu0 == 0.0) or not np.all(velocity == 0.0):
+            raise AssertionError("known anchor must produce zero canonical position and velocity")
     train, deviations = make_ou_training_set(
-        group, keys, mu0, velocity, OU_BETA, OU_NOISE_STD, TRAIN_EMBRYOS, TRAIN_FRAMES, TRAIN_SEED
+        group,
+        keys,
+        mu0,
+        velocity,
+        values["beta"],
+        values["noise_std"],
+        values["train_embryos"],
+        values["train_frames"],
+        values["train_seed"],
     )
-    operator = MigrationOperator(group, hidden=HIDDEN)
+    operator = MigrationOperator(group, hidden=values["hidden"])
     started = time.perf_counter()
-    loss_curve = operator.fit(train, sigma, EPOCHS, seed=FIT_SEED, target_mode=target)
+    loss_curve = operator.fit(train, sigma, values["epochs"], seed=values["fit_seed"], target_mode=target)
     train_seconds = time.perf_counter() - started
     roll_train, _ = make_ou_training_set(
-        group, keys, mu0, velocity, OU_BETA, OU_NOISE_STD, ROLL_EMBRYOS, 2, ROLL_SEED
+        group,
+        keys,
+        mu0,
+        velocity,
+        values["beta"],
+        values["noise_std"],
+        values["roll_embryos"],
+        2,
+        values["roll_seed"],
     )
-    cells = np.random.default_rng(ROLL_SEED).choice(len(keys), size=200, replace=True)
-    slopes, base = _probe_samples(operator, roll_train.frames[0], group, cells, 64, ROLL_SEED, 1.0)
+    cells = np.random.default_rng(values["roll_seed"]).choice(len(keys), size=200, replace=True)
+    slopes, base = _probe_samples(operator, roll_train.frames[0], group, cells, 64, values["roll_seed"], 1.0)
     s_true = deviations.reshape((-1, len(keys), 3)).std(axis=(0, 1), ddof=0)
     sigma = float(sigma)
     if target == "noisy_current":
-        slope_formula = (OU_BETA * s_true**2 - sigma**2) / (s_true**2 + sigma**2)
+        slope_formula = (values["beta"] * s_true**2 - sigma**2) / (s_true**2 + sigma**2)
     else:
-        slope_formula = OU_BETA * s_true**2 / (s_true**2 + sigma**2)
+        slope_formula = values["beta"] * s_true**2 / (s_true**2 + sigma**2)
     roll_deviations: list[np.ndarray] = []
     by_step: dict[str, list[float]] = {}
-    for embryo_no in range(ROLL_EMBRYOS):
+    for embryo_no in range(values["roll_embryos"]):
         state0 = roll_train.frames[embryo_no * 2]
         position = state0.pos.copy()
-        generator = torch.Generator().manual_seed(ROLL_SEED + embryo_no)
-        for step_no in range(ROLL_STEPS):
+        generator = torch.Generator().manual_seed(values["roll_seed"] + embryo_no)
+        for step_no in range(values["roll_steps"]):
             state = FrameState(state0.embryo, step_no, step_no * DT_MIN, state0.attrs, position)
-            displacement = operator.sample(encode_frame(state, group, SYN_ENVELOPE_AXES), np.arange(len(keys)), generator)
+            displacement = operator.sample(encode_frame(state, group, values["envelope_axes"]), np.arange(len(keys)), generator)
             position = position + displacement
             position -= position.mean(axis=0, keepdims=True)
             mu = canonical_at(mu0, velocity, step_no + 1)
@@ -400,13 +490,17 @@ def _combo_task(args: tuple[Any, ...]) -> dict[str, Any]:
             if (step_no + 1) % 10 == 0:
                 by_step[str(step_no + 1)] = [float(x) for x in deviation.std(axis=0, ddof=0)]
     roll_array = np.asarray(roll_deviations, dtype=np.float64).reshape((-1, len(keys), 3))
-    selected_roll = roll_array[(np.tile(np.arange(ROLL_STEPS), ROLL_EMBRYOS) >= 100)]
+    roll_start = 100 if values["roll_steps"] >= 100 else max(0, values["roll_steps"] // 2)
+    selected_roll = roll_array[(np.tile(np.arange(values["roll_steps"]), values["roll_embryos"]) >= roll_start)]
     s_roll = selected_roll.std(axis=(0, 1), ddof=0)
     ratios = s_roll / s_true
-    return {
+    result = {
         "group": group,
         "target": target,
         "sigma_aug_mig_um": sigma,
+        "commit": commit,
+        "anchor": anchor,
+        "params": _combo_params(group, target, sigma, r2, scale, sigma_v, anchor, values),
         "s_true": s_true.tolist(),
         "response_slope": {"measured": slopes.tolist(), "formula": slope_formula.tolist()},
         "single_step_std_ratio": (base.std(axis=(0, 1), ddof=0) / train.sigma_z).tolist(),
@@ -417,42 +511,101 @@ def _combo_task(args: tuple[Any, ...]) -> dict[str, Any]:
         "loss_curve": [float(x) for x in loss_curve],
         "train_seconds": float(train_seconds),
     }
+    add_slope_ratios(result)
+    finite_values = np.concatenate(
+        [
+            np.asarray(result["slope_ratio_to_beta"], dtype=np.float64),
+            np.asarray(result["slope_ratio_to_formula"], dtype=np.float64),
+            np.asarray(result["ratios"], dtype=np.float64),
+            np.asarray(result["response_slope"]["measured"], dtype=np.float64).ravel(),
+        ]
+    )
+    if not np.all(np.isfinite(finite_values)):
+        raise FloatingPointError(f"non-finite combo result for {group} {target} sigma={sigma}")
+    return result
 
 
-def run_precheck(config: str | None, output_dir: Path, max_workers: int = 4) -> dict[str, Any]:
-    data = load_harness_data(config)
-    canonical = estimate_canonical_structure(data)
+def run_precheck(
+    config: str | None,
+    output_dir: Path,
+    max_workers: int = 4,
+    anchor: str = "estimated",
+    combos: list[tuple[str, str, float]] | None = None,
+    overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if anchor not in ANCHORS:
+        raise ValueError(f"anchor must be one of {sorted(ANCHORS)!r}, got {anchor!r}")
+    values = _experiment_values(overrides)
+    if anchor == "estimated":
+        data = load_harness_data(config)
+        canonical = estimate_canonical_structure(data)
+        r2 = np.asarray(canonical["r2_axis"], dtype=np.float64)
+        scale = np.asarray(canonical["scale_axis"], dtype=np.float64)
+        sigma_v = np.asarray(canonical["sigma_v_axis"], dtype=np.float64)
+    else:
+        r2 = np.ones(3, dtype=np.float64)
+        scale = np.zeros(3, dtype=np.float64)
+        sigma_v = np.zeros(3, dtype=np.float64)
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "canonical_structure.json").write_text(json.dumps(canonical, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    keys = synthetic_keys(N_LETTERS)
+    if anchor == "estimated":
+        (output_dir / "canonical_structure.json").write_text(json.dumps(canonical, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    keys = synthetic_keys(values["n_letters"])
+    if combos is None:
+        combos = [
+            (group, target, sigma)
+            for group in ("B2", "C2")
+            for target, sigma in (("clean", 0.5), ("noisy_current", 0.15), ("noisy_current", 0.25), ("noisy_current", 0.5))
+        ]
+    git_info = get_git_info(Path.cwd())
+    commit = git_info.get("commit")
     tasks = []
-    for group in ("B2", "C2"):
-        for target, sigma in (("clean", 0.5), ("noisy_current", 0.15), ("noisy_current", 0.25), ("noisy_current", 0.5)):
-            tasks.append((group, target, sigma, canonical["r2_axis"], canonical["scale_axis"], canonical["sigma_v_axis"], keys))
+    for group, target, sigma in combos:
+        tasks.append((group, target, sigma, r2, scale, sigma_v, keys, anchor, values, commit))
     results: dict[tuple[str, str, float], dict[str, Any]] = {}
-    with ProcessPoolExecutor(max_workers=int(max_workers)) as executor:
-        futures = {executor.submit(_combo_task, task): task for task in tasks}
-        for future in as_completed(futures):
-            result = future.result()
+    if int(max_workers) == 1:
+        completed = ((_combo_task(task), task) for task in tasks)
+        for result, _ in completed:
             key = (result["group"], result["target"], float(result["sigma_aug_mig_um"]))
             results[key] = result
             label = f"{result['group']}_{result['target']}_{result['sigma_aug_mig_um']}".replace(".", "p")
             (output_dir / f"combo_{label}.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    else:
+        with ProcessPoolExecutor(max_workers=int(max_workers)) as executor:
+            futures = {executor.submit(_combo_task, task): task for task in tasks}
+            for future in as_completed(futures):
+                result = future.result()
+                key = (result["group"], result["target"], float(result["sigma_aug_mig_um"]))
+                results[key] = result
+                label = f"{result['group']}_{result['target']}_{result['sigma_aug_mig_um']}".replace(".", "p")
+                (output_dir / f"combo_{label}.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     selections = {}
     for group in ("B2", "C2"):
-        selections[group] = select_sigma_aug([value for key, value in results.items() if key[0] == group])
+        group_results = [value for key, value in results.items() if key[0] == group]
+        if any(value["target"] == "clean" for value in group_results) and any(value["target"] == "noisy_current" for value in group_results):
+            selections[group] = select_sigma_aug(group_results)
+    constants = {
+        "n_letters": values["n_letters"], "train_embryos": values["train_embryos"], "train_frames": values["train_frames"],
+        "roll_embryos": values["roll_embryos"], "roll_steps": values["roll_steps"], "canon_seed": values["canon_seed"],
+        "train_seed": values["train_seed"], "roll_seed": values["roll_seed"], "fit_seed": values["fit_seed"],
+        "hidden": values["hidden"], "epochs": values["epochs"], "beta": _json_value(values["beta"]),
+        "noise_std": _json_value(values["noise_std"]), "envelope_axes": _json_value(values["envelope_axes"]),
+        "anchor": anchor,
+    }
     payload = {
-        "constants": {
-            "n_letters": N_LETTERS, "train_embryos": TRAIN_EMBRYOS, "train_frames": TRAIN_FRAMES,
-            "roll_embryos": ROLL_EMBRYOS, "roll_steps": ROLL_STEPS, "canon_seed": CANON_SEED,
-            "train_seed": TRAIN_SEED, "roll_seed": ROLL_SEED, "fit_seed": FIT_SEED,
-            "hidden": HIDDEN, "epochs": EPOCHS, "beta": OU_BETA.tolist(), "noise_std": OU_NOISE_STD.tolist(),
-            "envelope_axes": SYN_ENVELOPE_AXES.tolist(),
-        },
+        "constants": constants,
         "selections": selections,
-        "commit": get_git_info(Path.cwd()).get("commit"),
+        "commit": commit,
     }
     (output_dir / "ou_sigma_aug.json").write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    write_manifest(
+        output_dir,
+        "run_m2_ou_sigma_aug",
+        Path.cwd(),
+        params={"anchor": anchor, **constants},
+        input_hashes={},
+        output_hashes={},
+        git_info=git_info,
+    )
     return payload
 
 
@@ -461,10 +614,11 @@ def main() -> None:
     parser.add_argument("--config", default=None)
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--max-workers", type=int, default=4)
+    parser.add_argument("--anchor", choices=sorted(ANCHORS), default="estimated")
     args = parser.parse_args()
     cfg = load_config(args.config)
     output_dir = args.output_dir or create_run_dir(cfg.runs_dir, "run_m2_ou_sigma_aug")
-    run_precheck(args.config, output_dir, args.max_workers)
+    run_precheck(args.config, output_dir, args.max_workers, anchor=args.anchor)
     print(output_dir)
 
 
