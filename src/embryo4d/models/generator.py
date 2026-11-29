@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -13,16 +14,25 @@ import torch
 
 from embryo4d.baselines.base import B2TestInputs, BaseGenerator, SAMPLE_COLUMNS, TrainTables
 from embryo4d.baselines.l2 import L2Generator, _positive_daughter_is_d1, sample_vmf_3d
+from embryo4d.eval.anonymize import (
+    FIXED_IDENTITY_DIVISIONS,
+    CausalDivisionEvent,
+    CausalDisappearEvent,
+    CausalEvalQuery,
+    CausalEvent,
+)
 from embryo4d.eval.harness_m2 import build_inner_split
 from embryo4d.models.division import DivisionOperator
 from embryo4d.models.features import (
     DT_MIN,
     GROUPS,
     B2EventCursor,
+    DivisionRecord,
     FrameState,
     apply_lineage_step,
     build_training_set,
     encode_frame,
+    t0_attrs_b1,
     t0_attrs_b2,
 )
 from embryo4d.models.migration import MigrationNet, MigrationOperator
@@ -43,6 +53,145 @@ class _L2VelocityMigration:
         if not rows:
             return np.empty((0, 3), dtype=np.float64)
         return np.stack(rows, axis=0)
+
+
+@dataclass
+class _SampleRngs:
+    torch_rng: torch.Generator
+    np_rng: np.random.Generator
+    mig_rng: torch.Generator | None
+
+
+class _M2B1Handler:
+    def __init__(
+        self,
+        generator: "M2Generator",
+        t0_state: dict[str, np.ndarray],
+        t0_generations: dict[str, int],
+        M: int,
+        seeds: list[int],
+    ) -> None:
+        if len(seeds) != int(M):
+            raise ValueError(f"Expected {M} seeds, got {len(seeds)}")
+        self._generator = generator
+        attrs, pos = t0_attrs_b1(t0_state, t0_generations)
+        pos -= pos.mean(axis=0)
+        frame0 = FrameState("B1", 0, 0.0, attrs, pos)
+        self._frames = [frame0 for _ in range(int(M))]
+        self._rngs = [generator._make_rngs(int(seed)) for seed in seeds]
+        self._k = 0
+        self._buffer_div: list[DivisionRecord] = []
+        self._buffer_dis: list[str] = []
+        self._last_t = 0.0
+
+    def _project_attrs(self, target_frame: int):
+        attrs = self._frames[0].attrs
+        divisions = self._buffer_div
+        disappear = self._buffer_dis
+        for _ in range(self._k, int(target_frame)):
+            attrs, _ = apply_lineage_step(attrs, divisions, disappear)
+            divisions = []
+            disappear = []
+        return attrs
+
+    @staticmethod
+    def _metadata_error(detail: str) -> None:
+        raise ValueError(f"event metadata: {detail}")
+
+    def _validate_disappear(self, ev: CausalDisappearEvent, attrs) -> None:
+        if ev.cell_key not in attrs.keys:
+            self._metadata_error(f"unknown disappear cell {ev.cell_key!r}")
+        if ev.cell_key in self._buffer_dis or any(
+            record.mother_key == ev.cell_key for record in self._buffer_div
+        ):
+            self._metadata_error(f"duplicate disappear cell {ev.cell_key!r}")
+
+    def _validate_division(self, ev: CausalDivisionEvent, attrs) -> None:
+        buffer_mothers = {record.mother_key for record in self._buffer_div}
+        if ev.mother_key not in attrs.keys:
+            self._metadata_error(f"unknown division mother {ev.mother_key!r}")
+        if ev.mother_key in buffer_mothers or ev.mother_key in self._buffer_dis:
+            self._metadata_error(f"duplicate division mother {ev.mother_key!r}")
+        mother_idx = attrs.keys.index(ev.mother_key)
+        mother_generation = int(attrs.generation[mother_idx])
+        if int(ev.mother_generation) != mother_generation:
+            self._metadata_error(
+                f"mother generation {ev.mother_generation} != {mother_generation}"
+            )
+        if int(ev.daughter_generation) != mother_generation + 1:
+            self._metadata_error("daughter generation is not mother generation + 1")
+        expected_fixed = ev.mother_key in FIXED_IDENTITY_DIVISIONS
+        if bool(ev.is_fixed_identity) != expected_fixed:
+            self._metadata_error("is_fixed_identity does not match the mother key")
+        if expected_fixed:
+            expected_daughters = tuple(sorted(FIXED_IDENTITY_DIVISIONS[ev.mother_key]))
+        else:
+            expected_daughters = (ev.mother_key + ".c0", ev.mother_key + ".c1")
+        if tuple(ev.daughter_keys) != expected_daughters:
+            self._metadata_error(
+                f"daughter keys {tuple(ev.daughter_keys)!r} != {expected_daughters!r}"
+            )
+
+    def _advance(self) -> None:
+        t_lo = self._k * DT_MIN
+        t_hi = (self._k + 1) * DT_MIN
+        assert all(t_lo < record.t_min <= t_hi + 1e-9 for record in self._buffer_div)
+        divisions, disappear = self._buffer_div, self._buffer_dis
+        for m in range(len(self._frames)):
+            self._frames[m] = self._generator._step(
+                self._frames[m], divisions, disappear, self._rngs[m]
+            )
+        self._buffer_div, self._buffer_dis = [], []
+        self._k += 1
+
+    def on_event(self, ev: CausalEvent) -> pd.DataFrame | None:
+        if not isinstance(ev, (CausalDivisionEvent, CausalDisappearEvent, CausalEvalQuery)):
+            raise TypeError(f"Unknown causal event type: {type(ev).__name__}")
+        t = float(ev.t_min)
+        if not np.isfinite(t) or t < 0.0:
+            raise ValueError("event time must be finite and >= 0")
+        if t < self._last_t - 1e-12:
+            raise RuntimeError("non-monotonic causal event stream")
+
+        if isinstance(ev, (CausalDivisionEvent, CausalDisappearEvent)):
+            if t <= self._k * DT_MIN + 1e-9:
+                raise RuntimeError("event falls in an interval already advanced past")
+            interval = max(0, int(np.ceil((t - 1e-9) / DT_MIN)) - 1)
+            projected_attrs = self._project_attrs(interval)
+            if isinstance(ev, CausalDivisionEvent):
+                self._validate_division(ev, projected_attrs)
+            else:
+                self._validate_disappear(ev, projected_attrs)
+            self._last_t = t
+            while self._k < interval:
+                self._advance()
+            if isinstance(ev, CausalDivisionEvent):
+                self._buffer_div.append(
+                    DivisionRecord(t, ev.mother_key, tuple(ev.daughter_keys))
+                )
+            else:
+                self._buffer_dis.append(ev.cell_key)
+            return None
+
+        grid = round(t / DT_MIN)
+        if abs(t - grid * DT_MIN) > 1e-6:
+            raise ValueError("query time is not on the DT_MIN grid")
+        if grid < self._k:
+            raise RuntimeError("query is earlier than the current frame")
+        projected_attrs = self._project_attrs(grid)
+        if any(key not in projected_attrs.keys for key in ev.active_keys):
+            missing = next(key for key in ev.active_keys if key not in projected_attrs.keys)
+            raise KeyError(missing)
+        self._last_t = t
+        while self._k < grid:
+            self._advance()
+        rows: list[tuple[int, str, float, float, float, float]] = []
+        for sample_id, frame in enumerate(self._frames):
+            positions = {key: frame.pos[i] for i, key in enumerate(frame.attrs.keys)}
+            for key in ev.active_keys:
+                point = positions[key]
+                rows.append((sample_id, key, t, float(point[0]), float(point[1]), float(point[2])))
+        return pd.DataFrame(rows, columns=list(SAMPLE_COLUMNS))
 
 
 class M2Generator(BaseGenerator):
@@ -106,8 +255,11 @@ class M2Generator(BaseGenerator):
         mode: str,
         frame: str,
     ) -> tuple[list[str], dict[str, Any]]:
-        if mode != "B2":
-            raise ValueError(f"M2Generator requires mode='B2', got {mode!r}")
+        if self.group not in GROUPS:
+            raise ValueError(f"unknown group: {self.group!r}")
+        expected_mode = GROUPS[self.group].mode
+        if mode != expected_mode:
+            raise ValueError(f"group {self.group} requires mode {expected_mode}, got {mode}")
         if frame != "centered":
             raise ValueError(f"M2Generator requires frame='centered', got {frame!r}")
         if self.migration not in {"l2_velocity", "m2"}:
@@ -116,11 +268,13 @@ class M2Generator(BaseGenerator):
             raise ValueError(f"unsupported migration_target: {self.migration_target!r}")
         if self.division not in {"m2", "l2"}:
             raise ValueError(f"unsupported division: {self.division!r}")
-        if self.division == "m2" and self.group not in {"B2", "C2"}:
+        if expected_mode == "B1" and (self.division != "m2" or self.migration != "m2"):
+            raise ValueError("B1-mode groups require division='m2' and migration='m2'")
+        if expected_mode == "B2" and self.division == "m2" and self.group not in {"B2", "C2"}:
             raise ValueError(f"M2 division requires group B2 or C2, got {self.group!r}")
         if self.migration == "l2_velocity" and self.division == "l2" and self.group != "B2":
             raise ValueError("L2 division with l2_velocity is only available for group B2")
-        if self.migration == "m2" and self.group not in {"B2", "C2"}:
+        if expected_mode == "B2" and self.migration == "m2" and self.group not in {"B2", "C2"}:
             raise ValueError(f"M2 migration requires group B2 or C2, got {self.group!r}")
         if self.multistep and self.division != "m2" and self.migration_weights is None:
             raise ValueError("multistep finetune requires division='m2'")
@@ -132,9 +286,6 @@ class M2Generator(BaseGenerator):
             raise ValueError(f"unsupported sampling_mode: {self.sampling_mode!r}")
         if self.sampling_mode == "no_delta_g2_5" and self.division != "m2":
             raise ValueError("no_delta_g2_5 requires division='m2'")
-        if self.group not in GROUPS:
-            raise ValueError(f"unknown group: {self.group!r}")
-
         train_from_tables = sorted(train_tables.trajectories["embryo"].astype(str).unique().tolist())
         registered = sorted(str(x) for x in registration.get("train_embryos", []))
         envelopes = registration.get("train_envelopes")
@@ -389,7 +540,70 @@ class M2Generator(BaseGenerator):
                 second.append(positive)
         return np.asarray(first, dtype=np.float64).reshape((-1, 3)), np.asarray(second, dtype=np.float64).reshape((-1, 3))
 
+    def _make_rngs(self, seed: int) -> _SampleRngs:
+        torch_rng = torch.Generator().manual_seed(int(seed))
+        np_rng = np.random.default_rng(int(seed))
+        mig_rng = None
+        if self.migration == "m2":
+            mig_seed = int(np.random.SeedSequence([int(seed), 1]).generate_state(1)[0])
+            mig_rng = torch.Generator().manual_seed(mig_seed)
+        return _SampleRngs(torch_rng, np_rng, mig_rng)
+
+    def _step(
+        self,
+        frame: FrameState,
+        divisions: list[DivisionRecord],
+        disappear: list[str],
+        rngs: _SampleRngs,
+        test_inputs: B2TestInputs | None = None,
+    ) -> FrameState:
+        """Advance one frame, reading all lineage and positions from frame k."""
+        features = None
+        if divisions or len(frame.attrs.keys) > len(disappear):
+            features = encode_frame(frame, self.group, self.envelope_axes, pos=frame.pos)
+        if divisions:
+            if self.division == "m2":
+                first, second = self._sample_m2_divisions(
+                    frame, divisions, self.envelope_axes, rngs.torch_rng, features=features
+                )
+            else:
+                if test_inputs is None:
+                    raise ValueError("test_inputs is required for l2 division")
+                first, second = self._sample_l2_divisions(
+                    test_inputs, frame, divisions, rngs.np_rng, mean=self.sampling_mode == "all_mean"
+                )
+        else:
+            first = np.empty((0, 3), dtype=np.float64)
+            second = np.empty((0, 3), dtype=np.float64)
+
+        new_attrs, kept_idx = apply_lineage_step(frame.attrs, divisions, disappear)
+        kept_pos = frame.pos[kept_idx]
+        if len(kept_idx):
+            if self.migration == "l2_velocity":
+                if test_inputs is None:
+                    raise ValueError("test_inputs is required for l2_velocity migration")
+                assert self.migration_plug is not None
+                kept_keys = [frame.attrs.keys[int(i)] for i in kept_idx]
+                kept_pos = kept_pos + self.migration_plug.displacement(kept_keys, test_inputs.cell_lifespans)
+            else:
+                assert self.migration_op is not None and rngs.mig_rng is not None and features is not None
+                z_scale = 0.0 if self.sampling_mode in {"migration_mean", "all_mean"} else 1.0
+                kept_pos = kept_pos + self.migration_op.sample(features, kept_idx, rngs.mig_rng, z_scale=z_scale)
+        daughter_pos = (
+            np.stack([first, second], axis=1).reshape((-1, 3))
+            if divisions
+            else np.empty((0, 3), dtype=np.float64)
+        )
+        raw_pos = np.concatenate([kept_pos, daughter_pos], axis=0)
+        pos = raw_pos - raw_pos.mean(axis=0, keepdims=True)
+        t_next = (frame.frame + 1) * DT_MIN
+        return FrameState(frame.embryo, frame.frame + 1, t_next, new_attrs, pos)
+
     def rollout_trajectory(self, test_inputs: B2TestInputs, seed: int) -> list[FrameState]:
+        if self.group not in GROUPS:
+            raise ValueError(f"unknown group: {self.group!r}")
+        if GROUPS[self.group].mode == "B1":
+            raise TypeError("B1-mode groups use start_b1(...).on_event(...)")
         if not isinstance(test_inputs, B2TestInputs):
             raise TypeError("M2Generator requires B2TestInputs")
         if self.migration == "l2_velocity":
@@ -400,12 +614,7 @@ class M2Generator(BaseGenerator):
         if self.division == "m2" and self.division_op is None:
             raise RuntimeError("m2 division operator is not fitted")
         _, max_grid = self._check_grid(test_inputs)
-        torch_rng = torch.Generator().manual_seed(int(seed))
-        np_rng = np.random.default_rng(int(seed))
-        mig_rng = None
-        if self.migration == "m2":
-            mig_seed = int(np.random.SeedSequence([int(seed), 1]).generate_state(1)[0])
-            mig_rng = torch.Generator().manual_seed(mig_seed)
+        rngs = self._make_rngs(seed)
         attrs, pos = t0_attrs_b2(test_inputs)
         pos = pos - pos.mean(axis=0, keepdims=True)
         frame = FrameState(test_inputs.embryo, 0, 0.0, attrs, pos)
@@ -414,43 +623,16 @@ class M2Generator(BaseGenerator):
         for grid in range(max_grid):
             t_next = (grid + 1) * DT_MIN
             divisions, disappear = cursor.pop_until(t_next)
-            old_frame = frame
-            features = None
-            if divisions or len(old_frame.attrs.keys) > len(disappear):
-                features = encode_frame(old_frame, self.group, self.envelope_axes, pos=old_frame.pos)
-            if divisions:
-                if self.division == "m2":
-                    first, second = self._sample_m2_divisions(
-                        old_frame, divisions, self.envelope_axes, torch_rng, features=features
-                    )
-                else:
-                    first, second = self._sample_l2_divisions(
-                        test_inputs, old_frame, divisions, np_rng, mean=self.sampling_mode == "all_mean"
-                    )
-            else:
-                first = np.empty((0, 3), dtype=np.float64)
-                second = np.empty((0, 3), dtype=np.float64)
-
-            new_attrs, kept_idx = apply_lineage_step(old_frame.attrs, divisions, disappear)
-            kept_pos = old_frame.pos[kept_idx]
-            if len(kept_idx):
-                if self.migration == "l2_velocity":
-                    assert self.migration_plug is not None
-                    kept_keys = [old_frame.attrs.keys[int(i)] for i in kept_idx]
-                    kept_pos = kept_pos + self.migration_plug.displacement(kept_keys, test_inputs.cell_lifespans)
-                else:
-                    assert self.migration_op is not None and mig_rng is not None and features is not None
-                    z_scale = 0.0 if self.sampling_mode in {"migration_mean", "all_mean"} else 1.0
-                    kept_pos = kept_pos + self.migration_op.sample(features, kept_idx, mig_rng, z_scale=z_scale)
-            daughter_pos = np.stack([first, second], axis=1).reshape((-1, 3)) if divisions else np.empty((0, 3), dtype=np.float64)
-            raw_pos = np.concatenate([kept_pos, daughter_pos], axis=0)
-            pos = raw_pos - raw_pos.mean(axis=0, keepdims=True)
-            frame = FrameState(test_inputs.embryo, grid + 1, t_next, new_attrs, pos)
+            frame = self._step(frame, divisions, disappear, rngs, test_inputs)
             trajectory.append(frame)
         return trajectory
 
     def sample(self, test_inputs: B2TestInputs, M: int, seeds: list[int]) -> pd.DataFrame:
         sample_start = time.perf_counter()
+        if self.group not in GROUPS:
+            raise ValueError(f"unknown group: {self.group!r}")
+        if GROUPS[self.group].mode == "B1":
+            raise TypeError("B1-mode groups use start_b1(...).on_event(...)")
         if len(seeds) != int(M):
             raise ValueError(f"Expected {M} seeds, got {len(seeds)}")
         queries_by_grid, _ = self._check_grid(test_inputs)
@@ -466,6 +648,23 @@ class M2Generator(BaseGenerator):
         )
         return output
 
-    def start_b1(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError("3b")
+    def start_b1(
+        self,
+        t0_state: dict[str, np.ndarray],
+        t0_generations: dict[str, int],
+        M: int,
+        seeds: list[int],
+    ) -> _M2B1Handler:
+        if self.group not in GROUPS:
+            raise ValueError(f"unknown group: {self.group!r}")
+        if GROUPS[self.group].mode != "B1":
+            raise TypeError("start_b1 is only available for B1-mode groups")
+        if (
+            self.division_op is None
+            or self.migration_op is None
+            or (hasattr(self.division_op, "net") and self.division_op.net is None)
+            or (hasattr(self.migration_op, "net") and self.migration_op.net is None)
+        ):
+            raise RuntimeError("fit must be called before start_b1")
+        return _M2B1Handler(self, t0_state, t0_generations, M, seeds)
 
