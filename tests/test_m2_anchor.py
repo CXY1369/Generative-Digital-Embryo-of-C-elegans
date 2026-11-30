@@ -103,6 +103,35 @@ def test_m2_anchor_D1_causal_phase_centering_and_state_independence() -> None:
             np.testing.assert_array_equal(raw[int(idx)], expected)
             assert not np.array_equal(expected, wrong), (frame_no, key)
 
+    # Exercise the explicit is_t0 precedence even if the real table stores NaN birth times.
+    state = sample07_frames[20]
+    finite_birth = np.where(state.attrs.is_t0, 12.345, state.attrs.birth_t_min)
+    probe = replace(state, attrs=replace(state.attrs, birth_t_min=finite_birth))
+    raw, _ = source.raw(probe)
+    for idx in np.flatnonzero(probe.attrs.is_t0):
+        key = str(probe.attrs.keys[int(idx)])
+        parsed = lineage.parse_cell_name(key)
+        expected = source.l0._lookup_mu_chol_at_phi(
+            key,
+            resolve_phase(
+                probe.t_min, 0.0, np.nan, key, parsed.founder, int(probe.attrs.generation[int(idx)]),
+                source.l0.cell_km, source.l0.fg_km, source.l0.cell_obs_dur, source.l0.gen_obs_dur, source.l0.dt_min,
+            ),
+            parsed.founder,
+            int(probe.attrs.generation[int(idx)]),
+        )[0]
+        wrong = source.l0._lookup_mu_chol_at_phi(
+            key,
+            resolve_phase(
+                probe.t_min, 12.345, np.nan, key, parsed.founder, int(probe.attrs.generation[int(idx)]),
+                source.l0.cell_km, source.l0.fg_km, source.l0.cell_obs_dur, source.l0.gen_obs_dur, source.l0.dt_min,
+            ),
+            parsed.founder,
+            int(probe.attrs.generation[int(idx)]),
+        )[0]
+        np.testing.assert_array_equal(raw[int(idx)], expected)
+        assert not np.array_equal(expected, wrong), key
+
     # Three Sample08 non-t0 cells with observed division times must use the causal NaN branch.
     v0_events = data.events_df[(data.events_df.embryo.astype(str) == "Sample08") & data.events_df.t_div_min.notna()]
     by_key = {str(row.cell): row for row in data.cells_df[data.cells_df.embryo.astype(str) == "Sample08"].itertuples(index=False)}
