@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
+import multiprocessing as mp
+import subprocess
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -25,12 +28,35 @@ from embryo4d.eval.harness_m2 import (
     m1_baseline_specs,
 )
 from embryo4d.eval.runner import compute_p1_delta
-from embryo4d.manifest import get_git_info
+from embryo4d.manifest import get_git_info, sha256_file
+from embryo4d.models.anchor import CausalAnchor, build_deviation_set, centered_anchor, loo_causal_anchors
 from embryo4d.models.division import DivisionOperator
-from embryo4d.models.features import DT_MIN, FrameFeatures, FrameState, GROUPS, build_training_set, encode_frame
+from embryo4d.models.features import DT_MIN, DivisionRecord, FrameFeatures, FrameState, GROUPS, build_training_set, encode_frame
 from embryo4d.models.generator import M2Generator
 from embryo4d.models.migration import MigrationNet, MigrationOperator, make_migration_batch
 from embryo4d.models.networks import TorchFeatures, collate_frames
+from embryo4d.models.synthetic_ou import D2_BETA, D2_NOISE_STD
+
+
+EXPECTED_THR_SHA256 = "73d9809a6e307dba1c5d8156b5024b6da306c5eac4ea79874ce644d93b6040c2"
+EXPECTED_THR_COMMIT = "03e5307"
+
+
+VARIANTS = {
+    "c50": {"c": 50, "multistep": False, "migration_target": "clean", "migration_input": "position"},
+    "c51": {"c": 51, "multistep": True, "migration_target": "clean", "migration_input": "position"},
+    "c53": {"c": 53, "multistep": False, "migration_target": "clean", "migration_input": "anchor_deviation"},
+}
+
+
+def variant_config(variant: str) -> dict[str, Any]:
+    if variant not in VARIANTS:
+        raise ValueError(f"unknown variant: {variant!r}")
+    return {
+        **VARIANTS[variant],
+        "base_c": 50,
+        "sigma_aug_mig_um": 0.5,
+    }
 
 
 def _window_decision(block: dict[str, Any], window: str) -> dict[str, Any]:
@@ -111,6 +137,16 @@ def _rows_to_block(rows: pd.DataFrame, group: str, control: str, seed_block: int
     return result
 
 
+def _r1_block_data(evaluated: dict[str, Any], group: str, variant: str, block: int) -> dict[str, Any]:
+    rows = pd.DataFrame(evaluated["inner"]["rows"])
+    return _rows_to_block(
+        rows,
+        f"M2_{group}_{variant}_b{block}",
+        f"CTL_{group}mig_{variant}_b{block}",
+        block,
+    )
+
+
 def _registration(data, train_embryos: list[str]) -> dict[str, Any]:
     return {
         "train_embryos": sorted(train_embryos),
@@ -118,7 +154,17 @@ def _registration(data, train_embryos: list[str]) -> dict[str, Any]:
     }
 
 
-def _weight_paths(weights_dir: Path, group: str, variant: str) -> tuple[Path, Path]:
+def _weight_paths(
+    weights_dir: Path,
+    group: str,
+    variant: str,
+    division_dir: Path | None = None,
+) -> tuple[Path, Path]:
+    if variant == "c53":
+        div_root = division_dir or weights_dir
+        return div_root / f"div_{group}_c50.pt", weights_dir / f"mig_{group}_c53.pt"
+    if variant == "c50" and division_dir is not None:
+        return division_dir / f"div_{group}_c50.pt", division_dir / f"mig_{group}_c50.pt"
     return weights_dir / f"div_{group}_{variant}.pt", weights_dir / f"mig_{group}_{variant}.pt"
 
 
@@ -141,18 +187,34 @@ def _write_weight(path: Path, state_dict: dict[str, torch.Tensor], metadata: dic
     path.with_suffix(".json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _migration_v0_loss(net, train, group: str) -> float:
+def _migration_v0_loss(
+    net,
+    v0,
+    group: str,
+    *,
+    train=None,
+    deviation=None,
+) -> float:
     """Evaluate one fixed V0 draw; the same tau/z draw is reused by every epoch."""
     rng = np.random.default_rng(0)
+    evaluation = v0
+    if train is not None:
+        evaluation = dataclasses.replace(
+            v0,
+            envelope_axes=train.envelope_axes.copy(),
+            sigma_z=(train.sigma_z if deviation is None else deviation.sigma_z).copy(),
+        )
     batch = (
-        np.unique(train.migration.frame_idx)
+        np.unique(evaluation.migration.frame_idx)
         if group == "C2"
-        else np.arange(len(train.migration.frame_idx), dtype=np.int64)
+        else np.arange(len(evaluation.migration.frame_idx), dtype=np.int64)
     )
-    tf, extra, moving_rows, delta, _, z = make_migration_batch(train, batch, group, 0.0, rng)
+    tf, extra, moving_rows, delta, _, z = make_migration_batch(
+        evaluation, batch, group, 0.0, rng, deviation=deviation,
+    )
     with torch.no_grad():
         raw = net(tf, extra)[moving_rows]
-        sigma = torch.as_tensor(train.sigma_z, dtype=torch.float32)
+        sigma = torch.as_tensor(evaluation.sigma_z, dtype=torch.float32)
         velocity = raw * sigma
         return float(((velocity - (delta - z)) ** 2).mean())
 
@@ -167,9 +229,15 @@ def _load_division_operator(group: str, hidden: int, path: Path) -> DivisionOper
     return operator
 
 
-def _load_migration_operator(group: str, hidden: int, path: Path, sigma_z: np.ndarray) -> MigrationOperator:
-    operator = MigrationOperator(group, hidden=hidden)
-    operator.net = MigrationNet(group, hidden=hidden)
+def _load_migration_operator(
+    group: str,
+    hidden: int,
+    path: Path,
+    sigma_z: np.ndarray,
+    deviation_input: bool = False,
+) -> MigrationOperator:
+    operator = MigrationOperator(group, hidden=hidden, deviation_input=deviation_input)
+    operator.net = MigrationNet(group, hidden=hidden, deviation_input=deviation_input)
     operator.net.load_state_dict(torch.load(path, map_location="cpu"))
     operator.net.eval()
     operator.sigma_z = np.asarray(sigma_z, dtype=np.float64).copy()
@@ -246,7 +314,7 @@ def _train_operator_weights(data, weights_dir: Path, group: str, ediv: int, vari
         }
         _write_weight(div_path, div.net.state_dict(), div_meta)
         _write_weight(mig_path, mig.net.state_dict(), mig_meta)
-    else:
+    elif variant == "c51":
         div50, mig50 = _weight_paths(weights_dir, group, "c50")
         div50_meta = json.loads(div50.with_suffix(".json").read_text(encoding="utf-8"))
         mig50_meta = json.loads(mig50.with_suffix(".json").read_text(encoding="utf-8"))
@@ -303,19 +371,29 @@ def _train_operator_weights(data, weights_dir: Path, group: str, ediv: int, vari
     }
 
 
-def _block_specs(data, variant: str, block: int, weights_dir: Path, ediv_ab: int, ediv_c: int) -> list[GeneratorSpec]:
+def _block_specs(
+    data,
+    variant: str,
+    block: int,
+    weights_dir: Path,
+    ediv_ab: int,
+    ediv_c: int,
+    c50_weights_dir: Path | None = None,
+) -> list[GeneratorSpec]:
     baselines = {spec.name: spec for spec in m1_baseline_specs()}
     specs = [baselines["L0"], baselines["L2"]]
     seed_indices = {"B2": (12, 15), "C2": (13, 16)}
-    c = 50 if variant == "c50" else 51
+    config = variant_config(variant)
     for group in ("B2", "C2"):
         ediv = ediv_ab if group == "B2" else ediv_c
-        div_path, mig_path = _weight_paths(weights_dir, group, variant)
+        div_path, mig_path = _weight_paths(weights_dir, group, variant, c50_weights_dir)
         seed_index = seed_indices[group][block - 1]
         common = {
-            "group": group, "migration": "m2", "fold_id": 0, "c": c, "base_c": 50,
+            "group": group, "migration": "m2", "fold_id": 0, "c": config["c"], "base_c": config["base_c"],
             "all_embryos": data.embryos, "epochs_div": ediv, "epochs_mig": 20,
-            "multistep": variant == "c51", "migration_weights": str(mig_path),
+            "multistep": config["multistep"], "migration_target": config["migration_target"],
+            "migration_input": config["migration_input"], "sigma_aug_mig_um": config["sigma_aug_mig_um"],
+            "migration_weights": str(mig_path),
         }
         specs.append(GeneratorSpec(f"CTL_{group}mig_{variant}_b{block}", M2Generator, {**common, "division": "l2"}, "B2", "B2", seed_index, M_DEFAULT))
         specs.append(GeneratorSpec(f"M2_{group}_{variant}_b{block}", M2Generator, {**common, "division": "m2", "division_weights": str(div_path)}, "B2", "B2", seed_index, M_DEFAULT))
@@ -330,35 +408,27 @@ def _diagnostic_specs(
     ediv_ab: int,
     ediv_c: int,
     sampling_mode: str,
+    c50_weights_dir: Path | None = None,
 ) -> list[GeneratorSpec]:
-    baselines = {spec.name: spec for spec in m1_baseline_specs()}
-    div_path, mig_path = _weight_paths(weights_dir, group, variant)
-    c = 50 if variant == "c50" else 51
+    div_path, mig_path = _weight_paths(weights_dir, group, variant, c50_weights_dir)
+    config = variant_config(variant)
     ediv = ediv_ab if group == "B2" else ediv_c
     common = {
         "group": group,
         "migration": "m2",
         "fold_id": 0,
-        "c": c,
-        "base_c": 50,
+        "c": config["c"],
+        "base_c": config["base_c"],
         "all_embryos": data.embryos,
         "epochs_div": ediv,
         "epochs_mig": 20,
-        "multistep": variant == "c51",
+        "multistep": config["multistep"],
+        "migration_target": config["migration_target"],
+        "migration_input": config["migration_input"],
+        "sigma_aug_mig_um": config["sigma_aug_mig_um"],
         "migration_weights": str(mig_path),
     }
     return [
-        baselines["L0"],
-        baselines["L2"],
-        GeneratorSpec(
-            f"CTL_{group}mig_{variant}_{sampling_mode}",
-            M2Generator,
-            {**common, "division": "l2", "sampling_mode": "full"},
-            "B2",
-            "B2",
-            12 if group == "B2" else 13,
-            M_DEFAULT,
-        ),
         GeneratorSpec(
             f"M2_{group}_{variant}_{sampling_mode}",
             M2Generator,
@@ -377,18 +447,26 @@ def _diagnostic_specs(
 
 
 def _evaluate_block_task(args: tuple[str | None, str, int, Path, int, int]) -> tuple[str, int, dict[str, Any]]:
-    config, variant, block, weights_dir, ediv_ab, ediv_c = args
+    if len(args) == 6:
+        config, variant, block, weights_dir, ediv_ab, ediv_c = args
+        c50_weights_dir = None
+    else:
+        config, variant, block, weights_dir, c50_weights_dir, ediv_ab, ediv_c = args
     torch.set_num_threads(1)
     data = load_harness_data(config)
-    specs = _block_specs(data, variant, block, weights_dir, ediv_ab, ediv_c)
+    specs = _block_specs(data, variant, block, weights_dir, ediv_ab, ediv_c, c50_weights_dir)
     return variant, block, evaluate(specs, "inner", "centered", data, folds=[0], max_workers=1)
 
 
 def _ablation_task(args: tuple[str | None, str, str, Path, int, int, str]) -> tuple[str, dict[str, Any]]:
-    config, variant, group, weights_dir, ediv_ab, ediv_c, sampling_mode = args
+    if len(args) == 7:
+        config, variant, group, weights_dir, ediv_ab, ediv_c, sampling_mode = args
+        c50_weights_dir = None
+    else:
+        config, variant, group, weights_dir, c50_weights_dir, ediv_ab, ediv_c, sampling_mode = args
     torch.set_num_threads(1)
     data = load_harness_data(config)
-    specs = _diagnostic_specs(data, variant, group, weights_dir, ediv_ab, ediv_c, sampling_mode)
+    specs = _diagnostic_specs(data, variant, group, weights_dir, ediv_ab, ediv_c, sampling_mode, c50_weights_dir)
     evaluated = evaluate(specs, "inner", "centered", data, folds=[0], max_workers=1)
     target = f"M2_{group}_{variant}_{sampling_mode}"
     return f"{variant}_{group}_{sampling_mode}", {
@@ -398,17 +476,55 @@ def _ablation_task(args: tuple[str | None, str, str, Path, int, int, str]) -> tu
 
 
 def _single_step_task(args: tuple[str | None, Path, str, str]) -> tuple[str, dict[str, Any]]:
-    config, weights_dir, variant, group = args
+    if len(args) == 4:
+        config, weights_dir, variant, group = args
+        c50_weights_dir = None
+    else:
+        config, weights_dir, c50_weights_dir, variant, group = args
     torch.set_num_threads(1)
     data = load_harness_data(config)
-    return f"{variant}_{group}", _single_step_diagnostics(data, weights_dir, variant, group)
+    return f"{variant}_{group}", _single_step_diagnostics(data, weights_dir, variant, group, c50_weights_dir=c50_weights_dir)
 
 
 def _persistence_task(args: tuple[str | None, Path, str, str, int, int]) -> tuple[str, dict[str, Any]]:
-    config, weights_dir, variant, group, ediv_ab, ediv_c = args
+    if len(args) == 6:
+        config, weights_dir, variant, group, ediv_ab, ediv_c = args
+        c50_weights_dir = None
+    else:
+        config, weights_dir, c50_weights_dir, variant, group, ediv_ab, ediv_c = args
     torch.set_num_threads(1)
     data = load_harness_data(config)
-    return f"{variant}_{group}", _persistence_diagnostics(data, weights_dir, variant, group, ediv_ab, ediv_c, n_samples=32)
+    return f"{variant}_{group}", _persistence_diagnostics(data, weights_dir, variant, group, ediv_ab, ediv_c, n_samples=32, c50_weights_dir=c50_weights_dir)
+
+
+def _persistence_generator(
+    data,
+    weights_dir: Path,
+    variant: str,
+    group: str,
+    ediv_ab: int,
+    ediv_c: int,
+    c50_weights_dir: Path | None = None,
+) -> M2Generator:
+    config = variant_config(variant)
+    div_path, mig_path = _weight_paths(weights_dir, group, variant, c50_weights_dir)
+    return M2Generator(
+        group=group,
+        division="m2",
+        migration="m2",
+        fold_id=0,
+        c=config["c"],
+        base_c=config["base_c"],
+        all_embryos=data.embryos,
+        epochs_div=ediv_ab if group == "B2" else ediv_c,
+        epochs_mig=20,
+        division_weights=str(div_path),
+        migration_weights=str(mig_path),
+        multistep=config["multistep"],
+        migration_target=config["migration_target"],
+        migration_input=config["migration_input"],
+        sigma_aug_mig_um=config["sigma_aug_mig_um"],
+    )
 
 
 def _sampling_features(feats: FrameFeatures, group: str, moving_idx: np.ndarray) -> TorchFeatures:
@@ -462,12 +578,24 @@ def _sample_many_z(
     moving_idx: np.ndarray,
     seed: int,
     n_z: int,
+    anchor_cen: np.ndarray | None = None,
 ) -> np.ndarray:
     """Sample n_z draws in one network batch, preserving sequential RNG order."""
     moving_idx = np.asarray(moving_idx, dtype=np.int64)
     if len(moving_idx) == 0:
         return np.empty((n_z, 0, 3), dtype=np.float64)
     tf = _sampling_features(feats, operator.group, moving_idx)
+    if operator.deviation_input:
+        if anchor_cen is None:
+            raise ValueError("anchor_cen is required for deviation input")
+        anchor_cen = np.asarray(anchor_cen, dtype=np.float64)
+        if anchor_cen.shape != (len(feats.x_rel), 3):
+            raise ValueError(f"anchor_cen must have shape ({len(feats.x_rel)}, 3)")
+        sample_anchor = anchor_cen if GROUPS[operator.group].graph else anchor_cen[moving_idx]
+    elif anchor_cen is not None:
+        raise ValueError("anchor_cen is only valid for deviation input")
+    else:
+        sample_anchor = None
     repeated = _repeat_torch_features(tf, n_z)
     n_cells = int(tf.x_rel.shape[0])
     if GROUPS[operator.group].graph:
@@ -488,7 +616,22 @@ def _sample_many_z(
     operator.net.eval()
     with torch.no_grad():
         for step in range(8):
-            extra = operator._extra_for_state(y, step / 8.0, expanded_idx, int(repeated.x_rel.shape[0]), repeated.x_rel.device)
+            repeated_anchor = None
+            if sample_anchor is not None:
+                repeated_anchor = torch.as_tensor(
+                    np.concatenate([sample_anchor] * n_z, axis=0),
+                    dtype=torch.float32,
+                    device=repeated.x_rel.device,
+                )
+            extra = operator._extra_for_state(
+                y,
+                step / 8.0,
+                expanded_idx,
+                int(repeated.x_rel.shape[0]),
+                repeated.x_rel.device,
+                anchor_cen=repeated_anchor,
+                x_rel=repeated.x_rel,
+            )
             raw = operator.net(repeated, extra)
             velocity = raw[expanded_idx] * torch.as_tensor(operator.sigma_z, dtype=raw.dtype)
             y = y + velocity.to(torch.float64) / 8.0
@@ -579,6 +722,186 @@ def _stage_metrics(evaluated: dict[str, Any], data, generator: str) -> list[dict
     return rows
 
 
+def _finite_mean(values: list[float] | np.ndarray) -> float | str:
+    array = np.asarray(values, dtype=np.float64)
+    return float(np.mean(array)) if array.size and np.all(np.isfinite(array)) else "nonfinite"
+
+
+def dev_gate_preview(
+    rows: list[dict[str, Any]],
+    generator_names: list[str] | tuple[str, ...],
+    l0_name: str,
+    g2_thr: dict[str, float],
+    thr_cov90: float,
+) -> dict[str, Any]:
+    """Summarize the five development-gate fields by embryo and seed block."""
+    del l0_name
+    field_map = {
+        "G1": ("p3_local_macro", "p3_local"),
+        "G2_oob": ("envelope_oob_macro", "envelope_oob"),
+        "G2_overlap": ("overlap_lt_p01_real_macro", "overlap_lt_p01_real"),
+        "G3": ("p3_full_macro", "p3_full"),
+        "coverage": ("coverage_90_macro", "coverage_90"),
+    }
+    result: dict[str, Any] = {"thresholds": {**g2_thr, "coverage_90_macro": float(thr_cov90)}, "generators": {}}
+    for generator in generator_names:
+        selected = [row for row in rows if str(row.get("generator")) == str(generator)]
+        by_field: dict[str, Any] = {}
+        for label, candidates in field_map.items():
+            values = [next((row[key] for key in candidates if key in row), np.nan) for row in selected]
+            by_embryo: dict[str, list[float]] = {}
+            by_block: dict[str, list[float]] = {}
+            for row, value in zip(selected, values, strict=True):
+                by_embryo.setdefault(str(row.get("embryo")), []).append(float(value))
+                block = str(row.get("seed_block", row.get("block", row.get("fold_id", 0))))
+                by_block.setdefault(block, []).append(float(value))
+            by_field[label] = {
+                "mean": _finite_mean(values),
+                "std": float(np.std(values, ddof=0)) if values and np.all(np.isfinite(values)) else "nonfinite",
+                "by_embryo": {key: _finite_mean(value) for key, value in sorted(by_embryo.items())},
+                "by_block": {key: _finite_mean(value) for key, value in sorted(by_block.items())},
+            }
+        result["generators"][str(generator)] = by_field
+    return result
+
+
+def _preview_metric(preview: dict[str, Any], key: str) -> float | None:
+    candidates = [
+        preview.get(key),
+        preview.get("metrics", {}).get(key) if isinstance(preview.get("metrics"), dict) else None,
+        preview.get("G2_overlap", {}).get("mean") if key == "overlap_lt_p01_real_macro" and isinstance(preview.get("G2_overlap"), dict) else None,
+        preview.get("G2_oob", {}).get("mean") if key == "envelope_oob_macro" and isinstance(preview.get("G2_oob"), dict) else None,
+    ]
+    for value in candidates:
+        if value is None:
+            continue
+        array = np.asarray(value, dtype=np.float64)
+        if array.size == 1:
+            return float(array.reshape(-1)[0])
+        if array.size:
+            return float(np.mean(array))
+    return None
+
+
+def g2_stop(preview_c2_c53: dict[str, Any], g2_thr: dict[str, float]) -> dict[str, Any]:
+    reasons: list[str] = []
+    for key in ("overlap_lt_p01_real_macro", "envelope_oob_macro"):
+        value = _preview_metric(preview_c2_c53, key)
+        threshold = float(g2_thr[key])
+        if value is None or not np.isfinite(value) or not np.isfinite(threshold):
+            reasons.append(f"{key}:nonfinite")
+        elif value > threshold:
+            reasons.append(f"{key}:{value}>{threshold}")
+    return {"stop": bool(reasons), "reasons": reasons}
+
+
+def _pearson_slope(x: np.ndarray, y: np.ndarray) -> float:
+    denominator = float(np.sum(x * x))
+    return float(np.sum(x * y) / denominator) if denominator > 0.0 else float("nan")
+
+
+def deviation_field_diagnostics(
+    states: list[FrameState],
+    anchors: dict[tuple[str, int], np.ndarray],
+    *,
+    events: list[dict[str, Any] | DivisionRecord] | None = None,
+    max_t_min: float = 200.16,
+) -> dict[str, Any]:
+    """Compute nearest-neighbor, lineage, and persistence diagnostics for d=x-a."""
+    by_key = {(str(state.embryo), int(state.frame)): state for state in states}
+    deviations = {
+        key: np.asarray(state.pos, dtype=np.float64) - np.asarray(anchors[key], dtype=np.float64)
+        for key, state in by_key.items()
+    }
+    windows = {"10-40": (10.0, 40.0), "50-90": (50.0, 90.0), "100-140": (100.0, 140.0), "150-200": (150.0, 200.0)}
+    nearest: dict[str, list[list[np.ndarray]]] = {name: [[], [], []] for name in windows}
+    for key, state in by_key.items():
+        if state.t_min > max_t_min:
+            continue
+        window = next((name for name, (lo, hi) in windows.items() if lo <= state.t_min <= hi), None)
+        if window is None:
+            continue
+        distance = np.linalg.norm(state.pos[:, None, :] - state.pos[None, :, :], axis=2)
+        np.fill_diagonal(distance, np.inf)
+        neighbors = np.argpartition(distance, min(5, len(state.pos) - 1), axis=1)[:, : min(6, len(state.pos) - 1)]
+        d = deviations[key]
+        for axis in range(3):
+            nearest[window][axis].append((np.repeat(d[:, axis][:, None], neighbors.shape[1], axis=1).reshape(-1), d[neighbors, axis].reshape(-1)))
+    nearest_out: dict[str, Any] = {}
+    for window, axes in nearest.items():
+        nearest_out[window] = {"value": [], "pairs": []}
+        for pairs in axes:
+            if not pairs:
+                nearest_out[window]["value"].append(float("nan"))
+                nearest_out[window]["pairs"].append(0)
+                continue
+            x = np.concatenate([pair[0] for pair in pairs])
+            y = np.concatenate([pair[1] for pair in pairs])
+            nearest_out[window]["value"].append(float(np.corrcoef(x, y)[0, 1]) if np.std(x) > 0 and np.std(y) > 0 else float("nan"))
+            nearest_out[window]["pairs"].append(int(len(x)))
+    persistence: dict[str, Any] = {}
+    for lag in (10, 30):
+        pairs = [([], []), ([], []), ([], [])]
+        for key, state in by_key.items():
+            if state.t_min > max_t_min:
+                continue
+            other = by_key.get((key[0], key[1] + lag))
+            if other is None:
+                continue
+            d0 = deviations[key]
+            d1 = deviations[(key[0], key[1] + lag)]
+            common = [other.attrs.keys.index(cell) for cell in state.attrs.keys if cell in other.attrs.keys]
+            if not common:
+                continue
+            current = np.asarray([d0[state.attrs.keys.index(cell)] for cell in other.attrs.keys if cell in state.attrs.keys])
+            following = d1[common]
+            for axis in range(3):
+                pairs[axis][0].append(current[:, axis])
+                pairs[axis][1].append(following[:, axis])
+        persistence[str(lag)] = {
+            "value": [_pearson_slope(np.concatenate(x), np.concatenate(y)) if x else float("nan") for x, y in pairs],
+            "rows": [int(sum(len(item) for item in x)) for x, _ in pairs],
+        }
+    lineage_pairs = [([], []), ([], []), ([], [])]
+    for event in events or []:
+        if isinstance(event, DivisionRecord):
+            continue
+        if bool(event.get("late_unconfirmed_2f", False)):
+            continue
+        t_div = float(event.get("t_div_min", event.get("t_min", np.nan)))
+        if not np.isfinite(t_div) or t_div > max_t_min:
+            continue
+        embryo = str(event.get("embryo", ""))
+        mother = str(event.get("mother", event.get("mother_key", "")))
+        daughters = tuple(event.get("daughter_keys", (event.get("daughter_1"), event.get("daughter_2"))))
+        before = [state for state in states if str(state.embryo) == embryo and state.t_min <= t_div and mother in state.attrs.keys]
+        if not before:
+            continue
+        mother_state = max(before, key=lambda state: state.t_min)
+        mother_idx = mother_state.attrs.keys.index(mother)
+        mother_value = deviations[(embryo, mother_state.frame)][mother_idx]
+        for daughter in daughters:
+            if daughter is None:
+                continue
+            after = [state for state in states if str(state.embryo) == embryo and state.t_min >= t_div and daughter in state.attrs.keys]
+            if not after:
+                continue
+            child_state = min(after, key=lambda state: state.t_min)
+            child_idx = child_state.attrs.keys.index(str(daughter))
+            child_value = deviations[(embryo, child_state.frame)][child_idx]
+            for axis in range(3):
+                lineage_pairs[axis][0].append(float(mother_value[axis]))
+                lineage_pairs[axis][1].append(float(child_value[axis]))
+    lineage = {
+        "value": [
+            _pearson_slope(np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)) if x else float("nan")
+            for x, y in lineage_pairs
+        ],
+        "pairs": int(len(lineage_pairs[0][0])),
+    }
+    return {"nearest_neighbor": nearest_out, "mother_to_child": lineage, "persistence": persistence}
+
+
 def _single_step_diagnostics(
     data,
     weights_dir: Path,
@@ -586,6 +909,7 @@ def _single_step_diagnostics(
     group: str,
     n_samples: int = 400,
     n_z: int = 64,
+    c50_weights_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Estimate local response and one-step calibration on the held-out V0 frames."""
     train_embryos, v0_embryos = _inner_train_v0_embryos(data)
@@ -597,13 +921,29 @@ def _single_step_diagnostics(
     )
     train = build_training_set(train_b2, {e: data.envelopes_by_embryo[e] for e in train_embryos})
     v0 = build_training_set(v0_b2, {e: data.envelopes_by_embryo[e] for e in v0_embryos})
-    _, mig_path = _weight_paths(weights_dir, group, variant)
+    config = variant_config(variant)
+    _, mig_path = _weight_paths(weights_dir, group, variant, c50_weights_dir)
     metadata = json.loads(mig_path.with_suffix(".json").read_text(encoding="utf-8"))
-    operator = _load_migration_operator(group, 128, mig_path, np.asarray(metadata["sigma_z"], dtype=np.float64))
+    deviation_v0 = None
+    inference_anchor = None
+    if variant == "c53":
+        inference_anchor = CausalAnchor.fit(train_b2)
+        deviation_v0 = build_deviation_set(v0, {embryo: inference_anchor for embryo in v0_embryos})
+    operator = _load_migration_operator(
+        group, 128, mig_path, np.asarray(metadata["sigma_z"], dtype=np.float64),
+        deviation_input=config["migration_input"] == "anchor_deviation",
+    )
     rows_by_frame: dict[int, list[tuple[int, int]]] = {}
     for row, (frame, cell) in enumerate(zip(v0.migration.frame_idx, v0.migration.cell_idx, strict=True)):
         rows_by_frame.setdefault(int(frame), []).append((row, int(cell)))
-    all_rows = np.arange(len(v0.migration.frame_idx), dtype=np.int64)
+    eligible = np.asarray([
+        row for row, frame_idx in enumerate(v0.migration.frame_idx)
+        if float(v0.frames[int(frame_idx)].t_min) <= 200.16
+        and (deviation_v0 is None or bool(deviation_v0.supervised[row]))
+    ], dtype=np.int64)
+    if len(eligible) == 0:
+        raise ValueError("no eligible single-step rows in the scoring window")
+    all_rows = eligible
     rng = np.random.default_rng(20261127)
     chosen = rng.choice(all_rows, size=min(n_samples, len(all_rows)), replace=len(all_rows) < n_samples)
     beta = np.asarray([-0.0426, -0.0456, -0.0235], dtype=np.float64)
@@ -618,7 +958,11 @@ def _single_step_diagnostics(
 
     def one_position(pos: np.ndarray, state: FrameState, cell: int, moving_cells: np.ndarray, seed: int) -> np.ndarray:
         features = encode_frame(state, group, train.envelope_axes, pos=pos)
-        values = _sample_many_z(operator, features, moving_cells, seed, n_z)
+        anchor_cen = None
+        if inference_anchor is not None:
+            anchor_cen, _ = centered_anchor(inference_anchor, state)
+        selected_cells = moving_cells if group == "C2" else np.asarray([cell], dtype=np.int64)
+        values = _sample_many_z(operator, features, selected_cells, seed, n_z, anchor_cen=anchor_cen)
         if group == "C2":
             return values[:, int(np.flatnonzero(moving_cells == cell)[0]), :]
         return values[:, 0, :]
@@ -643,7 +987,10 @@ def _single_step_diagnostics(
         minus = np.stack(minus_values, axis=1)
         model_means.append(base.mean(axis=0))
         model_stds.append(base.std(axis=0, ddof=0))
-        true = np.asarray(v0.migration.delta[int(row)], dtype=np.float64)
+        true = np.asarray(
+            (v0.migration.delta if deviation_v0 is None else deviation_v0.delta_d)[int(row)],
+            dtype=np.float64,
+        )
         true_deltas.append(true)
         lo, hi = np.percentile(base, [5.0, 95.0], axis=0, method="linear")
         coverages.append((true >= lo) & (true <= hi))
@@ -663,8 +1010,8 @@ def _single_step_diagnostics(
         "response_slope": {
             "mean": np.mean(derivatives, axis=0).tolist(),
             "median": np.median(derivatives, axis=0).tolist(),
-            "true_beta": beta.tolist(),
-            "ratio_to_true_beta": (np.mean(derivatives, axis=0) / beta).tolist(),
+            "true_beta": (D2_BETA if variant == "c53" else beta).tolist(),
+            "ratio_to_true_beta": (np.mean(derivatives, axis=0) / (D2_BETA if variant == "c53" else beta)).tolist(),
         },
         "single_step": {
             "model_displacement_mean": np.mean(model_mean, axis=0).tolist(),
@@ -686,6 +1033,7 @@ def _persistence_diagnostics(
     ediv_ab: int,
     ediv_c: int,
     n_samples: int = 32,
+    c50_weights_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Compare lagged deviation slopes for generated and V0 trajectories."""
     train_embryos, v0_embryos = _inner_train_v0_embryos(data)
@@ -693,22 +1041,7 @@ def _persistence_diagnostics(
         data.traj_df, data.cells_df, data.events_df, train_embryos, 0, "centered", data.seeds["b1_anonymization_base"]
     )
     train = build_training_set(train_b2, {e: data.envelopes_by_embryo[e] for e in train_embryos})
-    div_path, mig_path = _weight_paths(weights_dir, group, variant)
-    c = 50 if variant == "c50" else 51
-    generator = M2Generator(
-        group=group,
-        division="m2",
-        migration="m2",
-        fold_id=0,
-        c=c,
-        base_c=50,
-        all_embryos=data.embryos,
-        epochs_div=ediv_ab if group == "B2" else ediv_c,
-        epochs_mig=20,
-        division_weights=str(div_path),
-        migration_weights=str(mig_path),
-        multistep=variant == "c51",
-    )
+    generator = _persistence_generator(data, weights_dir, variant, group, ediv_ab, ediv_c, c50_weights_dir)
     registration = {
         "train_embryos": sorted(train_embryos),
         "train_envelopes": {e: data.envelopes_by_embryo[e] for e in train_embryos},
@@ -771,6 +1104,69 @@ def _persistence_diagnostics(
     }
 
 
+def _deviation_field_task(args: tuple[str | None, Path, Path, str, int, int, int]) -> tuple[str, dict[str, Any]]:
+    config, weights_dir, c50_weights_dir, group, ediv_ab, ediv_c, n_samples = args
+    torch.set_num_threads(1)
+    data = load_harness_data(config)
+    train_embryos, v0_embryos, train_b2, _, train, _ = _build_fold0_training(data)
+    full_anchor = CausalAnchor.fit(train_b2)
+    generator = _persistence_generator(data, weights_dir, "c53", group, ediv_ab, ediv_c, c50_weights_dir)
+    registration = {
+        "train_embryos": sorted(train_embryos),
+        "train_envelopes": {e: data.envelopes_by_embryo[e] for e in train_embryos},
+    }
+    generator.fit(train_b2, registration, "B2", "centered")
+    result: dict[str, Any] = {}
+    seed_index = 12 if group == "B2" else 13
+    for embryo in v0_embryos:
+        embryo_tables, _ = build_unit_train_tables(
+            data.traj_df, data.cells_df, data.events_df, [embryo], 0, "centered", data.seeds["b1_anonymization_base"]
+        )
+        true_train = build_training_set(embryo_tables, {embryo: data.envelopes_by_embryo[embryo]})
+        true_anchors = {
+            (str(state.embryo), int(state.frame)): centered_anchor(full_anchor, state)[0]
+            for state in true_train.frames
+        }
+        embryo_events = [
+            row for row in data.events_df.to_dict(orient="records") if str(row.get("embryo")) == str(embryo)
+        ]
+        true_field = deviation_field_diagnostics(list(true_train.frames), true_anchors, events=embryo_events)
+        embryo_traj = data.traj_df[data.traj_df["embryo"].astype(str) == str(embryo)]
+        embryo_cells = data.cells_df[data.cells_df["embryo"].astype(str) == str(embryo)]
+        eval_frames = data.eval_frames_df[data.eval_frames_df["embryo"].astype(str) == str(embryo)]
+        schedule = [(int(r.stage_min), int(r.frame), float(r.t_min)) for r in eval_frames.itertuples(index=False)]
+        test_inputs = build_b2_test_inputs(
+            embryo, embryo_traj, embryo_cells,
+            data.events_df[data.events_df["embryo"].astype(str) == str(embryo)],
+            schedule, frame="centered",
+        )
+        generated_fields: list[dict[str, Any]] = []
+        for sample_no, seed in enumerate(make_sample_seeds(data.seeds["sampling_base"], 0, seed_index, n_samples)):
+            generated = [dataclasses.replace(state, embryo=f"{embryo}::sample{sample_no}") for state in generator.rollout_trajectory(test_inputs, int(seed))]
+            generated_anchors = {
+                (str(state.embryo), int(state.frame)): centered_anchor(full_anchor, state)[0]
+                for state in generated
+            }
+            generated_fields.append(deviation_field_diagnostics(generated, generated_anchors))
+        edge_upgrade_suggested = False
+        for window in ("100-140", "150-200"):
+            true_values = np.asarray(true_field["nearest_neighbor"][window]["value"], dtype=np.float64)
+            learned_values = np.asarray([
+                item["nearest_neighbor"][window]["value"] for item in generated_fields
+            ], dtype=np.float64)
+            learned_mean = np.nanmean(learned_values, axis=0) if learned_values.size else np.full(3, np.nan)
+            edge_upgrade_suggested = edge_upgrade_suggested or bool(
+                np.any(np.isfinite(true_values) & np.isfinite(learned_mean) & (learned_mean < 0.5 * true_values))
+            )
+        result[str(embryo)] = {
+            "true": true_field,
+            "generated": generated_fields,
+            "n_samples": n_samples,
+            "edge_upgrade_suggested": edge_upgrade_suggested,
+        }
+    return f"c53_{group}", result
+
+
 def _make_stage_plots(output_dir: Path, stage_rows: dict[str, list[dict[str, Any]]]) -> None:
     import matplotlib.pyplot as plt
 
@@ -792,6 +1188,421 @@ def _make_stage_plots(output_dir: Path, stage_rows: dict[str, list[dict[str, Any
             fig.tight_layout()
             fig.savefig(output_dir / f"{metric}_{variant}.png", dpi=150)
             plt.close(fig)
+
+
+def _git_is_ancestor(commit: str, repo_root: Path) -> bool:
+    if not commit or not all(ch in "0123456789abcdef" for ch in str(commit).lower()):
+        return False
+    return subprocess.run(
+        ["git", "merge-base", "--is-ancestor", str(commit), "HEAD"],
+        cwd=repo_root,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    ).returncode == 0
+
+
+def _validate_d_inputs(
+    config: str | None,
+    data,
+    c50_weights_dir: Path,
+    thr_file: Path,
+    precheck_file: Path,
+) -> dict[str, Any]:
+    del config
+    repo_root = Path.cwd()
+    precheck = json.loads(precheck_file.read_text(encoding="utf-8"))
+    constants = precheck.get("constants", {})
+    if constants.get("model") != "deviation" or constants.get("noise") != "iid" or constants.get("beta_set") != "window":
+        raise ValueError("precheck must be deviation/iid/window")
+    if not np.array_equal(np.asarray(constants.get("beta"), dtype=np.float64), D2_BETA):
+        raise ValueError("precheck beta mismatch")
+    if not np.array_equal(np.asarray(constants.get("noise_std"), dtype=np.float64), D2_NOISE_STD):
+        raise ValueError("precheck noise_std mismatch")
+    if precheck.get("d_decision", {}).get("stop"):
+        raise RuntimeError("precheck d_decision.stop is true")
+    precheck_commit = precheck.get("commit")
+    if not _git_is_ancestor(str(precheck_commit), repo_root):
+        raise ValueError("precheck commit is not an ancestor of HEAD")
+    if not thr_file.is_file():
+        raise FileNotFoundError(thr_file)
+    threshold = json.loads(thr_file.read_text(encoding="utf-8"))
+    for key in ("thr_cov90", "g2_thr"):
+        if key not in threshold:
+            raise ValueError(f"threshold file missing {key}")
+    if not np.isfinite(float(threshold["thr_cov90"])):
+        raise ValueError("threshold thr_cov90 is non-finite")
+    if not isinstance(threshold["g2_thr"], dict):
+        raise ValueError("threshold g2_thr must be a mapping")
+    for key in ("envelope_oob_macro", "overlap_lt_p01_real_macro"):
+        if key not in threshold["g2_thr"] or not np.isfinite(float(threshold["g2_thr"][key])):
+            raise ValueError(f"threshold g2_thr missing or non-finite {key}")
+    threshold_sha256 = sha256_file(thr_file)
+    if threshold_sha256 != EXPECTED_THR_SHA256:
+        raise ValueError("threshold sha256 mismatch")
+    threshold_commit = threshold.get("commit")
+    if str(threshold_commit) != EXPECTED_THR_COMMIT and not str(threshold_commit).startswith(EXPECTED_THR_COMMIT):
+        raise ValueError("threshold generated commit mismatch")
+    if not _git_is_ancestor(str(threshold_commit), repo_root):
+        raise ValueError("threshold commit is not an ancestor of HEAD")
+    c50_records = {}
+    for group in ("B2", "C2"):
+        div_path, mig_path = _weight_paths(c50_weights_dir, group, "c50")
+        if not all(path.is_file() and path.with_suffix(".json").is_file() for path in (div_path, mig_path)):
+            raise FileNotFoundError(f"missing c50 weights for {group}")
+        migration_metadata = json.loads(mig_path.with_suffix(".json").read_text(encoding="utf-8"))
+        expected_seed = 20261130 + 10000 * int(GROUPS[group].generator_idx) + 50
+        if int(migration_metadata.get("seed", -1)) != expected_seed:
+            raise ValueError(f"c50 migration seed mismatch for {group}")
+        c50_records[group] = {
+            "division": str(div_path),
+            "migration": str(mig_path),
+            "division_sha256": sha256_file(div_path),
+            "migration_sha256": sha256_file(mig_path),
+            "division_metadata": json.loads(div_path.with_suffix(".json").read_text(encoding="utf-8")),
+            "migration_metadata": migration_metadata,
+        }
+    return {
+        "precheck": precheck,
+        "precheck_sha256": sha256_file(precheck_file),
+        "thr_file": str(thr_file.resolve()),
+        "thr_sha256": threshold_sha256,
+        "thr": threshold,
+        "c50": c50_records,
+        "commit": get_git_info(repo_root).get("commit"),
+        "data_embryos": list(data.embryos),
+    }
+
+
+def _build_fold0_training(data):
+    train_embryos, v0_embryos = _inner_train_v0_embryos(data)
+    train_b2, _ = build_unit_train_tables(
+        data.traj_df, data.cells_df, data.events_df, train_embryos, 0, "centered", data.seeds["b1_anonymization_base"]
+    )
+    v0_b2, _ = build_unit_train_tables(
+        data.traj_df, data.cells_df, data.events_df, v0_embryos, 0, "centered", data.seeds["b1_anonymization_base"]
+    )
+    train = build_training_set(train_b2, {e: data.envelopes_by_embryo[e] for e in train_embryos})
+    v0 = build_training_set(v0_b2, {e: data.envelopes_by_embryo[e] for e in v0_embryos})
+    return train_embryos, v0_embryos, train_b2, v0_b2, train, v0
+
+
+def _window_has_unsupervised(train, deviation, max_t_min: float = 200.16) -> bool:
+    return any(
+        float(train.frames[int(frame_idx)].t_min) <= max_t_min and not bool(deviation.supervised[row])
+        for row, frame_idx in enumerate(train.migration.frame_idx)
+    )
+
+
+def _diagnostic_child(target, args, queue) -> None:
+    try:
+        queue.put({"ok": True, "result": target(*args)})
+    except BaseException as exc:  # pragma: no cover - exercised through parent error handling
+        queue.put({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+
+def run_diagnostic_item(
+    path: Path,
+    target,
+    args: tuple[Any, ...],
+    *,
+    commit: str,
+    weights_sha256: dict[str, str],
+    params: dict[str, Any],
+    timeout_s: float = 2400.0,
+) -> dict[str, Any]:
+    """Run one diagnostic in an isolated process and cache only matching results."""
+    expected = {"commit": commit, "weights_sha256": weights_sha256, "params": params}
+    if path.is_file():
+        cached = json.loads(path.read_text(encoding="utf-8"))
+        if all(cached.get(key) == value for key, value in expected.items()):
+            return cached
+    path.parent.mkdir(parents=True, exist_ok=True)
+    context = mp.get_context("fork") if "fork" in mp.get_all_start_methods() else mp.get_context("spawn")
+    queue = context.Queue()
+    process = context.Process(target=_diagnostic_child, args=(target, args, queue))
+    process.start()
+    process.join(timeout=float(timeout_s))
+    if process.is_alive():
+        process.terminate()
+        process.join()
+        timeout_payload = {
+            **expected,
+            "timed_out": True,
+            "completed_samples": 0,
+        }
+        path.with_name(path.stem + ".timed_out.json").write_text(
+            json.dumps(timeout_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        raise TimeoutError(f"diagnostic timed out: {path.name}")
+    if queue.empty():
+        raise RuntimeError(f"diagnostic exited without a result: {path.name}")
+    message = queue.get()
+    if not message.get("ok"):
+        raise RuntimeError(str(message.get("error")))
+    payload = {**expected, "timed_out": False, "result": message["result"]}
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return payload
+
+
+def _train_c53_migration(
+    train,
+    v0,
+    group: str,
+    deviation_train,
+    deviation_v0,
+    seed: int,
+    on_epoch_end=None,
+) -> tuple[MigrationOperator, list[float], list[dict[str, Any]]]:
+    operator = MigrationOperator(group, hidden=128, deviation_input=True)
+    v0_curve: list[dict[str, Any]] = []
+
+    def callback(epoch: int, net) -> None:
+        score = _migration_v0_loss(
+            net,
+            v0,
+            group,
+            train=train,
+            deviation=dataclasses.replace(deviation_v0, sigma_z=deviation_train.sigma_z.copy()),
+        )
+        v0_curve.append({"epoch": int(epoch), "V_0": float(score)})
+        if on_epoch_end is not None:
+            on_epoch_end(epoch, net)
+
+    curve = operator.fit(
+        train,
+        0.5,
+        20,
+        seed=seed,
+        target_mode="clean",
+        deviation=deviation_train,
+        on_epoch_end=callback,
+    )
+    return operator, curve, v0_curve
+
+
+def run_d(
+    config,
+    output_dir: Path,
+    weights_dir: Path,
+    c50_weights_dir: Path,
+    thr_file: Path,
+    precheck_file: Path,
+    ediv_ab: int,
+    ediv_c: int,
+) -> dict[str, Any]:
+    """Train c53 and evaluate only fold 0, with resumable diagnostics."""
+    torch.set_num_threads(1)
+    data = load_harness_data(config)
+    context = _validate_d_inputs(config, data, c50_weights_dir, thr_file, precheck_file)
+    train_embryos, v0_embryos, train_b2, v0_b2, train, v0 = _build_fold0_training(data)
+    full_anchor = CausalAnchor.fit(train_b2)
+    deviation_train = build_deviation_set(train, loo_causal_anchors(train_b2))
+    deviation_v0 = build_deviation_set(v0, {embryo: full_anchor for embryo in v0_embryos})
+    if _window_has_unsupervised(train, deviation_train) or _window_has_unsupervised(v0, deviation_v0):
+        raise RuntimeError("scoring window contains supervised=False deviation rows")
+    output_dir.mkdir(parents=True, exist_ok=False)
+    weights_dir.mkdir(parents=True, exist_ok=True)
+    training_records: dict[str, Any] = {}
+    for group, epochs_div in (("B2", ediv_ab), ("C2", ediv_c)):
+        seed = 20261130 + 10000 * int(GROUPS[group].generator_idx) + 53
+        mig_path = weights_dir / f"mig_{group}_c53.pt"
+        mig_meta_path = mig_path.with_suffix(".json")
+        if mig_path.is_file() and mig_meta_path.is_file():
+            metadata = json.loads(mig_meta_path.read_text(encoding="utf-8"))
+            if int(metadata.get("seed", -1)) != seed:
+                raise ValueError(f"c53 migration seed mismatch for {group}")
+            training_records[group] = metadata
+            continue
+        train_group = train
+        v0_group = v0
+        div_path, _ = _weight_paths(c50_weights_dir, group, "c50")
+        c50_meta = json.loads((c50_weights_dir / f"mig_{group}_c50.json").read_text(encoding="utf-8"))
+        operator, curve, v0_curve = _train_c53_migration(
+            train_group,
+            v0_group,
+            group,
+            deviation_train,
+            deviation_v0,
+            seed,
+        )
+        assert operator.net is not None
+        model = M2Generator(
+            group, "m2", "m2", 0, 53, data.embryos, base_c=50,
+            epochs_div=epochs_div, migration_input="anchor_deviation",
+        )
+        metadata = model._expected_migration_metadata(train_embryos, deviation_train.sigma_z)
+        metadata.update({
+            "train_seconds": float(sum(operator.epoch_seconds)),
+            "loss_curve": [float(value) for value in curve],
+            "v0_curve": v0_curve,
+            "commit": get_git_info(Path.cwd()).get("commit"),
+            "precheck_sha256": context["precheck_sha256"],
+            "thr_sha256": context["thr_sha256"],
+            "dropped_by_window": {"train": deviation_train.dropped_by_window, "V_0": deviation_v0.dropped_by_window},
+            "sigma_z": deviation_train.sigma_z.tolist(),
+            "division_weights": str(div_path),
+            "division_metadata_seed": c50_meta.get("seed"),
+        })
+        mig_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(operator.net.state_dict(), mig_path)
+        mig_meta_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        training_records[group] = metadata
+    block_tasks = [
+        (config, variant, block, weights_dir, c50_weights_dir, ediv_ab, ediv_c)
+        for variant in ("c50", "c53")
+        for block in (1, 2)
+    ]
+    raw_blocks: dict[str, Any] = {}
+    with ProcessPoolExecutor(max_workers=4) as executor:
+        for variant, block, evaluated in executor.map(_evaluate_block_task, block_tasks):
+            raw_blocks[f"{variant}_block{block}"] = evaluated
+    baseline_path = Path("runs/run_m2_probe_v2/20261128_000000/probe_v2.json")
+    if baseline_path.is_file():
+        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+        for block in (1, 2):
+            current_rows = raw_blocks[f"c50_block{block}"]["inner"]["rows"]
+            baseline_rows = baseline["blocks"][f"c50_block{block}"]["inner"]["rows"]
+            if current_rows != baseline_rows:
+                raise RuntimeError(f"c50 regression mismatch in block {block}")
+    r1: dict[str, Any] = {group: {} for group in ("B2", "C2")}
+    for group in ("B2", "C2"):
+        for variant in ("c50", "c53"):
+            first = _r1_block_data(raw_blocks[f"{variant}_block1"], group, variant, 1)
+            second = _r1_block_data(raw_blocks[f"{variant}_block2"], group, variant, 2)
+            r1[group][variant] = r1_decide(first, second, float(context["thr"]["thr_cov90"]))
+    r1["summary_C2"] = {variant: r1["C2"][variant]["decision"] for variant in ("c50", "c53")}
+    all_rows = [row for evaluated in raw_blocks.values() for row in evaluated["inner"]["rows"]]
+    previews: dict[str, Any] = {}
+    for group in ("B2", "C2"):
+        for variant in ("c50", "c53"):
+            selected = [
+                row for row in all_rows
+                if str(row.get("generator", "")).startswith(f"M2_{group}_{variant}_")
+            ]
+            preview = dev_gate_preview(
+                selected,
+                sorted({str(row["generator"]) for row in selected}),
+                "L0",
+                context["thr"]["g2_thr"],
+                float(context["thr"]["thr_cov90"]),
+            )
+            previews[f"{group}_{variant}"] = preview
+    c53_c2_fields = {}
+    c53_c2_preview = previews.get("C2_c53", {})
+    generator_values = c53_c2_preview.get("generators", {})
+    for field, metric in (("envelope_oob_macro", "G2_oob"), ("overlap_lt_p01_real_macro", "G2_overlap")):
+        values = [
+            details[metric]["mean"]
+            for details in generator_values.values()
+            if isinstance(details.get(metric, {}).get("mean"), (float, int))
+        ]
+        c53_c2_fields[field] = float(np.mean(values)) if values else float("nan")
+    gate_stop = g2_stop(c53_c2_fields, context["thr"]["g2_thr"])
+    absolute_comparison: dict[str, Any] = {group: {} for group in ("B2", "C2")}
+    metric_names = (
+        "p3_local_macro", "p3_full_macro", "width_90_um_macro", "coverage_90_macro",
+        "envelope_oob_macro", "overlap_lt_p01_real_macro",
+    )
+    for group in ("B2", "C2"):
+        for label in ("R", "L0", "L2", "c50", "c53"):
+            selected: list[dict[str, Any]] = []
+            for block in (1, 2):
+                block_name = "c50" if label in {"R", "L0", "L2", "c50"} else "c53"
+                rows = raw_blocks[f"{block_name}_block{block}"]["inner"]["rows"]
+                if label in {"R", "L0", "L2"}:
+                    selected.extend(row for row in rows if row.get("generator") == label)
+                else:
+                    selected.extend(
+                        row for row in rows
+                        if row.get("generator") == f"M2_{group}_{label}_b{block}"
+                    )
+            absolute_comparison[group][label] = {
+                "n": len(selected),
+                "mean": {
+                    metric: _finite_mean([float(row[metric]) for row in selected])
+                    for metric in metric_names
+                },
+                "by_embryo": {
+                    embryo: {
+                        metric: _finite_mean([float(row[metric]) for row in selected if str(row["embryo"]) == embryo])
+                        for metric in metric_names
+                    }
+                    for embryo in sorted({str(row["embryo"]) for row in selected})
+                },
+            }
+    c50_v0_baseline: dict[str, float] = {}
+    for group in ("B2", "C2"):
+        mig_path = Path(context["c50"][group]["migration"])
+        operator = _load_migration_operator(
+            group, 128, mig_path,
+            np.asarray(context["c50"][group]["migration_metadata"]["sigma_z"], dtype=np.float64),
+        )
+        assert operator.net is not None
+        c50_v0_baseline[group] = _migration_v0_loss(operator.net, v0, group, train=train)
+    diagnostics: dict[str, Any] = {}
+    diag_dir = output_dir / "diag"
+    for variant in ("c50", "c53"):
+        for group in ("B2", "C2"):
+            div_path, mig_path = _weight_paths(weights_dir, group, variant, c50_weights_dir)
+            hashes = {"division": sha256_file(div_path), "migration": sha256_file(mig_path)}
+            item = f"{variant}_{group}_single_step"
+            diagnostics[item] = run_diagnostic_item(
+                diag_dir / f"{item}.json",
+                _single_step_task,
+                (config, weights_dir, c50_weights_dir, variant, group),
+                commit=context["commit"],
+                weights_sha256=hashes,
+                params={"variant": variant, "group": group, "n_samples": 400 if group == "B2" else 100, "n_z": 64, "max_t_min": 200.16},
+            )
+    ablation_specs = [
+        ("c50", "all_mean"),
+        ("c53", "all_mean"),
+        ("c53", "migration_mean"),
+        ("c53", "no_delta_g2_5"),
+    ]
+    for variant, sampling_mode in ablation_specs:
+        for group in ("B2", "C2"):
+            div_path, mig_path = _weight_paths(weights_dir, group, variant, c50_weights_dir)
+            item = f"{variant}_{group}_{sampling_mode}"
+            diagnostics[item] = run_diagnostic_item(
+                diag_dir / f"{item}.json",
+                _ablation_task,
+                (config, variant, group, weights_dir, c50_weights_dir, ediv_ab, ediv_c, sampling_mode),
+                commit=context["commit"],
+                weights_sha256={"division": sha256_file(div_path), "migration": sha256_file(mig_path)},
+                params={"variant": variant, "group": group, "sampling_mode": sampling_mode},
+            )
+    for group in ("B2", "C2"):
+        div_path, mig_path = _weight_paths(weights_dir, group, "c53", c50_weights_dir)
+        item = f"c53_{group}_deviation_field"
+        diagnostics[item] = run_diagnostic_item(
+            diag_dir / f"{item}.json",
+            _deviation_field_task,
+            (config, weights_dir, c50_weights_dir, group, ediv_ab, ediv_c, 32),
+            commit=context["commit"],
+            weights_sha256={"division": sha256_file(div_path), "migration": sha256_file(mig_path)},
+            params={"variant": "c53", "group": group, "n_samples": 32, "max_t_min": 200.16},
+        )
+    summary = {
+        "commit": context["commit"],
+        "blocks": raw_blocks,
+        "r1": r1,
+        "absolute_comparison": absolute_comparison,
+        "training": training_records,
+        "dev_gate_preview": previews,
+        "g2_stop": gate_stop,
+        "c50_v0_baseline": c50_v0_baseline,
+        "diagnostics": diagnostics,
+        "C1": "unchanged; G1/G2 not judged",
+        "precheck": {"path": str(precheck_file.resolve()), "sha256": context["precheck_sha256"]},
+        "thr_file": {"path": str(thr_file.resolve()), "sha256": context["thr_sha256"], "commit": context["thr"].get("commit")},
+        "folds": [0],
+    }
+    (output_dir / "d_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return {
+        **summary,
+    }
 
 
 def run_probe_v2(
@@ -931,14 +1742,32 @@ def run_probe_v2(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--driver", choices=("probe_v2", "d"), default="probe_v2")
     parser.add_argument("--config", default=None)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--thr-cov90", type=float, required=True)
+    parser.add_argument("--thr-cov90", type=float, default=None)
     parser.add_argument("--weights-dir", type=Path, default=Path("runs/run_m2_probe_v2/weights"))
+    parser.add_argument("--c50-weights-dir", type=Path, default=Path("runs/run_m2_probe_v2/weights"))
+    parser.add_argument("--thr-file", type=Path, default=Path("runs/run_m2_cov90_threshold/20261129_151902/cov90_threshold.json"))
+    parser.add_argument("--precheck-file", type=Path, default=Path("runs/run_m2_ou_sigma_aug/20261129_220000/ou_sigma_aug.json"))
     parser.add_argument("--ediv-ab", type=int, default=150)
     parser.add_argument("--ediv-c", type=int, default=60)
     args = parser.parse_args()
-    run_probe_v2(args.config, args.output_dir, args.thr_cov90, args.weights_dir, args.ediv_ab, args.ediv_c)
+    if args.driver == "d":
+        run_d(
+            args.config,
+            args.output_dir,
+            args.weights_dir,
+            args.c50_weights_dir,
+            args.thr_file,
+            args.precheck_file,
+            args.ediv_ab,
+            args.ediv_c,
+        )
+    else:
+        if args.thr_cov90 is None:
+            parser.error("--thr-cov90 is required for --driver probe_v2")
+        run_probe_v2(args.config, args.output_dir, args.thr_cov90, args.weights_dir, args.ediv_ab, args.ediv_c)
 
 
 if __name__ == "__main__":

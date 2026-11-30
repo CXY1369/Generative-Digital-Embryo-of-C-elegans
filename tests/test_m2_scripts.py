@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import importlib.util
+import dataclasses
 import json
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
-from embryo4d.models.features import CellAttrs, FrameState, encode_frame
+from embryo4d.models.features import CellAttrs, DivisionSamples, FrameState, MigrationSamples, TrainingSet, encode_frame
 from embryo4d.models.migration import MigrationOperator
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -321,3 +323,250 @@ def test_m2_scripts_p4_contraction_label(
     assert module._contraction_label(
         decision, p1_c50, p1_c51, p3_c50, p3_c51, np.asarray(ratio), np.asarray(residual)
     ) is expected
+
+
+def test_m2_scripts_O19_variant_and_c53_weight_routing() -> None:
+    module = _load("run_m2_probe_v2")
+    assert module.variant_config("c50") == {"c": 50, "multistep": False, "migration_target": "clean", "migration_input": "position", "base_c": 50, "sigma_aug_mig_um": 0.5}
+    assert module.variant_config("c51")["c"] == 51
+    assert module.variant_config("c53")["migration_input"] == "anchor_deviation"
+    with pytest.raises(ValueError, match="unknown variant"):
+        module.variant_config("bad")
+    data = SimpleNamespace(embryos=("Sample05", "Sample06"))
+    specs = module._block_specs(data, "c53", 1, Path("/tmp/D"), 200, 60, Path("/tmp/C50"))
+    m2 = next(spec for spec in specs if spec.name.startswith("M2_B2_c53"))
+    ctl = next(spec for spec in specs if spec.name.startswith("CTL_B2mig_c53"))
+    assert m2.kwargs["c"] == 53 and m2.kwargs["base_c"] == 50
+    assert m2.kwargs["migration_input"] == "anchor_deviation"
+    assert m2.kwargs["division_weights"] == "/tmp/C50/div_B2_c50.pt"
+    assert m2.kwargs["migration_weights"] == "/tmp/D/mig_B2_c53.pt"
+    assert ctl.kwargs["migration_weights"] == m2.kwargs["migration_weights"]
+    diagnostic = module._diagnostic_specs(data, "c53", "B2", Path("/tmp/D"), 200, 60, "all_mean", Path("/tmp/C50"))
+    assert [spec.name for spec in diagnostic] == ["M2_B2_c53_all_mean"]
+    persistence = module._persistence_generator(data, Path("/tmp/D"), "c53", "B2", 200, 60, Path("/tmp/C50"))
+    assert persistence.c == 53 and persistence.migration_input == "anchor_deviation"
+    assert persistence.division_weights == "/tmp/C50/div_B2_c50.pt"
+    assert persistence.migration_weights == "/tmp/D/mig_B2_c53.pt"
+
+
+def test_m2_scripts_O20_gate_preview_and_g2_stop_boundaries() -> None:
+    module = _load("run_m2_probe_v2")
+    rows = []
+    for block in (1, 2):
+        for embryo in ("E1", "E2", "E3"):
+            rows.append({
+                "generator": "M2_C2_c53_b%d" % block,
+                "embryo": embryo,
+                "seed_block": block,
+                "p3_local_macro": 1.0,
+                "envelope_oob_macro": 2.0,
+                "overlap_lt_p01_real_macro": 3.0,
+                "p3_full_macro": 4.0,
+                "coverage_90_macro": 0.8,
+            })
+    preview = module.dev_gate_preview(rows, ["M2_C2_c53_b1", "M2_C2_c53_b2"], "L0", {"envelope_oob_macro": 2.0, "overlap_lt_p01_real_macro": 3.0}, 0.8)
+    assert preview["generators"]["M2_C2_c53_b1"]["G2_oob"]["mean"] == 2.0
+    assert module.g2_stop({"envelope_oob_macro": 2.0, "overlap_lt_p01_real_macro": 3.0}, {"envelope_oob_macro": 2.0, "overlap_lt_p01_real_macro": 3.0})["stop"] is False
+    stop = module.g2_stop({"envelope_oob_macro": 2.0 + 1e-9, "overlap_lt_p01_real_macro": 3.0}, {"envelope_oob_macro": 2.0, "overlap_lt_p01_real_macro": 3.0})
+    assert stop["stop"] is True and "envelope_oob_macro" in stop["reasons"][0]
+    assert module.g2_stop({"envelope_oob_macro": np.nan, "overlap_lt_p01_real_macro": 3.0}, {"envelope_oob_macro": 2.0, "overlap_lt_p01_real_macro": 3.0})["stop"] is True
+
+
+def test_m2_scripts_O21_diagnostic_resume_and_timeout(tmp_path) -> None:
+    module = _load("run_m2_probe_v2")
+    calls = []
+
+    def fast(value):
+        calls.append(value)
+        return {"n": value}
+
+    path = tmp_path / "diag.json"
+    first = module.run_diagnostic_item(path, fast, (3,), commit="abc", weights_sha256={"w": "1"}, params={"x": 1}, timeout_s=2)
+    assert first["result"] == {"n": 3}
+    calls.clear()
+    module.run_diagnostic_item(path, fast, (3,), commit="abc", weights_sha256={"w": "1"}, params={"x": 1}, timeout_s=2)
+    assert calls == []
+
+    def slow(value):
+        time.sleep(value)
+        return {"n": value}
+
+    with pytest.raises(TimeoutError, match="timed out"):
+        module.run_diagnostic_item(tmp_path / "slow.json", slow, (2,), commit="abc", weights_sha256={}, params={}, timeout_s=0.05)
+    assert (tmp_path / "slow.timed_out.json").is_file()
+
+
+def _field_state(frame: int, t_min: float, keys: tuple[str, ...], positions: list[list[float]]) -> FrameState:
+    n = len(keys)
+    attrs = CellAttrs(keys, np.zeros(n, dtype=np.int64), np.zeros(n), np.ones(n, dtype=bool))
+    return FrameState("e0", frame, t_min, attrs, np.asarray(positions, dtype=np.float64))
+
+
+def test_m2_scripts_O22_deviation_field_boundaries_and_pair_counts() -> None:
+    module = _load("run_m2_probe_v2")
+    keys = ("AB", "P1", "EMS")
+    states = [
+        _field_state(0, 10.0, keys, [[1, 0, 0], [2, 0, 0], [3, 0, 0]]),
+        _field_state(1, 11.0, ("AB.a", "AB.p", "P1", "EMS"), [[1, 0, 0], [3, 0, 0], [2, 0, 0], [3, 0, 0]]),
+        _field_state(10, 20.0, keys, [[2, 0, 0], [4, 0, 0], [6, 0, 0]]),
+        _field_state(20, 50.0, keys, [[3, 0, 0], [6, 0, 0], [9, 0, 0]]),
+        _field_state(30, 100.0, keys, [[4, 0, 0], [8, 0, 0], [12, 0, 0]]),
+        _field_state(40, 150.0, keys, [[5, 0, 0], [10, 0, 0], [15, 0, 0]]),
+        _field_state(50, 200.0, keys, [[6, 0, 0], [12, 0, 0], [18, 0, 0]]),
+    ]
+    anchors = {(state.embryo, state.frame): np.zeros_like(state.pos) for state in states}
+    result = module.deviation_field_diagnostics(
+        states,
+        anchors,
+        events=[{"embryo": "e0", "mother": "AB", "daughter_1": "AB.a", "daughter_2": "AB.p", "t_div_min": 10.5}],
+    )
+    assert result["nearest_neighbor"]["10-40"]["pairs"][0] > 0
+    assert result["mother_to_child"]["pairs"] == 2
+    assert result["mother_to_child"]["value"][0] == pytest.approx(2.0)
+    persistence_x = np.asarray([1, 2, 3, 2, 4, 6, 3, 6, 9, 4, 8, 12, 5, 10, 15], dtype=np.float64)
+    persistence_y = np.asarray([2, 4, 6, 3, 6, 9, 4, 8, 12, 5, 10, 15, 6, 12, 18], dtype=np.float64)
+    assert result["persistence"]["10"]["value"][0] == pytest.approx(float(np.sum(persistence_x * persistence_y) / np.sum(persistence_x * persistence_x)))
+    one = _field_state(0, 40.0, ("AB",), [[1, 0, 0]])
+    empty = module.deviation_field_diagnostics([one], {("e0", 0): np.zeros((1, 3))})
+    assert np.isnan(empty["nearest_neighbor"]["10-40"]["value"][0])
+    assert empty["nearest_neighbor"]["10-40"]["pairs"][0] == 0
+
+
+def test_m2_scripts_O23_migration_v0_loss_uses_train_scales() -> None:
+    module = _load("run_m2_probe_v2")
+    attrs = CellAttrs(("AB", "P1"), np.zeros(2, dtype=np.int64), np.zeros(2), np.ones(2, dtype=bool))
+    frames = tuple(FrameState("e0", i, float(i + 1), attrs, np.zeros((2, 3))) for i in range(2))
+    migration = MigrationSamples(np.asarray([0, 1]), np.asarray([0, 1]), np.asarray([[1.0, 2.0, 3.0], [2.0, 1.0, 0.0]]))
+    empty_div = DivisionSamples(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty((0, 3)), np.empty((0, 3)))
+    v0 = TrainingSet("B2", "centered", ("e0",), frames, migration, empty_div, np.asarray([9.0, 9.0, 9.0]), np.asarray([9.0, 9.0, 9.0]))
+    train = dataclasses.replace(v0, envelope_axes=np.asarray([2.0, 3.0, 4.0]), sigma_z=np.asarray([0.1, 0.2, 0.3]))
+
+    class ZeroNet(torch.nn.Module):
+        def forward(self, tf, extra):
+            return torch.zeros((tf.x_rel.shape[0], 3), dtype=torch.float32)
+
+    net = ZeroNet()
+    got = module._migration_v0_loss(net, v0, "B2", train=train)
+    evaluation = dataclasses.replace(v0, envelope_axes=train.envelope_axes.copy(), sigma_z=train.sigma_z.copy())
+    _, _, moving_rows, delta, _, z = module.make_migration_batch(
+        evaluation, np.arange(len(evaluation.migration.frame_idx)), "B2", 0.0, np.random.default_rng(0)
+    )
+    expected = float(((torch.zeros_like(delta) - (delta - z)) ** 2).mean())
+    assert got == pytest.approx(expected)
+    assert got != pytest.approx(module._migration_v0_loss(net, v0, "B2"))
+
+
+def _d_validation_fixture(module, tmp_path):
+    c50 = tmp_path / "c50"
+    for group in ("B2", "C2"):
+        div_path, mig_path = module._weight_paths(c50, group, "c50")
+        div_path.parent.mkdir(parents=True, exist_ok=True)
+        div_path.write_bytes(b"division")
+        mig_path.write_bytes(b"migration")
+        div_path.with_suffix(".json").write_text("{}\n")
+        seed = 20261130 + 10000 * module.GROUPS[group].generator_idx + 50
+        mig_path.with_suffix(".json").write_text(json.dumps({"seed": seed, "sigma_z": [1, 1, 1]}) + "\n")
+    precheck = tmp_path / "precheck.json"
+    precheck.write_text(json.dumps({"commit": "b2ced78", "constants": {"model": "deviation", "noise": "iid", "beta_set": "window", "beta": module.D2_BETA.tolist(), "noise_std": module.D2_NOISE_STD.tolist()}, "d_decision": {"stop": False}}) + "\n")
+    threshold = tmp_path / "threshold.json"
+    threshold.write_text(json.dumps({"commit": "03e5307", "thr_cov90": 0.7, "g2_thr": {"envelope_oob_macro": 1.0, "overlap_lt_p01_real_macro": 2.0}}) + "\n")
+    data = SimpleNamespace(embryos=("Sample05", "Sample06", "Sample07", "Sample08", "Sample18", "Sample20"))
+    return c50, precheck, threshold, data
+
+
+def test_m2_scripts_O24_d_startup_checks(tmp_path, monkeypatch) -> None:
+    module = _load("run_m2_probe_v2")
+    c50, precheck, threshold, data = _d_validation_fixture(module, tmp_path)
+    monkeypatch.setattr(module, "_git_is_ancestor", lambda commit, repo: True)
+    monkeypatch.setattr(module, "sha256_file", lambda path: module.EXPECTED_THR_SHA256 if Path(path) == threshold else "weight-sha")
+    assert module._validate_d_inputs(None, data, c50, threshold, precheck)["thr_sha256"] == module.EXPECTED_THR_SHA256
+
+    precheck_data = json.loads(precheck.read_text())
+    precheck_data["d_decision"]["stop"] = True
+    precheck.write_text(json.dumps(precheck_data))
+    with pytest.raises(RuntimeError, match="d_decision.stop"):
+        module._validate_d_inputs(None, data, c50, threshold, precheck)
+    precheck_data["d_decision"]["stop"] = False
+    precheck_data["constants"]["model"] = "position"
+    precheck.write_text(json.dumps(precheck_data))
+    with pytest.raises(ValueError, match="deviation/iid/window"):
+        module._validate_d_inputs(None, data, c50, threshold, precheck)
+    precheck_data["constants"]["model"] = "deviation"
+    precheck_data["constants"]["beta"][0] += 1e-6
+    precheck.write_text(json.dumps(precheck_data))
+    with pytest.raises(ValueError, match="beta mismatch"):
+        module._validate_d_inputs(None, data, c50, threshold, precheck)
+    precheck_data["constants"]["beta"] = module.D2_BETA.tolist()
+    precheck.write_text(json.dumps(precheck_data))
+    monkeypatch.setattr(module, "_git_is_ancestor", lambda commit, repo: False if str(commit) == "b2ced78" else True)
+    with pytest.raises(ValueError, match="precheck commit"):
+        module._validate_d_inputs(None, data, c50, threshold, precheck)
+    monkeypatch.setattr(module, "_git_is_ancestor", lambda commit, repo: True)
+    threshold_data = json.loads(threshold.read_text())
+    del threshold_data["g2_thr"]["overlap_lt_p01_real_macro"]
+    threshold.write_text(json.dumps(threshold_data))
+    with pytest.raises(ValueError, match="missing or non-finite"):
+        module._validate_d_inputs(None, data, c50, threshold, precheck)
+    threshold_data["g2_thr"]["overlap_lt_p01_real_macro"] = float("nan")
+    threshold.write_text(json.dumps(threshold_data))
+    with pytest.raises(ValueError, match="missing or non-finite"):
+        module._validate_d_inputs(None, data, c50, threshold, precheck)
+    threshold_data["g2_thr"]["overlap_lt_p01_real_macro"] = 2.0
+    threshold_data["commit"] = "0000000"
+    threshold.write_text(json.dumps(threshold_data))
+    with pytest.raises(ValueError, match="generated commit"):
+        module._validate_d_inputs(None, data, c50, threshold, precheck)
+    threshold_data["commit"] = "03e5307"
+    threshold.write_text(json.dumps(threshold_data))
+    mig_path = module._weight_paths(c50, "B2", "c50")[1]
+    mig_path.with_suffix(".json").write_text(json.dumps({"seed": 1, "sigma_z": [1, 1, 1]}))
+    with pytest.raises(ValueError, match="c50 migration seed"):
+        module._validate_d_inputs(None, data, c50, threshold, precheck)
+    assert module._window_has_unsupervised(
+        SimpleNamespace(frames=[FrameState("e0", 0, 200.0, CellAttrs(("AB",), np.zeros(1, dtype=np.int64), np.zeros(1), np.ones(1, dtype=bool)), np.zeros((1, 3)))], migration=MigrationSamples(np.asarray([0]), np.asarray([0]), np.zeros((1, 3)))),
+        SimpleNamespace(supervised=np.asarray([False])),
+    )
+
+
+def test_m2_scripts_O25_and_P5_single_step_filters_rows_and_targets_cell(monkeypatch, tmp_path) -> None:
+    module = _load("run_m2_probe_v2")
+    attrs = CellAttrs(("AB", "P1", "EMS"), np.zeros(3, dtype=np.int64), np.zeros(3), np.ones(3, dtype=bool))
+    frames = tuple(FrameState("v0", i, 200.0 if i < 2 else 201.0, attrs, np.arange(9, dtype=np.float64).reshape(3, 3)) for i in range(3))
+    migration = MigrationSamples(np.asarray([0, 1, 2]), np.asarray([0, 1, 2]), np.zeros((3, 3)))
+    empty_div = DivisionSamples(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty((0, 3)), np.empty((0, 3)))
+    v0 = TrainingSet("B2", "centered", ("v0",), frames, migration, empty_div, np.ones(3), np.ones(3))
+    data = SimpleNamespace(
+        embryos=("train", "v0"), traj_df=None, cells_df=None, events_df=None,
+        envelopes_by_embryo={"train": np.ones(3), "v0": np.ones(3)},
+        seeds={"b1_anonymization_base": 1},
+    )
+    weights = tmp_path / "weights"
+    mig_path = weights / "mig_B2_c53.pt"
+    mig_path.parent.mkdir()
+    mig_path.write_bytes(b"x")
+    mig_path.with_suffix(".json").write_text(json.dumps({"sigma_z": [1, 1, 1]}))
+    seen = []
+
+    class StubOperator:
+        group = "B2"
+        deviation_input = True
+
+    monkeypatch.setattr(module, "_inner_train_v0_embryos", lambda data: (["train"], ["v0"]))
+    monkeypatch.setattr(module, "build_unit_train_tables", lambda *args, **kwargs: (SimpleNamespace(), None))
+    monkeypatch.setattr(module, "build_training_set", lambda tables, envelopes: v0)
+    monkeypatch.setattr(module, "CausalAnchor", SimpleNamespace(fit=lambda tables: object()))
+    monkeypatch.setattr(module, "centered_anchor", lambda source, state: (np.zeros_like(state.pos), np.ones(len(state.attrs.keys), dtype=bool)))
+    deviation = SimpleNamespace(
+        delta_d=np.asarray([[9, 0, 0], [2, 0, 0], [7, 0, 0]], dtype=np.float64),
+        supervised=np.asarray([False, True, True]),
+        sigma_z=np.ones(3),
+    )
+    monkeypatch.setattr(module, "build_deviation_set", lambda train, sources: deviation)
+    monkeypatch.setattr(module, "_load_migration_operator", lambda *args, **kwargs: StubOperator())
+    def sample_many(operator, feats, moving_idx, seed, n_z, anchor_cen=None):
+        seen.append((moving_idx.tolist(), float(feats.x_rel[0, 0])))
+        return np.zeros((n_z, len(moving_idx), 3), dtype=np.float64)
+    monkeypatch.setattr(module, "_sample_many_z", sample_many)
+    result = module._single_step_diagnostics(data, weights, "c53", "B2", n_samples=8, n_z=2)
+    assert result["n_samples"] == 1
+    assert all(indices == [1] for indices, _ in seen)
