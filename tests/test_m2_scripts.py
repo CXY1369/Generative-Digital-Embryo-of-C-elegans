@@ -570,3 +570,35 @@ def test_m2_scripts_O25_and_P5_single_step_filters_rows_and_targets_cell(monkeyp
     result = module._single_step_diagnostics(data, weights, "c53", "B2", n_samples=8, n_z=2)
     assert result["n_samples"] == 1
     assert all(indices == [1] for indices, _ in seen)
+
+
+def test_m2_scripts_O26_c50_regression_diff_json_roundtrip() -> None:
+    module = _load("run_m2_probe_v2")
+    current = [
+        {"embryo": "E0", "p1_delta_vs_R_by_stage": {10: 0.1, 20: 0.2}, "elapsed_seconds": 1.0},
+        {"embryo": "E1", "p1_delta_vs_R_by_stage": {10: 0.3, 20: 0.4}},
+    ]
+    baseline = json.loads(json.dumps(current, sort_keys=True))
+    assert module.c50_regression_diff(current, baseline)["diffs"] == []
+
+    changed = json.loads(json.dumps(current, sort_keys=True))
+    changed[0]["p1_delta_vs_R_by_stage"]["10"] = 0.1000001
+    changed_result = module.c50_regression_diff(changed, baseline)
+    assert len(changed_result["diffs"]) == 1
+    assert "p1_delta_vs_R_by_stage" in changed_result["diffs"][0][0]
+    assert "10" in changed_result["diffs"][0][0]
+
+    added = json.loads(json.dumps(current, sort_keys=True))
+    added[0]["new_metric"] = 3
+    added_result = module.c50_regression_diff(added, baseline)
+    assert added_result["diffs"] == []
+    assert "rows[0].new_metric" in added_result["new_fields"]
+
+    removed = json.loads(json.dumps(current, sort_keys=True))
+    removed[0].pop("embryo")
+    removed_result = module.c50_regression_diff(removed, current)
+    assert len(removed_result["diffs"]) == 1
+    assert removed_result["diffs"][0][0] == "rows[0].embryo"
+
+    shorter = current[:1]
+    assert module.c50_regression_diff(shorter, baseline)["diffs"][0][0] == "rows.length"

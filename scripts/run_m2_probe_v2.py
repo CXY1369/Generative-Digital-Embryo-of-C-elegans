@@ -137,6 +137,43 @@ def _rows_to_block(rows: pd.DataFrame, group: str, control: str, seed_block: int
     return result
 
 
+def c50_regression_diff(
+    current_rows: list[dict[str, Any]],
+    baseline_rows: list[dict[str, Any]],
+    ignore_keys: frozenset[str] = frozenset({"elapsed_seconds", "train_seconds"}),
+) -> dict[str, Any]:
+    """Compare c50 rows after the same JSON round trip as the registered run."""
+    current = json.loads(json.dumps(current_rows, sort_keys=True))
+    baseline = json.loads(json.dumps(baseline_rows, sort_keys=True))
+    diffs: list[tuple[str, Any, Any]] = []
+    new_fields: list[str] = []
+
+    def walk(left: Any, right: Any, path: str) -> None:
+        if isinstance(left, dict) and isinstance(right, dict):
+            for key in sorted(set(left) | set(right)):
+                if str(key) in ignore_keys:
+                    continue
+                child = f"{path}.{key}" if path else str(key)
+                if key not in right:
+                    new_fields.append(child)
+                elif key not in left:
+                    diffs.append((child, None, right[key]))
+                else:
+                    walk(left[key], right[key], child)
+            return
+        if isinstance(left, list) and isinstance(right, list):
+            if len(left) != len(right):
+                diffs.append((f"{path}.length", len(left), len(right)))
+            for index, (left_item, right_item) in enumerate(zip(left, right, strict=False)):
+                walk(left_item, right_item, f"{path}[{index}]")
+            return
+        if left != right:
+            diffs.append((path, left, right))
+
+    walk(current, baseline, "rows")
+    return {"diffs": diffs, "new_fields": new_fields}
+
+
 def _r1_block_data(evaluated: dict[str, Any], group: str, variant: str, block: int) -> dict[str, Any]:
     rows = pd.DataFrame(evaluated["inner"]["rows"])
     return _rows_to_block(
@@ -1457,14 +1494,46 @@ def run_d(
     with ProcessPoolExecutor(max_workers=4) as executor:
         for variant, block, evaluated in executor.map(_evaluate_block_task, block_tasks):
             raw_blocks[f"{variant}_block{block}"] = evaluated
+    raw_blocks_path = output_dir / "blocks_raw.json"
+    raw_blocks_path.write_text(json.dumps(raw_blocks, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     baseline_path = Path("runs/run_m2_probe_v2/20261128_000000/probe_v2.json")
+    c50_regression: dict[str, Any] = {}
+    c50_failures: dict[str, Any] = {}
     if baseline_path.is_file():
         baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
         for block in (1, 2):
             current_rows = raw_blocks[f"c50_block{block}"]["inner"]["rows"]
             baseline_rows = baseline["blocks"][f"c50_block{block}"]["inner"]["rows"]
-            if current_rows != baseline_rows:
-                raise RuntimeError(f"c50 regression mismatch in block {block}")
+            result = c50_regression_diff(current_rows, baseline_rows)
+            c50_regression[f"c50_block{block}"] = {
+                "diff_count": len(result["diffs"]),
+                "diffs": result["diffs"][:20],
+                "new_fields": result["new_fields"],
+            }
+            if result["diffs"]:
+                c50_failures[f"c50_block{block}"] = result["diffs"]
+    if c50_failures:
+        first_block = sorted(c50_failures)[0]
+        first_diff = c50_failures[first_block][0]
+        (output_dir / "c50_regression_failed.json").write_text(
+            json.dumps({"commit": context["commit"], "blocks": c50_failures}, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        (output_dir / "d_summary.json").write_text(
+            json.dumps(
+                {
+                    "commit": context["commit"],
+                    "blocks_raw": str(raw_blocks_path.resolve()),
+                    "c50_regression": c50_regression,
+                    "stopped": f"c50 regression mismatch in {first_block} at {first_diff[0]}",
+                    "folds": [0],
+                },
+                indent=2,
+                sort_keys=True,
+            ) + "\n",
+            encoding="utf-8",
+        )
+        raise RuntimeError(f"c50 regression mismatch in {first_block} at {first_diff[0]}")
     r1: dict[str, Any] = {group: {} for group in ("B2", "C2")}
     for group in ("B2", "C2"):
         for variant in ("c50", "c53"):
@@ -1587,6 +1656,8 @@ def run_d(
     summary = {
         "commit": context["commit"],
         "blocks": raw_blocks,
+        "blocks_raw": str(raw_blocks_path.resolve()),
+        "c50_regression": c50_regression,
         "r1": r1,
         "absolute_comparison": absolute_comparison,
         "training": training_records,
