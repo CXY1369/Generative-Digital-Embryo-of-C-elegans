@@ -19,8 +19,9 @@ from embryo4d.models.features import (
     encode_frame,
     torch_frame_features,
 )
+from embryo4d.models.anchor import DeviationSet
 from embryo4d.baselines.base import TrainTables
-from embryo4d.models.migration import MigrationOperator, make_migration_batch
+from embryo4d.models.migration import MigrationNet, MigrationOperator, make_migration_batch
 from embryo4d.models.networks import collate_frames
 
 
@@ -150,9 +151,9 @@ def test_m2_migration_04_fit_is_deterministic_and_checks_is_moving() -> None:
 
 
 def _sixteen_cell_state(group: str) -> FrameState:
-    if group == "C2":
+    if group in {"B2", "C2"}:
         keys = (
-            "AB", "P1", "EMS", "P2", "MS", "C", "D", "P3",
+        "AB", "P1", "EMS", "P2", "MS", "C", "D", "P3",
             "P4", "E", "ABa", "ABp", "ABaa", "ABap", "ABpa", "ABpp",
         )
     else:
@@ -204,7 +205,7 @@ def _fit_training_set(group: str, kind: str, n_frames: int = 400) -> TrainingSet
                 deltas.append(step_values[frame, cell])
     delta = np.asarray(deltas, dtype=np.float64)
     return TrainingSet(
-        "B2" if group == "C2" else "B1",
+        "B2" if group in {"B2", "C2"} else "B1",
         "centered",
         ("syn",),
         tuple(frames),
@@ -516,3 +517,53 @@ def test_m2_migration_12_late_unconfirmed_daughters_do_not_leak_true_positions()
     operator.sigma_z = np.ones(3, dtype=np.float64)
     _, generated = operator._rollout_window(train, tables, ("syn", 0), SafeDivision(), torch.Generator().manual_seed(3))
     assert all(np.all(np.abs(state.pos) < 10.0) for state in generated)
+
+
+def _deviation_for(train: TrainingSet, supervised: np.ndarray | None = None) -> DeviationSet:
+    mask = np.ones(len(train.migration.delta), dtype=bool) if supervised is None else np.asarray(supervised, dtype=bool)
+    delta = train.migration.delta + np.asarray([0.3, -0.2, 0.1], dtype=np.float64)
+    return DeviationSet(
+        tuple(np.zeros_like(state.pos) for state in train.frames),
+        delta,
+        mask,
+        delta[mask].std(axis=0, ddof=0),
+        {"10-40": 0, "50-90": int(np.count_nonzero(~mask)), "100-140": 0, "150-200": 0, "other": 0},
+    )
+
+
+def test_m2_migration_D4_deviation_batch_filters_targets_and_preserves_rng() -> None:
+    train = _train("C2")
+    mask = np.ones(len(train.migration.delta), dtype=bool)
+    mask[3] = False
+    deviation = _deviation_for(train, mask)
+    seed = 20261129
+    ordinary_rng = np.random.default_rng(seed)
+    deviation_rng = np.random.default_rng(seed)
+    batch = np.asarray([1, 0, 4], dtype=np.int64)
+    ordinary = make_migration_batch(train, batch, "C2", 2.0, ordinary_rng)
+    got = make_migration_batch(train, batch, "C2", 2.0, deviation_rng, deviation=deviation)
+    assert ordinary_rng.bit_generator.state == deviation_rng.bit_generator.state
+    assert got[1].shape[1] == 8
+    assert got[2].numel() == 23
+    with pytest.raises(ValueError, match="target_mode"):
+        make_migration_batch(train, batch, "C2", 0.0, np.random.default_rng(1), target_mode="noisy_current", deviation=deviation)
+
+
+def test_m2_migration_D5_deviation_dimensions() -> None:
+    assert MigrationNet("B2", deviation_input=True).extra_dim == 7
+    assert MigrationNet("C2", deviation_input=True).extra_dim == 8
+    assert MigrationNet("B2").backbone.encoder.in_dim == MigrationNet("B2", deviation_input=True).backbone.encoder.in_dim
+
+
+def test_m2_migration_D6_deviation_sample_requires_anchor_and_uses_network() -> None:
+    train = _train("C2")
+    op = MigrationOperator("C2", hidden=8, deviation_input=True)
+    op.fit(train, 0.0, 1, seed=20261129, deviation=_deviation_for(train))
+    feats = encode_frame(train.frames[0], "C2", train.envelope_axes)
+    with pytest.raises(ValueError, match="anchor_cen"):
+        op.sample(feats, np.arange(len(feats.x_rel)), torch.Generator().manual_seed(1))
+    position = MigrationOperator("C2", hidden=8)
+    position.net = torch.nn.Identity()
+    position.sigma_z = np.ones(3)
+    with pytest.raises(ValueError, match="anchor_cen"):
+        position.sample(feats, np.arange(len(feats.x_rel)), torch.Generator().manual_seed(1), anchor_cen=np.zeros_like(feats.x_rel))

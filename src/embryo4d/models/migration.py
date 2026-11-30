@@ -12,8 +12,10 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
 from embryo4d.baselines.base import TrainTables
+from embryo4d.models.anchor import DeviationSet
 from embryo4d.models.features import (
     GROUPS,
+    POS_SCALE_UM,
     DivisionRecord,
     FrameFeatures,
     FrameState,
@@ -38,12 +40,13 @@ def _validate_target_mode(target_mode: str) -> str:
 
 
 class MigrationNet(nn.Module):
-    def __init__(self, group: str, hidden: int = HIDDEN_DIM) -> None:
+    def __init__(self, group: str, hidden: int = HIDDEN_DIM, deviation_input: bool = False) -> None:
         super().__init__()
         if group not in GROUPS:
             raise KeyError(group)
         self.group = group
-        self.extra_dim = 5 if GROUPS[group].graph else 4
+        self.deviation_input = bool(deviation_input)
+        self.extra_dim = (5 if GROUPS[group].graph else 4) + (3 if self.deviation_input else 0)
         self.backbone = Backbone(group, out_dim=3, hidden=hidden, extra_dim=self.extra_dim)
 
     def forward(self, tf: TorchFeatures, extra: torch.Tensor) -> torch.Tensor:
@@ -106,16 +109,19 @@ def make_migration_batch(
     rng: np.random.Generator,
     *,
     target_mode: str = "clean",
+    deviation: DeviationSet | None = None,
 ) -> tuple[TorchFeatures, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Construct one deterministic migration batch.
 
     A/B batches contain migration sample indices; C batches contain frame indices.
     """
     target_mode = _validate_target_mode(target_mode)
+    if deviation is not None and target_mode != "clean":
+        raise ValueError("deviation input requires target_mode='clean'")
     if train.mode != GROUPS[group].mode:
         raise ValueError(f"group {group} requires mode {GROUPS[group].mode}, got {train.mode}")
     batch = np.asarray(batch, dtype=np.int64)
-    sigma_z = train.sigma_z
+    sigma_z = train.sigma_z if deviation is None else deviation.sigma_z
     if GROUPS[group].graph:
         frames = np.sort(batch)
         moving_by_frame = _moving_cells_by_frame(train)
@@ -143,7 +149,10 @@ def make_migration_batch(
                 raise ValueError(f"C group batch contains frame without migration samples: {frame_idx}")
             tau_f = float(rng.uniform(0.0, 1.0))
             z_f = rng.normal(0.0, 1.0, size=(len(cells), 3)) * sigma_z[None, :]
-            delta_f = np.stack([train.migration.delta[rows_by_frame[int(frame_idx)][int(cell)]] for cell in cells])
+            delta_f = np.stack([
+                (train.migration.delta if deviation is None else deviation.delta_d)[rows_by_frame[int(frame_idx)][int(cell)]]
+                for cell in cells
+            ])
             if target_mode == "noisy_current":
                 delta_f = delta_f - noise[cells]
             tau_f_t = torch.full((len(state.attrs.keys),), tau_f, dtype=torch.float32)
@@ -154,8 +163,17 @@ def make_migration_batch(
             delta_full[cells] = torch.as_tensor(delta_f, dtype=torch.float32)
             is_moving[cells] = True
             extra_f, _ = _make_extra(tau_f_t, z_full, delta_full, sigma_z, is_moving)
+            if deviation is not None:
+                d = (feat.x_rel - deviation.anchor_cen[int(frame_idx)]) / POS_SCALE_UM
+                extra_f = torch.cat([extra_f, torch.as_tensor(d, dtype=torch.float32)], dim=1)
             extras.append(extra_f)
-            moving_rows.extend((offset + cells).tolist())
+            if deviation is None:
+                moving_rows.extend((offset + cells).tolist())
+            else:
+                supervised = deviation.supervised[
+                    [rows_by_frame[int(frame_idx)][int(cell)] for cell in cells]
+                ]
+                moving_rows.extend((offset + cells[supervised]).tolist())
             deltas.append(delta_f)
             taus.extend([tau_f] * len(cells))
             zs.append(z_f)
@@ -163,13 +181,25 @@ def make_migration_batch(
             offset += len(state.attrs.keys)
         tf = collate_frames(feats)
         extra = torch.cat(extras, dim=0)
+        selected = np.concatenate(
+            [deviation.supervised[
+                [rows_by_frame[int(frame_idx)][int(cell)] for cell in moving_by_frame.get(int(frame_idx), np.empty(0, dtype=np.int64))]
+            ] for frame_idx in frames]
+        ) if deviation is not None else None
+        all_delta = torch.as_tensor(np.concatenate(deltas, axis=0), dtype=torch.float32)
+        all_tau = torch.as_tensor(taus, dtype=torch.float32)
+        all_z = torch.as_tensor(np.concatenate(zs, axis=0), dtype=torch.float32)
+        if selected is not None:
+            all_delta = all_delta[selected]
+            all_tau = all_tau[selected]
+            all_z = all_z[selected]
         return (
             tf,
             extra,
             torch.as_tensor(moving_rows, dtype=torch.int64),
-            torch.as_tensor(np.concatenate(deltas, axis=0), dtype=torch.float32),
-            torch.as_tensor(taus, dtype=torch.float32),
-            torch.as_tensor(np.concatenate(zs, axis=0), dtype=torch.float32),
+            all_delta,
+            all_tau,
+            all_z,
         )
 
     ordered = np.lexsort((batch, train.migration.frame_idx[batch]))
@@ -194,11 +224,19 @@ def make_migration_batch(
     tf = collate_frames(feats, rows=rows)
     tau = torch.as_tensor(rng.uniform(0.0, 1.0, len(sample_idx)), dtype=torch.float32)
     z = torch.as_tensor(rng.normal(0.0, 1.0, size=(len(sample_idx), 3)), dtype=torch.float32) * _sigma_tensor(sigma_z)
-    delta_np = train.migration.delta[sample_idx]
+    delta_np = (train.migration.delta if deviation is None else deviation.delta_d)[sample_idx]
     if target_mode == "noisy_current":
         delta_np = delta_np - np.concatenate(noise_rows, axis=0)
     delta = torch.as_tensor(delta_np, dtype=torch.float32)
     extra, _ = _make_extra(tau, z, delta, sigma_z)
+    if deviation is not None:
+        d = np.concatenate([
+            (feat.x_rel - deviation.anchor_cen[int(frame_idx)])[cells] / POS_SCALE_UM
+            for feat, frame_idx, cells in zip(feats, frames, rows, strict=True)
+        ], axis=0)
+        extra = torch.cat([extra, torch.as_tensor(d, dtype=torch.float32)], dim=1)
+        keep = deviation.supervised[sample_idx]
+        return tf, extra, torch.arange(len(sample_idx), dtype=torch.int64)[keep], delta[keep], tau[keep], z[keep]
     return tf, extra, torch.arange(len(sample_idx), dtype=torch.int64), delta, tau, z
 
 
@@ -266,11 +304,12 @@ def _assert_is_moving_consistent(train: TrainingSet, tables: TrainTables | None 
 
 
 class MigrationOperator:
-    def __init__(self, group: str, hidden: int = HIDDEN_DIM) -> None:
+    def __init__(self, group: str, hidden: int = HIDDEN_DIM, deviation_input: bool = False) -> None:
         if group not in GROUPS:
             raise KeyError(group)
         self.group = group
         self.hidden = int(hidden)
+        self.deviation_input = bool(deviation_input)
         self.net: MigrationNet | None = None
         self.sigma_z = np.zeros(3, dtype=np.float64)
         self.epoch_seconds: list[float] = []
@@ -287,18 +326,23 @@ class MigrationOperator:
         on_epoch_end: Callable[[int, MigrationNet], None] | None = None,
         validation_tables: TrainTables | None = None,
         target_mode: str = "clean",
+        deviation: DeviationSet | None = None,
     ) -> list[float]:
         target_mode = _validate_target_mode(target_mode)
         if train.mode != GROUPS[self.group].mode:
             raise ValueError(f"group {self.group} requires mode {GROUPS[self.group].mode}, got {train.mode}")
         if len(train.migration.delta) == 0:
             raise ValueError("migration training set is empty")
+        if self.deviation_input and deviation is None:
+            raise ValueError("deviation input requires a DeviationSet")
+        if not self.deviation_input and deviation is not None:
+            raise ValueError("position input does not accept a DeviationSet")
         _assert_is_moving_consistent(train, validation_tables)
         torch.use_deterministic_algorithms(True)
         torch.manual_seed(seed)
         rng = np.random.default_rng(seed)
-        self.sigma_z = np.asarray(train.sigma_z, dtype=np.float64).copy()
-        self.net = MigrationNet(self.group, hidden=self.hidden)
+        self.sigma_z = np.asarray(train.sigma_z if deviation is None else deviation.sigma_z, dtype=np.float64).copy()
+        self.net = MigrationNet(self.group, hidden=self.hidden, deviation_input=self.deviation_input)
         optimizer = AdamW(self.net.parameters(), lr=lr, weight_decay=weight_decay)
         if GROUPS[self.group].graph:
             batch_count = len(np.unique(train.migration.frame_idx))
@@ -320,7 +364,7 @@ class MigrationOperator:
             count = 0
             for batch in batches:
                 tf, extra, moving_rows, delta, tau, z = make_migration_batch(
-                    train, batch, self.group, sigma_aug_um, rng, target_mode=target_mode
+                    train, batch, self.group, sigma_aug_um, rng, target_mode=target_mode, deviation=deviation
                 )
                 del tau
                 raw = self.net(tf, extra)[moving_rows]
@@ -350,6 +394,8 @@ class MigrationOperator:
         moving_idx: np.ndarray,
         n_cells: int,
         device: torch.device,
+        anchor_cen: np.ndarray | torch.Tensor | None = None,
+        x_rel: torch.Tensor | None = None,
     ) -> torch.Tensor:
         moving_idx = np.asarray(moving_idx, dtype=np.int64)
         y_full = torch.zeros((n_cells, 3), dtype=torch.float64, device=device)
@@ -361,6 +407,15 @@ class MigrationOperator:
             moving = torch.zeros(n_cells, dtype=torch.float32, device=device)
             moving[moving_idx] = 1.0
             extra = torch.cat([extra, moving[:, None]], dim=1)
+        if self.deviation_input:
+            if anchor_cen is None:
+                raise ValueError("anchor_cen is required for deviation input")
+            anchor = torch.as_tensor(anchor_cen, dtype=torch.float32, device=device)
+            if tuple(anchor.shape) != (n_cells, 3):
+                raise ValueError(f"anchor_cen must have shape ({n_cells}, 3)")
+            if x_rel is None or tuple(x_rel.shape) != (n_cells, 3):
+                raise ValueError("x_rel is required for deviation input")
+            extra = torch.cat([extra, (x_rel - anchor) / POS_SCALE_UM], dim=1)
         return extra
 
     def _sample_torch(
@@ -371,6 +426,7 @@ class MigrationOperator:
         *,
         z_scale: float = 1.0,
         differentiable: bool = False,
+        anchor_cen: np.ndarray | torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.net is None:
             raise RuntimeError("fit must be called before sample")
@@ -380,7 +436,10 @@ class MigrationOperator:
         y = float(z_scale) * z
         for i in range(EULER_STEPS):
             tau = i / EULER_STEPS
-            extra = self._extra_for_state(y, tau, moving_idx, n_cells, tf.x_rel.device)
+            extra = self._extra_for_state(
+                y, tau, moving_idx, n_cells, tf.x_rel.device,
+                anchor_cen=anchor_cen, x_rel=tf.x_rel,
+            )
             raw = self.net(tf, extra)
             velocity = raw[moving_idx] * _sigma_tensor(self.sigma_z, raw.device).to(raw.dtype)
             y = y + velocity.to(torch.float64) / EULER_STEPS
@@ -393,12 +452,22 @@ class MigrationOperator:
         generator: torch.Generator,
         *,
         z_scale: float = 1.0,
+        anchor_cen: np.ndarray | None = None,
     ) -> np.ndarray:
         if self.net is None:
             raise RuntimeError("fit must be called before sample")
         moving_idx = np.asarray(moving_idx, dtype=np.int64)
+        if self.deviation_input:
+            if anchor_cen is None:
+                raise ValueError("anchor_cen is required for deviation input")
+            anchor_cen = np.asarray(anchor_cen, dtype=np.float64)
+            if anchor_cen.shape != (len(feats.x_rel), 3):
+                raise ValueError(f"anchor_cen must have shape ({len(feats.x_rel)}, 3)")
+        elif anchor_cen is not None:
+            raise ValueError("anchor_cen is only valid for deviation input")
         if GROUPS[self.group].graph:
             tf = _torch_features_from_numpy(feats)
+            sample_anchor = anchor_cen
         else:
             tf = _torch_features_from_numpy(
                 FrameFeatures(
@@ -411,9 +480,16 @@ class MigrationOperator:
                     None,
                 )
             )
+            sample_anchor = None if anchor_cen is None else anchor_cen[moving_idx]
         self.net.eval()
         with torch.no_grad():
-            y = self._sample_torch(tf, np.arange(len(moving_idx), dtype=np.int64) if not GROUPS[self.group].graph else moving_idx, generator, z_scale=z_scale)
+            y = self._sample_torch(
+                tf,
+                np.arange(len(moving_idx), dtype=np.int64) if not GROUPS[self.group].graph else moving_idx,
+                generator,
+                z_scale=z_scale,
+                anchor_cen=sample_anchor,
+            )
         return y.detach().cpu().numpy()
 
     @staticmethod
@@ -449,6 +525,8 @@ class MigrationOperator:
         division_op,
         generator: torch.Generator,
     ) -> tuple[torch.Tensor, list[FrameState]]:
+        if self.deviation_input:
+            raise ValueError("deviation input does not support finetune")
         embryo, frame_no = start
         frame_map = {(state.embryo, state.frame): state for state in train.frames}
         true_states = [frame_map[(embryo, frame_no + h)] for h in range(5)]
@@ -512,6 +590,8 @@ class MigrationOperator:
         lr: float = 1e-4,
         weight_decay: float = 1e-4,
     ) -> dict[str, object]:
+        if self.deviation_input:
+            raise ValueError("deviation input does not support finetune")
         if horizon != 4:
             raise ValueError("3b-1 finetune requires horizon=4")
         if self.net is None:

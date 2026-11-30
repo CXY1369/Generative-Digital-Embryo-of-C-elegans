@@ -23,9 +23,11 @@ from embryo4d.eval.anonymize import (
 )
 from embryo4d.eval.harness_m2 import build_inner_split
 from embryo4d.models.division import DivisionOperator
+from embryo4d.models.anchor import CausalAnchor, build_deviation_set, centered_anchor, loo_causal_anchors
 from embryo4d.models.features import (
     DT_MIN,
     GROUPS,
+    POS_SCALE_UM,
     B2EventCursor,
     DivisionRecord,
     FrameState,
@@ -221,6 +223,7 @@ class M2Generator(BaseGenerator):
         multistep: bool = False,
         base_c: int | None = None,
         sampling_mode: str = "full",
+        migration_input: str = "position",
     ) -> None:
         self.group = str(group)
         self.division = str(division)
@@ -239,6 +242,8 @@ class M2Generator(BaseGenerator):
         self.multistep = bool(multistep)
         self.base_c = self.c if base_c is None else int(base_c)
         self.sampling_mode = str(sampling_mode)
+        self.migration_input = str(migration_input)
+        self.anchor: CausalAnchor | None = None
         self.l2: L2Generator | None = None
         self.division_op: DivisionOperator | None = None
         self.migration_plug: _L2VelocityMigration | None = None
@@ -266,6 +271,17 @@ class M2Generator(BaseGenerator):
             raise ValueError(f"unsupported migration: {self.migration!r}")
         if self.migration_target not in {"clean", "noisy_current"}:
             raise ValueError(f"unsupported migration_target: {self.migration_target!r}")
+        if self.migration_input not in {"position", "anchor_deviation"}:
+            raise ValueError(f"unsupported migration_input: {self.migration_input!r}")
+        if self.migration_input == "anchor_deviation":
+            if self.group not in {"B2", "C2"}:
+                raise ValueError("anchor_deviation requires group B2 or C2")
+            if self.migration != "m2":
+                raise ValueError("anchor_deviation requires migration='m2'")
+            if self.multistep:
+                raise ValueError("anchor_deviation does not support multistep")
+            if self.migration_target != "clean":
+                raise ValueError("anchor_deviation requires migration_target='clean'")
         if self.division not in {"m2", "l2"}:
             raise ValueError(f"unsupported division: {self.division!r}")
         if expected_mode == "B1" and (self.division != "m2" or self.migration != "m2"):
@@ -280,7 +296,7 @@ class M2Generator(BaseGenerator):
             raise ValueError("multistep finetune requires division='m2'")
         if self.multistep and self.migration_target != "clean":
             raise ValueError("noisy_current migration_target cannot use multistep finetune")
-        if not self.multistep and self.base_c != self.c and self.migration_target == "clean":
+        if not self.multistep and self.base_c != self.c and self.migration_target == "clean" and self.migration_input == "position":
             raise ValueError("base_c must equal c when multistep is False")
         if self.sampling_mode not in {"full", "migration_mean", "all_mean", "no_delta_g2_5"}:
             raise ValueError(f"unsupported sampling_mode: {self.sampling_mode!r}")
@@ -334,7 +350,7 @@ class M2Generator(BaseGenerator):
             }
         return {
             "group": self.group,
-            "seed": self._seed(self.base_c),
+            "seed": self._seed(self.c if self.migration_input == "anchor_deviation" else self.base_c),
             "epochs": self.epochs_mig,
             "sigma_aug_um": self.sigma_aug_mig_um,
             "train_embryos": sorted(str(x) for x in train_embryos),
@@ -343,6 +359,14 @@ class M2Generator(BaseGenerator):
             "multistep": self.multistep,
             "finetune": finetune,
             "migration_target": self.migration_target,
+            "migration_input": self.migration_input,
+            "extra_dim": MigrationNet(self.group, hidden=self.hidden, deviation_input=self.migration_input == "anchor_deviation").extra_dim,
+            "pos_scale_um": POS_SCALE_UM,
+            "anchor": None if self.migration_input == "position" else {
+                "kind": "l0_causal",
+                "train": "leave_one_embryo_out",
+                "inference": "full_table",
+            },
         }
 
     def fit(
@@ -356,6 +380,7 @@ class M2Generator(BaseGenerator):
         train_embryos, envelopes = self._validate_fit(train_tables, registration, mode, frame)
         self.l2 = None
         self.migration_plug = None
+        self.anchor = None
         if self.division == "l2" or self.migration == "l2_velocity":
             self.l2 = L2Generator()
             self.l2.fit(train_tables, registration, mode, frame)
@@ -366,6 +391,10 @@ class M2Generator(BaseGenerator):
 
         training = build_training_set(train_tables, envelopes)
         self.envelope_axes = training.envelope_axes.copy()
+        deviation_train = None
+        if self.migration_input == "anchor_deviation":
+            self.anchor = CausalAnchor.fit(train_tables)
+            deviation_train = build_deviation_set(training, loo_causal_anchors(train_tables))
         seed = int(self._seed(self.base_c))
         if self.division != "m2":
             self.division_op = None
@@ -396,19 +425,35 @@ class M2Generator(BaseGenerator):
                 )
 
         if self.migration == "m2":
-            self.migration_op = MigrationOperator(self.group, hidden=self.hidden)
+            self.migration_op = MigrationOperator(
+                self.group,
+                hidden=self.hidden,
+                deviation_input=self.migration_input == "anchor_deviation",
+            )
             if self.migration_weights is not None:
                 weight_path = Path(self.migration_weights)
                 metadata_path = self._weight_metadata_path(weight_path)
                 if not weight_path.is_file() or not metadata_path.is_file():
                     raise ValueError(f"migration_weights requires .pt and matching metadata: {weight_path}")
                 metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-                expected = self._expected_migration_metadata(train_embryos, training.sigma_z)
+                expected = self._expected_migration_metadata(
+                    train_embryos, training.sigma_z if deviation_train is None else deviation_train.sigma_z
+                )
                 for key, value in expected.items():
                     if key == "migration_target":
                         continue
-                    if metadata.get(key) != value:
-                        raise ValueError(f"migration weight metadata mismatch for {key}: {metadata.get(key)!r} != {value!r}")
+                    if self.migration_input == "position" and key in {"migration_input", "extra_dim", "pos_scale_um", "anchor"}:
+                        default = {
+                            "migration_input": "position",
+                            "extra_dim": 5 if GROUPS[self.group].graph else 4,
+                            "pos_scale_um": POS_SCALE_UM,
+                            "anchor": None,
+                        }[key]
+                        actual = metadata.get(key, default)
+                    else:
+                        actual = metadata.get(key)
+                    if actual != value:
+                        raise ValueError(f"migration weight metadata mismatch for {key}: {actual!r} != {value!r}")
                 metadata_target = metadata.get("migration_target", "clean")
                 if metadata_target != self.migration_target:
                     raise ValueError(
@@ -416,7 +461,9 @@ class M2Generator(BaseGenerator):
                         f"{metadata_target!r} != {self.migration_target!r}"
                     )
                 self.migration_op.sigma_z = np.asarray(metadata["sigma_z"], dtype=np.float64)
-                self.migration_op.net = MigrationNet(self.group, hidden=self.hidden)
+                self.migration_op.net = MigrationNet(
+                    self.group, hidden=self.hidden, deviation_input=self.migration_input == "anchor_deviation"
+                )
                 self.migration_op.net.load_state_dict(torch.load(weight_path, map_location="cpu"))
                 self.migration_op.net.eval()
                 self.migration_loss_curve = list(metadata.get("loss_curve", []))
@@ -426,8 +473,9 @@ class M2Generator(BaseGenerator):
                     training,
                     sigma_aug_um=self.sigma_aug_mig_um,
                     epochs=self.epochs_mig,
-                    seed=seed,
+                    seed=self._seed(self.c if self.migration_input == "anchor_deviation" else self.base_c),
                     target_mode=self.migration_target,
+                    deviation=deviation_train,
                 )
                 if self.multistep:
                     assert self.division_op is not None
@@ -573,6 +621,11 @@ class M2Generator(BaseGenerator):
         test_inputs: B2TestInputs | None = None,
     ) -> FrameState:
         """Advance one frame, reading all lineage and positions from frame k."""
+        anchor_k = None
+        if self.migration_input == "anchor_deviation":
+            if self.anchor is None:
+                raise RuntimeError("anchor_deviation generator is not fitted")
+            anchor_k, _ = centered_anchor(self.anchor, frame)
         features = None
         if divisions or len(frame.attrs.keys) > len(disappear):
             features = encode_frame(frame, self.group, self.envelope_axes, pos=frame.pos)
@@ -603,7 +656,27 @@ class M2Generator(BaseGenerator):
             else:
                 assert self.migration_op is not None and rngs.mig_rng is not None and features is not None
                 z_scale = 0.0 if self.sampling_mode in {"migration_mean", "all_mean"} else 1.0
-                kept_pos = kept_pos + self.migration_op.sample(features, kept_idx, rngs.mig_rng, z_scale=z_scale)
+                if self.migration_input == "anchor_deviation":
+                    t_next = (frame.frame + 1) * DT_MIN
+                    next_anchor_state = FrameState(
+                        frame.embryo,
+                        frame.frame + 1,
+                        t_next,
+                        new_attrs,
+                        np.zeros((len(new_attrs.keys), 3), dtype=np.float64),
+                    )
+                    assert anchor_k is not None
+                    anchor_k1, _ = centered_anchor(self.anchor, next_anchor_state)
+                    dd = self.migration_op.sample(
+                        features,
+                        kept_idx,
+                        rngs.mig_rng,
+                        z_scale=z_scale,
+                        anchor_cen=anchor_k,
+                    )
+                    kept_pos = kept_pos + (anchor_k1[:len(kept_idx)] - anchor_k[kept_idx]) + dd
+                else:
+                    kept_pos = kept_pos + self.migration_op.sample(features, kept_idx, rngs.mig_rng, z_scale=z_scale)
         daughter_pos = (
             np.stack([first, second], axis=1).reshape((-1, 3))
             if divisions
