@@ -316,10 +316,27 @@ def test_m2_fixed_identity_F7_fit_passes_per_batch_mask(b1_train_bundle: dict[st
         operator = DivisionOperator(group)
         operator.fit(train, 0.0, epochs=1, seed=700 + index, batch_size=256)
         batches = division_batches(train, 256, np.random.default_rng(700 + index))
-        expected = [
-            GROUPS[group].symmetric & ~fixed_identity_mask(train, batch, group)
-            for batch in batches
-        ]
+        expected = []
+        reordered_counts = []
+        for batch in batches:
+            unsorted_keys = [
+                train.frames[int(train.division.frame_idx[i])].attrs.keys[int(train.division.mother_idx[i])]
+                for i in batch
+            ]
+            sorted_batch = np.sort(batch)
+            sorted_keys = [
+                train.frames[int(train.division.frame_idx[i])].attrs.keys[int(train.division.mother_idx[i])]
+                for i in sorted_batch
+            ]
+            unsorted_fixed = np.asarray(
+                [key in FIXED_IDENTITY_DIVISIONS for key in unsorted_keys], dtype=bool
+            )
+            sorted_fixed = np.asarray(
+                [key in FIXED_IDENTITY_DIVISIONS for key in sorted_keys], dtype=bool
+            )
+            reordered_counts.append(int(np.count_nonzero(unsorted_fixed != sorted_fixed)))
+            expected.append(GROUPS[group].symmetric & ~sorted_fixed)
+        assert any(reordered_counts)
         assert len(recorded[group]) == len(expected)
         for actual, want in zip(recorded[group], expected):
             np.testing.assert_array_equal(actual, want)
