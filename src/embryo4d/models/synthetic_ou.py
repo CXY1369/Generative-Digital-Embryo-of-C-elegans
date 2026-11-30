@@ -15,11 +15,18 @@ from embryo4d.models.features import (
     MigrationSamples,
     TrainingSet,
 )
+from embryo4d.models.anchor import SyntheticAnchor
 
 
 OU_BETA = np.array([-0.0426, -0.0456, -0.0235], dtype=np.float64)
 OU_NOISE_STD = np.array([0.42, 0.36, 0.40], dtype=np.float64)
 SYN_ENVELOPE_AXES = np.array([25.0, 17.0, 15.0], dtype=np.float64)
+D2_BETA = np.array([-0.0361, -0.0445, -0.0233], dtype=np.float64)
+D2_STD = np.array([1.557, 1.229, 1.907], dtype=np.float64)
+D2_NOISE_STD = D2_STD * np.sqrt(1.0 - (1.0 + D2_BETA) ** 2)
+D2S_BETA = np.array([-0.0256, -0.0357, -0.0173], dtype=np.float64)
+D2S_STD = np.array([1.595, 1.243, 1.911], dtype=np.float64)
+D2S_NOISE_STD = D2S_STD * np.sqrt(1.0 - (1.0 + D2S_BETA) ** 2)
 
 
 def synthetic_keys(n_letters: int) -> tuple[str, ...]:
@@ -86,6 +93,32 @@ def canonical_at(mu0: np.ndarray, v: np.ndarray, k: int, k_mid: int = 72) -> np.
     return np.asarray(mu0, dtype=np.float64) + np.asarray(v, dtype=np.float64) * (int(k) - int(k_mid))
 
 
+def calibrate_kernel_length(mu_cen: np.ndarray, target: float = 0.5, k_nn: int = 6) -> float:
+    mu_cen = np.asarray(mu_cen, dtype=np.float64)
+    if mu_cen.ndim != 2 or mu_cen.shape[1] != 3 or len(mu_cen) <= int(k_nn):
+        raise ValueError("mu_cen must have more than k_nn rows and shape (N, 3)")
+    if not np.isfinite(target) or not 0.0 < float(target) < 1.0:
+        raise ValueError("target must be in (0, 1)")
+    distances = np.linalg.norm(mu_cen[:, None, :] - mu_cen[None, :, :], axis=2)
+    np.fill_diagonal(distances, np.inf)
+    nearest = np.partition(distances, int(k_nn) - 1, axis=1)[:, : int(k_nn)]
+
+    def score(length: float) -> float:
+        return float(np.mean(np.exp(-nearest / length)))
+
+    lo = np.finfo(np.float64).tiny
+    hi = max(float(np.max(nearest)), 1.0)
+    while score(hi) < float(target):
+        hi *= 2.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if score(mid) < float(target):
+            lo = mid
+        else:
+            hi = mid
+    return float(0.5 * (lo + hi))
+
+
 def make_ou_training_set(
     group: str,
     keys: tuple[str, ...] | list[str],
@@ -97,6 +130,8 @@ def make_ou_training_set(
     n_frames: int,
     seed: int,
     embryo_prefix: str = "syn",
+    *,
+    kernel_length_um: float | None = None,
 ) -> tuple[TrainingSet, np.ndarray]:
     """Generate centered named-cell OU trajectories and migration samples."""
     if group not in {"B2", "C2"}:
@@ -112,6 +147,8 @@ def make_ou_training_set(
         raise ValueError("OU process must be stationary on every axis")
     if int(n_embryos) <= 0 or int(n_frames) <= 0:
         raise ValueError("n_embryos and n_frames must be positive")
+    if kernel_length_um is not None and (not np.isfinite(kernel_length_um) or kernel_length_um <= 0.0):
+        raise ValueError("kernel_length_um must be positive and finite")
 
     rng = np.random.default_rng(seed)
     n_cells = len(keys)
@@ -127,8 +164,19 @@ def make_ou_training_set(
     cell_idx: list[int] = []
     deltas: list[np.ndarray] = []
     centered_deviations = np.empty((int(n_embryos), int(n_frames), n_cells, 3), dtype=np.float64)
+    kernel_factors: list[np.ndarray] | None = None
+    if kernel_length_um is not None:
+        kernel_factors = []
+        for frame_no in range(int(n_frames)):
+            mu = canonical_at(mu0, v, frame_no)
+            mu -= mu.mean(axis=0, keepdims=True)
+            distances = np.linalg.norm(mu[:, None, :] - mu[None, :, :], axis=2)
+            kernel_factors.append(np.linalg.cholesky(np.exp(-distances / float(kernel_length_um)) + 1e-9 * np.eye(n_cells)))
     for embryo_no in range(int(n_embryos)):
-        deviation = rng.normal(0.0, sigma_eq[None, :], size=(n_cells, 3))
+        if kernel_factors is None:
+            deviation = rng.normal(0.0, sigma_eq[None, :], size=(n_cells, 3))
+        else:
+            deviation = (kernel_factors[0] @ rng.normal(size=(n_cells, 3))) * sigma_eq[None, :]
         embryo = f"{embryo_prefix}{embryo_no:02d}"
         for frame_no in range(int(n_frames)):
             mu = canonical_at(mu0, v, frame_no)
@@ -140,9 +188,11 @@ def make_ou_training_set(
             centered_deviations[embryo_no, frame_no] = position - mu
             if frame_no + 1 >= int(n_frames):
                 continue
-            next_deviation = deviation + beta[None, :] * deviation + rng.normal(
-                0.0, noise_std[None, :], size=(n_cells, 3)
-            )
+            if kernel_factors is None:
+                innovation = rng.normal(0.0, noise_std[None, :], size=(n_cells, 3))
+            else:
+                innovation = (kernel_factors[frame_no + 1] @ rng.normal(size=(n_cells, 3))) * noise_std[None, :]
+            next_deviation = deviation + beta[None, :] * deviation + innovation
             next_mu = canonical_at(mu0, v, frame_no + 1)
             next_mu -= next_mu.mean(axis=0, keepdims=True)
             next_position = next_mu + next_deviation
@@ -167,3 +217,35 @@ def make_ou_training_set(
         delta.std(axis=0, ddof=0),
     )
     return train, centered_deviations
+
+
+def synthetic_anchor_tables(train: TrainingSet) -> tuple[SyntheticAnchor, dict[str, SyntheticAnchor]]:
+    if not train.frames:
+        raise ValueError("training set has no frames")
+    by_frame: dict[int, dict[str, list[np.ndarray]]] = {}
+    for state in train.frames:
+        frame_values = by_frame.setdefault(int(state.frame), {})
+        for key, position in zip(state.attrs.keys, state.pos, strict=True):
+            frame_values.setdefault(str(key), []).append(np.asarray(position, dtype=np.float64))
+    keys = tuple(train.frames[0].attrs.keys)
+    inference: dict[int, np.ndarray] = {}
+    for frame, values in by_frame.items():
+        inference[frame] = np.stack([np.mean(values[str(key)], axis=0) for key in keys])
+    inference_source = SyntheticAnchor(inference, keys)
+    loo: dict[str, SyntheticAnchor] = {}
+    for embryo in train.embryos:
+        table: dict[int, np.ndarray] = {}
+        for frame, values in by_frame.items():
+            table[frame] = np.stack([
+                np.mean(
+                    [
+                        state.pos[state.attrs.keys.index(str(key))]
+                        for state in train.frames
+                        if state.frame == frame and state.embryo != embryo and str(key) in state.attrs.keys
+                    ],
+                    axis=0,
+                )
+                for key in keys
+            ])
+        loo[str(embryo)] = SyntheticAnchor(table, keys)
+    return inference_source, loo

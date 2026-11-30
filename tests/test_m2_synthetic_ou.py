@@ -13,11 +13,17 @@ import pytest
 from embryo4d.models.features import CellAttrs, FrameState, TrainingSet, encode_frame
 from embryo4d.models.migration import _assert_is_moving_consistent
 from embryo4d.models.synthetic_ou import (
+    D2_BETA,
+    D2_NOISE_STD,
+    D2S_BETA,
+    D2S_NOISE_STD,
     OU_BETA,
     OU_NOISE_STD,
+    calibrate_kernel_length,
     canonical_at,
     make_canonical,
     make_ou_training_set,
+    synthetic_anchor_tables,
     synthetic_keys,
 )
 
@@ -278,3 +284,162 @@ def test_m2_ou_o12_slope_ratios_use_their_declared_denominators() -> None:
     module.add_slope_ratios(result)
     np.testing.assert_allclose(result["slope_ratio_to_beta"], np.asarray([0.1, -0.2, 0.3]) / module.OU_BETA)
     np.testing.assert_allclose(result["slope_ratio_to_formula"], np.asarray([0.1, -0.2, 0.3]) / np.asarray([0.5, 0.4, -0.6]))
+
+
+def test_m2_ou_O13_spatial_kernel_and_correlated_noise() -> None:
+    keys = synthetic_keys(7)
+    mu0, velocity = make_canonical(keys, np.asarray([0.84, 0.13, 0.59]), np.asarray([4.0, 3.0, 2.0]), np.asarray([0.1, 0.08, 0.06]), 20261201)
+    mu72 = canonical_at(mu0, velocity, 72)
+    mu72 -= mu72.mean(axis=0, keepdims=True)
+    length = calibrate_kernel_length(mu72)
+    train, deviations = make_ou_training_set(
+        "C2", keys, mu0, velocity, D2_BETA, D2_NOISE_STD, 13, 145, 20261202,
+        kernel_length_um=length,
+    )
+    assert abs(length) > 0.0
+    assert all(np.allclose(state.pos.mean(axis=0), 0.0, atol=1e-9) for state in train.frames)
+    by_frame = {(state.embryo, state.frame): state for state in train.frames}
+    for row, (frame_idx, cell_idx) in enumerate(zip(train.migration.frame_idx, train.migration.cell_idx, strict=True)):
+        state = train.frames[int(frame_idx)]
+        next_state = by_frame[(state.embryo, state.frame + 1)]
+        np.testing.assert_array_equal(train.migration.delta[row], next_state.pos[int(cell_idx)] - state.pos[int(cell_idx)])
+
+    left_blocks = []
+    right_blocks = []
+    for frame_no in range(100, 145):
+        mu = canonical_at(mu0, velocity, frame_no)
+        mu -= mu.mean(axis=0, keepdims=True)
+        distances = np.linalg.norm(mu[:, None, :] - mu[None, :, :], axis=2)
+        np.fill_diagonal(distances, np.inf)
+        neighbors = np.argpartition(distances, 6, axis=1)[:, :6]
+        for axis in range(3):
+            left_blocks.append(np.repeat(deviations[:, frame_no, :, axis][:, :, None], 6, axis=2))
+            right_blocks.append(deviations[:, frame_no, neighbors, axis])
+    left = np.concatenate([item.reshape(-1) for item in left_blocks])
+    right = np.concatenate([item.reshape(-1) for item in right_blocks])
+    corr = np.corrcoef(left, right)[0, 1]
+    assert 0.15 <= corr <= 0.30
+
+
+def test_m2_ou_O14_synthetic_anchor_tables_are_full_and_loo_means() -> None:
+    keys = synthetic_keys(2)
+    mu0 = np.arange(len(keys) * 3, dtype=np.float64).reshape(len(keys), 3)
+    mu0 -= mu0.mean(axis=0, keepdims=True)
+    velocity = np.zeros_like(mu0)
+    train, _ = make_ou_training_set("B2", keys, mu0, velocity, OU_BETA, OU_NOISE_STD, 3, 4, 20261203)
+    full, loo = synthetic_anchor_tables(train)
+    for frame in range(4):
+        states = [state for state in train.frames if state.frame == frame]
+        expected_full = np.mean(np.stack([state.pos for state in states]), axis=0)
+        got_full, _ = full.raw(states[0])
+        np.testing.assert_array_equal(got_full, expected_full)
+        for embryo in train.embryos:
+            state = next(state for state in states if state.embryo == embryo)
+            expected_loo = np.mean(np.stack([other.pos for other in states if other.embryo != embryo]), axis=0)
+            got_loo, _ = loo[embryo].raw(state)
+            np.testing.assert_array_equal(got_loo, expected_loo)
+
+
+def test_m2_ou_O15_deviation_combo_reports_declared_beta_and_true_rollout(tmp_path) -> None:
+    module = _load_ou_script()
+    payload = module.run_precheck(
+        None, tmp_path, max_workers=1, anchor="known", model="deviation", noise="iid", beta_set="window",
+        combos=[("C2", "clean", 0.5)],
+        overrides={"n_letters": 2, "hidden": 8, "train_embryos": 2, "train_frames": 5, "roll_embryos": 2, "roll_steps": 2, "epochs": 1},
+    )
+    combo = json.loads((tmp_path / "combo_C2_clean_0p5_deviation_iid_window.json").read_text())
+    np.testing.assert_allclose(combo["params"]["beta"], D2_BETA)
+    assert combo["params"]["model"] == "deviation"
+    np.testing.assert_allclose(combo["slope_ratio_to_beta"], np.asarray(combo["response_slope"]["measured"]) / D2_BETA)
+    assert combo["s_roll"] != combo["s_true"]
+    assert payload["constants"]["model"] == "deviation"
+
+
+def test_m2_ou_O18_deviation_stop_boundaries_and_nonfinite() -> None:
+    module = _load_ou_script()
+
+    def result(ratios=(0.8, 1.25, 1.0), stationary=(1.0, 1.15, 1.0), slope=(0.5, 1.4, 1.0)):
+        return {
+            "ratios": list(ratios),
+            "roll_std_by_step": {"100": [1.0, 1.0, 1.0], "140": list(stationary)},
+            "slope_ratio_to_beta": list(slope),
+        }
+
+    assert module.d_precheck_decision(result())["stop"] is False
+    assert module.d_precheck_decision(result(ratios=(0.8 - 1e-9, 1.0, 1.0)))["stop"] is True
+    assert module.d_precheck_decision(result(stationary=(1.15 + 1e-9, 1.0, 1.0)))["stop"] is True
+    assert module.d_precheck_decision(result(slope=(0.5 - 1e-9, 1.0, 1.0)))["stop"] is True
+    for field in ("ratios", "slope_ratio_to_beta"):
+        bad = result()
+        bad[field][0] = np.nan
+        assert module.d_precheck_decision(bad)["stop"] is True
+    bad = result()
+    bad["roll_std_by_step"]["140"][0] = np.inf
+    assert module.d_precheck_decision(bad)["stop"] is True
+
+
+def test_m2_ou_O16_resume_validates_commit_and_complete_params(monkeypatch, tmp_path) -> None:
+    module = _load_ou_script()
+    calls = []
+
+    def fake_combo(task):
+        calls.append(task)
+        group, target, sigma, r2, scale, sigma_v, keys, anchor, values, commit, model, noise, beta_set, kernel = task
+        return {
+            "group": group,
+            "target": target,
+            "sigma_aug_mig_um": sigma,
+            "commit": commit,
+            "params": module._combo_params(group, target, sigma, r2, scale, sigma_v, anchor, values, model=model, noise=noise, beta_set=beta_set, kernel_length_um=kernel),
+            "ratios": [1.0, 1.0, 1.0],
+            "response_slope": {"measured": [0.0, 0.0, 0.0], "formula": [1.0, 1.0, 1.0]},
+            "slope_ratio_to_beta": [0.0, 0.0, 0.0],
+            "slope_ratio_to_formula": [0.0, 0.0, 0.0],
+            "roll_std_by_step": {"100": [1.0, 1.0, 1.0], "140": [1.0, 1.0, 1.0]},
+        }
+
+    monkeypatch.setattr(module, "_combo_task", fake_combo)
+    kwargs = dict(
+        config=None, max_workers=1, anchor="known", model="deviation", noise="iid", beta_set="window",
+        combos=[("B2", "clean", 0.5), ("C2", "clean", 0.5)],
+    )
+    module.run_precheck(None, tmp_path, **{key: value for key, value in kwargs.items() if key != "config"})
+    assert len(calls) == 2
+    calls.clear()
+    module.run_precheck(None, tmp_path, **{key: value for key, value in kwargs.items() if key != "config"})
+    assert calls == []
+
+    path = tmp_path / "combo_B2_clean_0p5_deviation_iid_window.json"
+    for field, value in (("commit", "0000000"), ("beta", [0.0, 0.0, 0.0]), ("noise_std", [0.0, 0.0, 0.0]), ("kernel_length_um", 1.0), ("beta_set", "all_time")):
+        payload = json.loads(path.read_text())
+        if field == "commit":
+            payload[field] = value
+        else:
+            payload["params"][field] = value
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        calls.clear()
+        module.run_precheck(None, tmp_path, **{key: value for key, value in kwargs.items() if key != "config"})
+        assert len(calls) == 1
+
+
+def test_m2_ou_O17_position_combo_matches_golden_and_none_is_bitwise_legacy(tmp_path) -> None:
+    module = _load_ou_script()
+    result = module.run_precheck(
+        None, tmp_path, max_workers=1, anchor="known", model="position", noise="iid", beta_set="window",
+        combos=[("C2", "clean", 0.5)],
+        overrides={"train_embryos": 2, "train_frames": 5, "roll_embryos": 2, "roll_steps": 2, "epochs": 1},
+    )
+    got = json.loads((tmp_path / "combo_C2_clean_0p5.json").read_text())
+    golden = json.loads((ROOT / "tests" / "fixtures" / "m2_ou_precheck_golden.json").read_text())
+    got.pop("train_seconds", None)
+    golden.pop("train_seconds", None)
+    got.pop("commit", None)
+    golden.pop("commit", None)
+    assert got == golden
+    keys, mu0, velocity = _canonical()
+    first, _ = make_ou_training_set("C2", keys, mu0, velocity, OU_BETA, OU_NOISE_STD, 2, 5, 20261202, kernel_length_um=None)
+    second, _ = make_ou_training_set("C2", keys, mu0, velocity, OU_BETA, OU_NOISE_STD, 2, 5, 20261202)
+    for left, right in zip(first.frames, second.frames, strict=True):
+        np.testing.assert_array_equal(left.pos, right.pos)
+    np.testing.assert_array_equal(first.migration.delta, second.migration.delta)
+    assert result["constants"]["model"] == "position"
