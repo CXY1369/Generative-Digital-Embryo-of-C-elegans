@@ -93,30 +93,103 @@ def canonical_at(mu0: np.ndarray, v: np.ndarray, k: int, k_mid: int = 72) -> np.
     return np.asarray(mu0, dtype=np.float64) + np.asarray(v, dtype=np.float64) * (int(k) - int(k_mid))
 
 
-def calibrate_kernel_length(mu_cen: np.ndarray, target: float = 0.5, k_nn: int = 6) -> float:
-    mu_cen = np.asarray(mu_cen, dtype=np.float64)
-    if mu_cen.ndim != 2 or mu_cen.shape[1] != 3 or len(mu_cen) <= int(k_nn):
-        raise ValueError("mu_cen must have more than k_nn rows and shape (N, 3)")
+def _kernel_frames_and_neighbors(
+    mu_cen_frames: list[np.ndarray], k_nn: int,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    if not isinstance(mu_cen_frames, list) or not mu_cen_frames:
+        raise ValueError("mu_cen_frames must be a non-empty list")
+    frames = [np.asarray(frame, dtype=np.float64) for frame in mu_cen_frames]
+    first_shape = frames[0].shape
+    if len(first_shape) != 2 or first_shape[1] != 3 or first_shape[0] <= int(k_nn):
+        raise ValueError("mu_cen_frames must contain (N, 3) arrays with N > k_nn")
+    if any(frame.shape != first_shape or not np.all(np.isfinite(frame)) for frame in frames):
+        raise ValueError("mu_cen_frames must have matching finite shapes")
+    if int(k_nn) != k_nn or int(k_nn) <= 0 or int(k_nn) >= first_shape[0]:
+        raise ValueError("k_nn must be a positive integer smaller than the number of cells")
+    distances: list[np.ndarray] = []
+    neighbors: list[np.ndarray] = []
+    for frame in frames:
+        distance = np.linalg.norm(frame[:, None, :] - frame[None, :, :], axis=2)
+        np.fill_diagonal(distance, np.inf)
+        distances.append(distance)
+        neighbors.append(np.argpartition(distance, int(k_nn), axis=1)[:, : int(k_nn)])
+    return distances, neighbors
+
+
+def _center_covariance(sigma: np.ndarray) -> np.ndarray:
+    return sigma - sigma.mean(axis=1, keepdims=True) - sigma.mean(axis=0, keepdims=True) + sigma.mean()
+
+
+def kernel_nn_score(
+    mu_cen_frames: list[np.ndarray],
+    length: float,
+    beta: np.ndarray | list[float] | tuple[float, ...],
+    eval_frames: range,
+    k_nn: int = 6,
+) -> np.ndarray:
+    """Return mean six-nearest-neighbor correlations for each OU axis."""
+    if not np.isfinite(length) or float(length) <= 0.0:
+        raise ValueError("length must be positive and finite")
+    if not isinstance(eval_frames, range) or eval_frames.step <= 0:
+        raise ValueError("eval_frames must be a forward range")
+    beta = _axis_array(beta, "beta")
+    distances, neighbors = _kernel_frames_and_neighbors(mu_cen_frames, k_nn)
+    eval_indices = list(eval_frames)
+    if not eval_indices or eval_indices[0] < 0 or eval_indices[-1] >= len(distances):
+        raise ValueError("eval_frames must be non-empty and within the available frames")
+    n_cells = distances[0].shape[0]
+    sigma0 = np.exp(-distances[0] / float(length))
+    np.fill_diagonal(sigma0, 1.0)
+    sigma = np.repeat(sigma0[None, :, :], 3, axis=0)
+    scores: list[list[float]] = [[] for _ in range(3)]
+    factors = (1.0 + beta) ** 2
+    for frame_no in range(len(distances)):
+        if frame_no > 0:
+            kernel = np.exp(-distances[frame_no] / float(length))
+            np.fill_diagonal(kernel, 1.0)
+            sigma = factors[:, None, None] * sigma + (1.0 - factors)[:, None, None] * kernel
+        if frame_no in eval_indices:
+            covariance = np.stack([_center_covariance(axis_sigma) for axis_sigma in sigma], axis=0)
+            diagonal = np.diagonal(covariance, axis1=1, axis2=2)
+            if not np.all(np.isfinite(diagonal)) or np.any(diagonal <= 0.0):
+                raise ValueError("centered covariance has non-positive or non-finite diagonal")
+            denom = np.sqrt(diagonal[:, :, None] * diagonal[:, None, :])
+            correlation = covariance / denom
+            nearest = neighbors[frame_no]
+            row = np.arange(n_cells)[:, None]
+            for axis in range(3):
+                scores[axis].append(float(np.mean(correlation[axis][row, nearest])))
+    return np.asarray([np.mean(axis_scores) for axis_scores in scores], dtype=np.float64)
+
+
+def calibrate_kernel_length(
+    mu_cen_frames: list[np.ndarray],
+    beta: np.ndarray | list[float] | tuple[float, ...],
+    eval_frames: range,
+    target: float = 0.5,
+    k_nn: int = 6,
+) -> float:
+    """Log-bisect the spatial kernel length against the lagged OU score."""
     if not np.isfinite(target) or not 0.0 < float(target) < 1.0:
         raise ValueError("target must be in (0, 1)")
-    distances = np.linalg.norm(mu_cen[:, None, :] - mu_cen[None, :, :], axis=2)
-    np.fill_diagonal(distances, np.inf)
-    nearest = np.partition(distances, int(k_nn) - 1, axis=1)[:, : int(k_nn)]
+    _kernel_frames_and_neighbors(mu_cen_frames, k_nn)
+    beta = _axis_array(beta, "beta")
 
     def score(length: float) -> float:
-        return float(np.mean(np.exp(-nearest / length)))
+        return float(np.mean(kernel_nn_score(mu_cen_frames, length, beta, eval_frames, k_nn)))
 
-    lo = np.finfo(np.float64).tiny
-    hi = max(float(np.max(nearest)), 1.0)
-    while score(hi) < float(target):
-        hi *= 2.0
+    lo, hi = 0.1, 1000.0
+    lo_score = score(lo)
+    hi_score = score(hi)
+    if lo_score > float(target) or hi_score < float(target):
+        raise ValueError(f"target {target} is outside kernel score range [{lo_score}, {hi_score}]")
     for _ in range(80):
-        mid = 0.5 * (lo + hi)
+        mid = float(np.sqrt(lo * hi))
         if score(mid) < float(target):
             lo = mid
         else:
             hi = mid
-    return float(0.5 * (lo + hi))
+    return float(np.sqrt(lo * hi))
 
 
 def make_ou_training_set(

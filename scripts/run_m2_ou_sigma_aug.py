@@ -123,6 +123,8 @@ def _combo_params(
             "beta_set": beta_set,
             "kernel_length_um": None if kernel_length_um is None else float(kernel_length_um),
         })
+        if noise == "spatial":
+            params["kernel_calibration"] = "lagged_centered_6nn_f72_144"
     return params
 
 
@@ -747,9 +749,11 @@ def run_precheck(
         )
         from embryo4d.models.synthetic_ou import calibrate_kernel_length
 
-        kernel_length_um = calibrate_kernel_length(
-            canonical_at(mu0, velocity, 72) - canonical_at(mu0, velocity, 72).mean(axis=0, keepdims=True)
-        )
+        mu_cen_frames = []
+        for frame_no in range(int(values["train_frames"])):
+            mu = canonical_at(mu0, velocity, frame_no)
+            mu_cen_frames.append(mu - mu.mean(axis=0, keepdims=True))
+        kernel_length_um = calibrate_kernel_length(mu_cen_frames, D2_BETA, range(72, 145))
     output_dir.mkdir(parents=True, exist_ok=True)
     if anchor == "estimated":
         (output_dir / "canonical_structure.json").write_text(json.dumps(canonical, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -824,6 +828,7 @@ def run_precheck(
         "noise": noise,
         "beta_set": beta_set,
         "kernel_length_um": kernel_length_um,
+        "kernel_calibration": "lagged_centered_6nn_f72_144" if noise == "spatial" else None,
     }
     payload = {
         "constants": constants,

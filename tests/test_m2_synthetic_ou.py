@@ -22,6 +22,7 @@ from embryo4d.models.synthetic_ou import (
     OU_NOISE_STD,
     calibrate_kernel_length,
     canonical_at,
+    kernel_nn_score,
     make_canonical,
     make_ou_training_set,
     synthetic_anchor_tables,
@@ -288,11 +289,55 @@ def test_m2_ou_o12_slope_ratios_use_their_declared_denominators() -> None:
 
 
 def test_m2_ou_O13_spatial_kernel_and_correlated_noise() -> None:
+    rng = np.random.default_rng(20261231)
+    base = rng.normal(size=(20, 3))
+    velocity = rng.normal(scale=0.15, size=(20, 3))
+    mu_cen_frames = []
+    for frame_no in range(6):
+        mu = base + frame_no * velocity
+        mu_cen_frames.append(mu - mu.mean(axis=0, keepdims=True))
+    beta = np.asarray([-0.08, -0.12, -0.04])
+    length = 7.3
+    distances = [
+        np.linalg.norm(frame[:, None, :] - frame[None, :, :], axis=2)
+        for frame in mu_cen_frames
+    ]
+    neighbors = []
+    for distance in distances:
+        distance = distance.copy()
+        np.fill_diagonal(distance, np.inf)
+        neighbors.append(np.argpartition(distance, 6, axis=1)[:, :6])
+    sigma0 = np.exp(-distances[0] / length)
+    np.fill_diagonal(sigma0, 1.0)
+    sigma = np.repeat(sigma0[None, :, :], 3, axis=0)
+    manual_scores = [[] for _ in range(3)]
+    for frame_no in range(6):
+        if frame_no > 0:
+            kernel = np.exp(-distances[frame_no] / length)
+            np.fill_diagonal(kernel, 1.0)
+            sigma = (1.0 + beta)[:, None, None] ** 2 * sigma + (1.0 - (1.0 + beta) ** 2)[:, None, None] * kernel
+        covariance = []
+        for axis in range(3):
+            covariance.append(sigma[axis] - sigma[axis].mean(axis=1, keepdims=True) - sigma[axis].mean(axis=0, keepdims=True) + sigma[axis].mean())
+        covariance = np.asarray(covariance)
+        diagonal = np.diagonal(covariance, axis1=1, axis2=2)
+        correlation = covariance / np.sqrt(diagonal[:, :, None] * diagonal[:, None, :])
+        for axis in range(3):
+            manual_scores[axis].append(float(np.mean(correlation[axis][np.arange(20)[:, None], neighbors[frame_no]])))
+    np.testing.assert_allclose(kernel_nn_score(mu_cen_frames, length, beta, range(6)), np.mean(manual_scores, axis=1), atol=1e-6)
+    with pytest.raises(ValueError, match="outside kernel score range"):
+        calibrate_kernel_length(mu_cen_frames, beta, range(6), target=0.99)
+
     keys = synthetic_keys(7)
     mu0, velocity = make_canonical(keys, np.asarray([0.84, 0.13, 0.59]), np.asarray([4.0, 3.0, 2.0]), np.asarray([0.1, 0.08, 0.06]), 20261201)
-    mu72 = canonical_at(mu0, velocity, 72)
-    mu72 -= mu72.mean(axis=0, keepdims=True)
-    length = calibrate_kernel_length(mu72)
+    mu_cen_frames = []
+    for frame_no in range(145):
+        mu = canonical_at(mu0, velocity, frame_no)
+        mu_cen_frames.append(mu - mu.mean(axis=0, keepdims=True))
+    length = calibrate_kernel_length(mu_cen_frames, D2_BETA, range(72, 145))
+    assert length == pytest.approx(21.846, abs=0.05)
+    theoretical = kernel_nn_score(mu_cen_frames, length, D2_BETA, range(72, 145))
+    np.testing.assert_allclose(theoretical, [0.515, 0.541, 0.444], atol=0.002)
     train, deviations = make_ou_training_set(
         "C2", keys, mu0, velocity, D2_BETA, D2_NOISE_STD, 13, 145, 20261202,
         kernel_length_um=length,
@@ -305,21 +350,19 @@ def test_m2_ou_O13_spatial_kernel_and_correlated_noise() -> None:
         next_state = by_frame[(state.embryo, state.frame + 1)]
         np.testing.assert_array_equal(train.migration.delta[row], next_state.pos[int(cell_idx)] - state.pos[int(cell_idx)])
 
-    left_blocks = []
-    right_blocks = []
-    for frame_no in range(100, 145):
+    left_blocks = [[] for _ in range(3)]
+    right_blocks = [[] for _ in range(3)]
+    for frame_no in range(72, 145):
         mu = canonical_at(mu0, velocity, frame_no)
         mu -= mu.mean(axis=0, keepdims=True)
         distances = np.linalg.norm(mu[:, None, :] - mu[None, :, :], axis=2)
         np.fill_diagonal(distances, np.inf)
         neighbors = np.argpartition(distances, 6, axis=1)[:, :6]
         for axis in range(3):
-            left_blocks.append(np.repeat(deviations[:, frame_no, :, axis][:, :, None], 6, axis=2))
-            right_blocks.append(deviations[:, frame_no, neighbors, axis])
-    left = np.concatenate([item.reshape(-1) for item in left_blocks])
-    right = np.concatenate([item.reshape(-1) for item in right_blocks])
-    corr = np.corrcoef(left, right)[0, 1]
-    assert 0.15 <= corr <= 0.30
+            left_blocks[axis].append(np.repeat(deviations[:, frame_no, :, axis][:, :, None], 6, axis=2).reshape(-1))
+            right_blocks[axis].append(deviations[:, frame_no, neighbors, axis].reshape(-1))
+    measured = [float(np.corrcoef(np.concatenate(left), np.concatenate(right))[0, 1]) for left, right in zip(left_blocks, right_blocks, strict=True)]
+    assert np.all((np.asarray(measured) >= 0.4) & (np.asarray(measured) <= 0.6)), measured
 
 
 def test_m2_ou_O14_synthetic_anchor_tables_are_full_and_loo_means() -> None:
