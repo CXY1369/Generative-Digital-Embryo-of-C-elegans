@@ -11,13 +11,14 @@ import pandas as pd
 import pytest
 import torch
 
-from embryo4d.baselines.base import B2TestInputs, build_b2_test_inputs
+from embryo4d.baselines.base import B2TestInputs, TrainTables, build_b2_test_inputs
 from embryo4d.baselines.l2 import L2Generator
 from embryo4d.eval.harness_m2 import build_inner_split, build_unit_train_tables, load_harness_data
 from embryo4d.eval.runner import _validate_sample_output_completeness
 from embryo4d.models.features import B2EventCursor, DT_MIN, CellAttrs, DivisionRecord, FrameState, apply_lineage_step, build_training_set, t0_attrs_b2
 from embryo4d.models.anchor import CausalAnchor, centered_anchor, loo_causal_anchors
 from embryo4d.models.generator import M2Generator
+from embryo4d.models.division import DivisionOperator
 from embryo4d.models.migration import MigrationNet, MigrationOperator
 
 
@@ -545,6 +546,14 @@ def test_m2_generator_GA2_migration_metadata_target_and_legacy_default(real_bund
 def test_m2_generator_D8_c53_configuration_contract(real_bundle) -> None:
     valid = M2Generator("B2", "m2", "m2", 0, 53, real_bundle["data"].embryos, base_c=50, migration_input="anchor_deviation")
     valid._validate_fit(real_bundle["train_tables"], real_bundle["registration"], "B2", "centered")
+    empty_b1 = TrainTables(
+        trajectories=pd.DataFrame(), cells=pd.DataFrame(), events=pd.DataFrame(), last_frames={}, mode="B1"
+    )
+    empty_registration = {"train_embryos": [], "train_envelopes": {}}
+    for group in ("A", "B1", "C1"):
+        invalid = M2Generator(group, "m2", "m2", 0, 53, [], base_c=50, migration_input="anchor_deviation")
+        with pytest.raises(ValueError, match="anchor_deviation"):
+            invalid._validate_fit(empty_b1, empty_registration, "B1", "centered")
     for kwargs, message in (
         ({"group": "A"}, "group"),
         ({"multistep": True}, "multistep"),
@@ -585,13 +594,55 @@ def test_m2_generator_D9_legacy_position_metadata_and_nested_anchor_checks(real_
     )
     gen.fit(real_bundle["train_tables"], real_bundle["registration"], "B2", "centered")
 
+
+def test_m2_generator_D9_c53_metadata_mismatches_use_load_path(real_bundle, tmp_path) -> None:
+    training = build_training_set(real_bundle["train_tables"], real_bundle["registration"]["train_envelopes"])
+    deviation = __import__("embryo4d.models.anchor", fromlist=["build_deviation_set"]).build_deviation_set(
+        training, loo_causal_anchors(real_bundle["train_tables"])
+    )
+    base_generator = M2Generator(
+        "B2", "m2", "m2", 0, 53, real_bundle["data"].embryos,
+        hidden=8, epochs_div=1, epochs_mig=1, base_c=50, migration_input="anchor_deviation",
+    )
+    metadata = base_generator._expected_migration_metadata(real_bundle["train_embryos"], deviation.sigma_z)
+    metadata.update({"loss_curve": [1.0], "v0_curve": [], "finetune_result": None})
+    weight_path = tmp_path / "c53.pt"
+    torch.save(MigrationNet("B2", hidden=8, deviation_input=True).state_dict(), weight_path)
+
+    mutations = {
+        "missing_migration_input": lambda payload: payload.pop("migration_input"),
+        "extra_dim": lambda payload: payload.__setitem__("extra_dim", payload["extra_dim"] + 1),
+        "pos_scale_um": lambda payload: payload.__setitem__("pos_scale_um", payload["pos_scale_um"] + 1.0),
+        "anchor_kind": lambda payload: payload["anchor"].__setitem__("kind", "wrong"),
+        "anchor_train": lambda payload: payload["anchor"].__setitem__("train", "wrong"),
+        "anchor_inference": lambda payload: payload["anchor"].__setitem__("inference", "wrong"),
+        "anchor_extra": lambda payload: payload["anchor"].__setitem__("extra", True),
+        "anchor_missing": lambda payload: payload.pop("anchor"),
+        "migration_input": lambda payload: payload.__setitem__("migration_input", "position"),
+    }
+    for name, mutate in mutations.items():
+        payload = json.loads(json.dumps(metadata))
+        mutate(payload)
+        weight_path.with_suffix(".json").write_text(json.dumps(payload), encoding="utf-8")
+        gen = M2Generator(
+            "B2", "m2", "m2", 0, 53, real_bundle["data"].embryos,
+            hidden=8, epochs_div=1, epochs_mig=1, base_c=50, migration_input="anchor_deviation",
+            migration_weights=str(weight_path),
+        )
+        with pytest.raises(ValueError, match="migration weight metadata mismatch"):
+            gen.fit(real_bundle["train_tables"], real_bundle["registration"], "B2", "centered")
+
 class _AnchorStepStub:
     def __init__(self) -> None:
         self.seen = []
 
     def raw(self, state):
         self.seen.append(state)
-        return np.arange(len(state.attrs.keys) * 3, dtype=np.float64).reshape(len(state.attrs.keys), 3) + state.t_min, np.ones(len(state.attrs.keys), dtype=bool)
+        values = np.asarray([
+            [sum((index + 1) * ord(char) for index, char in enumerate(str(key))), len(str(key)) ** 2, float(index)]
+            for index, key in enumerate(state.attrs.keys)
+        ], dtype=np.float64)
+        return values + state.t_min, np.ones(len(state.attrs.keys), dtype=bool)
 
 
 class _DeviationStepMigration:
@@ -620,11 +671,13 @@ def test_m2_generator_D10_step_uses_current_and_next_anchor() -> None:
         gen._make_rngs(7),
     )
     assert out.attrs.keys == ("P1", "C", "P3", "ABa", "ABp")
-    a0, _ = centered_anchor(anchor, frame)
+    raw0, _ = anchor.raw(frame)
+    a0 = raw0 - raw0.mean(axis=0, keepdims=True)
     next_anchor_state = FrameState(
         "syn", 1, DT_MIN, out.attrs, np.zeros_like(out.pos),
     )
-    a1, _ = centered_anchor(anchor, next_anchor_state)
+    raw1, _ = anchor.raw(next_anchor_state)
+    a1 = raw1 - raw1.mean(axis=0, keepdims=True)
     first, second = gen.division_op.outputs[0]
     daughters = np.stack([first, second], axis=1).reshape((-1, 3))
     raw_expected = np.concatenate(
@@ -636,17 +689,29 @@ def test_m2_generator_D10_step_uses_current_and_next_anchor() -> None:
     np.testing.assert_array_equal(migration.anchors[0], a0)
     assert anchor.seen[-1].frame == 1
     assert anchor.seen[-1].t_min == pytest.approx(DT_MIN)
+    assert anchor.seen[-1].attrs.keys == out.attrs.keys
+    for key, birth in zip(out.attrs.keys, out.attrs.birth_t_min, strict=True):
+        if key in {"C", "P3", "ABa", "ABp"}:
+            event = next(record for record in (DivisionRecord(0.5, "P2", ("C", "P3")), DivisionRecord(0.7, "AB", ("ABa", "ABp"))) if key in record.daughter_keys)
+            assert birth == pytest.approx(event.t_min)
 
 
 def test_m2_generator_D11_c53_self_training_uses_loo_anchor_and_seed(real_bundle, monkeypatch) -> None:
     calls = []
+    division_calls = []
     real_fit = MigrationOperator.fit
+    real_division_fit = DivisionOperator.fit
 
     def record_fit(self, *args, **kwargs):
         calls.append(dict(kwargs))
         return real_fit(self, *args, **kwargs)
 
+    def record_division_fit(self, *args, **kwargs):
+        division_calls.append(dict(kwargs))
+        return real_division_fit(self, *args, **kwargs)
+
     monkeypatch.setattr(MigrationOperator, "fit", record_fit)
+    monkeypatch.setattr(DivisionOperator, "fit", record_division_fit)
     gen = M2Generator(
         "B2", "m2", "m2", 0, 53, real_bundle["data"].embryos,
         epochs_div=1, epochs_mig=1, hidden=8, base_c=50, migration_input="anchor_deviation",
@@ -657,6 +722,8 @@ def test_m2_generator_D11_c53_self_training_uses_loo_anchor_and_seed(real_bundle
     assert calls[0]["sigma_aug_um"] == 0.5
     assert calls[0]["target_mode"] == "clean"
     assert calls[0]["deviation"] is not None
+    assert len(division_calls) == 1
+    assert division_calls[0]["seed"] == gen._seed(50)
     train = build_training_set(real_bundle["train_tables"], real_bundle["registration"]["train_envelopes"])
     loo = loo_causal_anchors(real_bundle["train_tables"])
     source = loo[real_bundle["train_embryos"][0]]

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -20,15 +22,23 @@ from embryo4d.models.features import (
     torch_frame_features,
 )
 from embryo4d.models.anchor import DeviationSet
+from embryo4d.models.anchor import SyntheticAnchor, build_deviation_set
 from embryo4d.baselines.base import TrainTables
-from embryo4d.models.migration import MigrationNet, MigrationOperator, make_migration_batch
-from embryo4d.models.networks import collate_frames
+from embryo4d.models.division import DivisionNet
+from embryo4d.models.migration import (
+    C_MIGRATION_BATCH_FRAMES,
+    MIGRATION_BATCH_SIZE,
+    MigrationNet,
+    MigrationOperator,
+    make_migration_batch,
+)
+from embryo4d.models.networks import TorchFeatures, collate_frames
 
 
 def _train(group: str, n_frames: int = 6) -> TrainingSet:
     keys = (
         ("AB", "P1", "EMS", "P2", "ABa", "ABp", "ABal", "ABar")
-        if group == "C2"
+        if group in {"B2", "C2"}
         else ("ABa", "ABp", "EMS", "P2", "ABa.c0", "ABa.c1", "ABp.c0", "ABp.c1")
     )
     attrs = CellAttrs(
@@ -55,7 +65,7 @@ def _train(group: str, n_frames: int = 6) -> TrainingSet:
     empty_i = np.empty(0, dtype=np.int64)
     empty_v = np.empty((0, 3), dtype=np.float64)
     return TrainingSet(
-        "B2" if group == "C2" else "B1",
+        "B2" if group in {"B2", "C2"} else "B1",
         "centered",
         ("syn",),
         tuple(frames),
@@ -279,6 +289,282 @@ def test_m2_migration_07_synthetic_ou_response_is_in_range(group: str) -> None:
         slope[direction] = (plus_value[direction] - minus_value[direction]) / 2.0
     assert np.all(slope >= np.minimum(0.6 * beta, 1.4 * beta))
     assert np.all(slope <= np.maximum(0.6 * beta, 1.4 * beta))
+
+
+def _d7_deviation_training(group: str = "B2", n_frames: int = 400) -> tuple[TrainingSet, SyntheticAnchor]:
+    state = _sixteen_cell_state(group)
+    rng = np.random.default_rng(20261130)
+    n_cells = len(state.attrs.keys)
+    mu0 = rng.normal(0.0, 2.0, size=(n_cells, 3))
+    mu0 -= mu0.mean(axis=0, keepdims=True)
+    velocity = rng.normal(0.0, 0.05, size=(n_cells, 3))
+    velocity -= velocity.mean(axis=0, keepdims=True)
+    beta = np.full(3, -0.2, dtype=np.float64)
+    frames: list[FrameState] = []
+    frame_idx: list[int] = []
+    cell_idx: list[int] = []
+    deltas: list[np.ndarray] = []
+    mu_table: dict[int, np.ndarray] = {}
+    deviation = rng.normal(0.0, 0.8, size=(n_cells, 3))
+    deviation -= deviation.mean(axis=0, keepdims=True)
+    positions: list[np.ndarray] = []
+    for frame in range(n_frames):
+        mu = mu0 + velocity * (frame - 200)
+        mu -= mu.mean(axis=0, keepdims=True)
+        mu_table[frame] = mu.copy()
+        position = mu + deviation
+        position -= position.mean(axis=0, keepdims=True)
+        positions.append(position.copy())
+        frames.append(FrameState("syn", frame, float(frame), state.attrs, position.copy()))
+        if frame + 1 < n_frames:
+            next_deviation = deviation + beta[None, :] * deviation + rng.normal(0.0, 0.3, size=(n_cells, 3))
+            next_mu = mu0 + velocity * (frame + 1 - 200)
+            next_mu -= next_mu.mean(axis=0, keepdims=True)
+            next_position = next_mu + next_deviation
+            next_position -= next_position.mean(axis=0, keepdims=True)
+            for cell in range(n_cells):
+                frame_idx.append(frame)
+                cell_idx.append(cell)
+                deltas.append(next_position[cell] - position[cell])
+            deviation = next_deviation
+    delta = np.asarray(deltas, dtype=np.float64)
+    train = TrainingSet(
+        "B2", "centered", ("syn",), tuple(frames),
+        MigrationSamples(np.asarray(frame_idx), np.asarray(cell_idx), delta),
+        DivisionSamples(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty((0, 3)), np.empty((0, 3))),
+        np.asarray([25.0, 17.0, 15.0]), delta.std(axis=0, ddof=0),
+    )
+    return train, SyntheticAnchor(mu_table, tuple(state.attrs.keys))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("group", ["B2", "C2"])
+def test_m2_migration_D7_deviation_fit_recovers_reply_response(group: str) -> None:
+    train, anchor = _d7_deviation_training(group)
+    deviation = build_deviation_set(train, {"syn": anchor})
+    operator = MigrationOperator(group, hidden=64, deviation_input=True)
+    epochs = 600 if group == "B2" else 100
+    if group == "B2":
+        steps = math.ceil(len(train.migration.delta) / MIGRATION_BATCH_SIZE) * epochs
+        assert steps >= 1000
+    else:
+        n_frames = len(np.unique(train.migration.frame_idx))
+        steps = math.ceil(n_frames / C_MIGRATION_BATCH_FRAMES) * epochs
+        assert steps >= 4000
+    losses = operator.fit(train, 0.0, epochs, seed=20261231, deviation=deviation)
+    assert operator.net is not None
+    beta = np.full(3, -0.2, dtype=np.float64)
+    rng = np.random.default_rng(20270101)
+    slopes: list[np.ndarray] = []
+    attrs = train.frames[0].attrs
+
+    def sample_many(state: FrameState, cell: int, pos: np.ndarray, seed: int) -> np.ndarray:
+        features = encode_frame(state, group, train.envelope_axes, pos=pos)
+        anchor_raw = anchor.table[frame]
+        anchor_one = anchor_raw - anchor_raw.mean(axis=0, keepdims=True)
+        if group == "C2":
+            tf = collate_frames([features] * 64)
+            moving_idx = np.asarray([offset * len(attrs.keys) + cell for offset in range(64)], dtype=np.int64)
+            anchor_batch = torch.as_tensor(np.tile(anchor_one, (64, 1)), dtype=torch.float32)
+        else:
+            selected = features.x_rel[[cell]]
+            selected_scalars = features.scalars[[cell]]
+            tf_one = collate_frames([
+                type(features)(
+                    selected,
+                    selected_scalars,
+                    None if features.b1_ancestor is None else features.b1_ancestor[[cell]],
+                    None if features.b2_root is None else features.b2_root[[cell]],
+                    None if features.b2_letters is None else features.b2_letters[[cell]],
+                    None if features.b2_special is None else features.b2_special[[cell]],
+                    None,
+                )
+            ])
+            tf = TorchFeatures(
+                x_rel=tf_one.x_rel.repeat((64, 1)),
+                scalars=tf_one.scalars.repeat((64, 1)),
+                b1_ancestor=None if tf_one.b1_ancestor is None else tf_one.b1_ancestor.repeat((64, 1)),
+                b2_root=None if tf_one.b2_root is None else tf_one.b2_root.repeat(64),
+                b2_letters=None if tf_one.b2_letters is None else tf_one.b2_letters.repeat((64, 1)),
+                b2_special=None if tf_one.b2_special is None else tf_one.b2_special.repeat(64),
+                nbr=None,
+            )
+            moving_idx = np.arange(64, dtype=np.int64)
+            anchor_batch = torch.as_tensor(np.repeat(anchor_one[[cell]], 64, axis=0), dtype=torch.float32)
+        with torch.no_grad():
+            return operator._sample_torch(
+                tf, moving_idx, torch.Generator().manual_seed(seed), anchor_cen=anchor_batch
+            ).detach().cpu().numpy()
+
+    for axis in range(3):
+        slopes.clear()
+        for sample_no in range(64):
+            frame = 350 + (sample_no % 50)
+            mu = anchor.table[frame]
+            d = rng.normal(0.0, 0.8, size=(len(attrs.keys), 3))
+            pos = mu + d
+            pos -= pos.mean(axis=0, keepdims=True)
+            state = FrameState("new", frame, float(frame), attrs, pos)
+            cell = sample_no % len(attrs.keys)
+            plus = pos.copy()
+            minus = pos.copy()
+            plus[cell, axis] += 0.5
+            minus[cell, axis] -= 0.5
+            plus_value = sample_many(state, cell, plus, 7000 + sample_no)
+            minus_value = sample_many(state, cell, minus, 7000 + sample_no)
+            slopes.append((plus_value[:, axis].mean() - minus_value[:, axis].mean()) / (2.0 * 0.5 * (1.0 - 1.0 / len(attrs.keys))))
+        estimated = np.asarray(slopes)
+        slope = float(np.mean(estimated))
+        assert min(0.6 * beta[axis], 1.4 * beta[axis]) <= slope <= max(0.6 * beta[axis], 1.4 * beta[axis]), (
+            f"group={group} axis={axis} beta_hat={slope} steps={steps} "
+            f"losses_first_last={losses[0], losses[-1]}"
+        )
+
+
+def _position_probe_batches(train: TrainingSet, group: str) -> list[tuple[FrameState, int, np.ndarray]]:
+    attrs = train.frames[0].attrs
+    rng = np.random.default_rng(20270101)
+    result = []
+    for sample_no in range(64):
+        frame = 400 + (sample_no % 50)
+        pos = rng.normal(0.0, 0.8, size=(len(attrs.keys), 3))
+        pos -= pos.mean(axis=0, keepdims=True)
+        result.append((FrameState("new", frame, float(frame), attrs, pos), sample_no % len(attrs.keys), pos))
+    return result
+
+
+def _sample_position_many(operator: MigrationOperator, state: FrameState, group: str, cell: int, pos: np.ndarray, seed: int) -> np.ndarray:
+    features = encode_frame(state, group, np.asarray([10.0, 11.0, 12.0]), pos=pos)
+    if group == "C2":
+        tf = collate_frames([features] * 64)
+        moving = np.asarray([offset * len(state.attrs.keys) + cell for offset in range(64)], dtype=np.int64)
+    else:
+        selected = features.x_rel[[cell]]
+        tf_one = collate_frames([type(features)(
+            selected,
+            features.scalars[[cell]],
+            None if features.b1_ancestor is None else features.b1_ancestor[[cell]],
+            None if features.b2_root is None else features.b2_root[[cell]],
+            None if features.b2_letters is None else features.b2_letters[[cell]],
+            None if features.b2_special is None else features.b2_special[[cell]],
+            None,
+        )])
+        tf = TorchFeatures(
+            x_rel=tf_one.x_rel.repeat((64, 1)),
+            scalars=tf_one.scalars.repeat((64, 1)),
+            b1_ancestor=None if tf_one.b1_ancestor is None else tf_one.b1_ancestor.repeat((64, 1)),
+            b2_root=None if tf_one.b2_root is None else tf_one.b2_root.repeat(64),
+            b2_letters=None if tf_one.b2_letters is None else tf_one.b2_letters.repeat((64, 1)),
+            b2_special=None if tf_one.b2_special is None else tf_one.b2_special.repeat(64),
+            nbr=None,
+        )
+        moving = np.arange(64, dtype=np.int64)
+    with torch.no_grad():
+        return operator._sample_torch(tf, moving, torch.Generator().manual_seed(seed), z_scale=0.0).detach().cpu().numpy()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("group", ["A", "C2"])
+def test_m2_migration_M4_synthetic_ou_fit_recovers_reply_response(group: str) -> None:
+    train = _fit_training_set(group, "ou")
+    epochs = 100 if group == "C2" else 600
+    steps = math.ceil(len(np.unique(train.migration.frame_idx)) / C_MIGRATION_BATCH_FRAMES) * epochs if group == "C2" else math.ceil(len(train.migration.delta) / MIGRATION_BATCH_SIZE) * epochs
+    assert steps >= (4000 if group == "C2" else 1000)
+    operator = MigrationOperator(group, hidden=64)
+    losses = operator.fit(train, 0.0, epochs, seed=20261231)
+    assert operator.net is not None
+    beta = -0.2
+    probes = _position_probe_batches(train, group)
+    estimates = []
+    for axis in range(3):
+        slopes = []
+        for sample_no, (state, cell, pos) in enumerate(probes):
+            plus = pos.copy()
+            minus = pos.copy()
+            plus[cell, axis] += 0.5
+            minus[cell, axis] -= 0.5
+            plus_value = _sample_position_many(operator, state, group, cell, plus, 7000 + sample_no)
+            minus_value = _sample_position_many(operator, state, group, cell, minus, 7000 + sample_no)
+            slopes.append((plus_value[:, axis].mean() - minus_value[:, axis].mean()) / (2.0 * 0.5 * (1.0 - 1.0 / 16.0)))
+        estimates.append(float(np.mean(slopes)))
+    assert np.all(np.asarray(estimates) >= min(0.6 * beta, 1.4 * beta)), (group, estimates, steps, losses[0], losses[-1])
+    assert np.all(np.asarray(estimates) <= max(0.6 * beta, 1.4 * beta)), (group, estimates, steps, losses[0], losses[-1])
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("group", ["A", "C2"])
+def test_m2_migration_M4b_noisy_current_uses_augmented_response(group: str) -> None:
+    train = _fit_training_set(group, "ou")
+    epochs = 100 if group == "C2" else 600
+    steps = math.ceil(len(np.unique(train.migration.frame_idx)) / C_MIGRATION_BATCH_FRAMES) * epochs if group == "C2" else math.ceil(len(train.migration.delta) / MIGRATION_BATCH_SIZE) * epochs
+    assert steps >= (4000 if group == "C2" else 1000)
+    noisy = MigrationOperator(group, hidden=64)
+    clean = MigrationOperator(group, hidden=64)
+    noisy.fit(train, 0.5, epochs, seed=20261231, target_mode="noisy_current")
+    clean.fit(train, 0.5, epochs, seed=20261231, target_mode="clean")
+    assert noisy.net is not None and clean.net is not None
+    beta = np.full(3, -0.2)
+    sigma_eq_sq = np.asarray([np.concatenate([state.pos[:, axis] for state in train.frames]).var(ddof=0) for axis in range(3)])
+    beta_a = (beta * sigma_eq_sq - 0.5**2) / (sigma_eq_sq + 0.5**2)
+    estimates = []
+    clean_estimates = []
+    probes = _position_probe_batches(train, group)
+    for axis in range(3):
+        noisy_slopes = []
+        clean_slopes = []
+        for sample_no, (state, cell, pos) in enumerate(probes):
+            plus = pos.copy()
+            minus = pos.copy()
+            plus[cell, axis] += 0.5
+            minus[cell, axis] -= 0.5
+            noisy_slopes.append((_sample_position_many(noisy, state, group, cell, plus, 7000 + sample_no)[:, axis].mean() - _sample_position_many(noisy, state, group, cell, minus, 7000 + sample_no)[:, axis].mean()) / (2.0 * 0.5 * (1.0 - 1.0 / 16.0)))
+            clean_slopes.append((_sample_position_many(clean, state, group, cell, plus, 7000 + sample_no)[:, axis].mean() - _sample_position_many(clean, state, group, cell, minus, 7000 + sample_no)[:, axis].mean()) / (2.0 * 0.5 * (1.0 - 1.0 / 16.0)))
+        estimates.append(float(np.mean(noisy_slopes)))
+        clean_estimates.append(float(np.mean(clean_slopes)))
+    estimates = np.asarray(estimates)
+    clean_estimates = np.asarray(clean_estimates)
+    assert np.all(estimates >= np.minimum(0.5 * beta_a, 1.5 * beta_a)), (group, estimates, beta_a)
+    assert np.all(estimates <= np.maximum(0.5 * beta_a, 1.5 * beta_a)), (group, estimates, beta_a)
+    assert np.all(np.abs(estimates) > 2.0 * np.abs(clean_estimates)), (group, estimates, clean_estimates)
+
+
+@pytest.mark.slow
+def test_m2_migration_M5_finetune_uses_only_migration_and_reduces_fixed_rollout_loss(monkeypatch) -> None:
+    import embryo4d.models.migration as migration_module
+
+    tables = TrainTables(trajectories=pd.DataFrame(), cells=pd.DataFrame(), events=pd.DataFrame(), last_frames={"syn": 9}, mode="B1")
+    train = _fit_training_set("A", "constant", n_frames=10)
+    operator = MigrationOperator("A", hidden=8)
+    operator.fit(train, 0.0, 1, seed=20261231)
+    division = _finetune_division_stub()
+    division_before = {key: value.detach().clone() for key, value in division.net.state_dict().items()}
+    legal, _ = operator._legal_starts(train, tables)
+    starts = legal[:4]
+    assert len(starts) == 4
+
+    def rollout_loss() -> float:
+        generator = torch.Generator().manual_seed(20261231)
+        return float(np.mean([operator._rollout_window(train, tables, start, division, generator)[0].item() for start in starts]))
+
+    before = rollout_loss()
+    real_adamw = migration_module.AdamW
+    captured: dict[str, set[int]] = {}
+
+    def recording_adamw(parameters, *args, **kwargs):
+        params = list(parameters)
+        captured["ids"] = {id(parameter) for parameter in params}
+        return real_adamw(params, *args, **kwargs)
+
+    monkeypatch.setattr(migration_module, "AdamW", recording_adamw)
+    op_before = {key: value.detach().clone() for key, value in operator.net.state_dict().items()}
+    result = operator.finetune(tables, train, division, steps=200, n_start=4, horizon=4, seed=20261231)
+    after = rollout_loss()
+    assert len(result["losses"]) == 200
+    assert captured["ids"] == {id(parameter) for parameter in operator.net.parameters()}
+    assert all(not parameter.requires_grad for parameter in division.net.parameters())
+    assert all(torch.equal(division_before[key], value) for key, value in division.net.state_dict().items())
+    assert any(not torch.equal(op_before[key], value) for key, value in operator.net.state_dict().items())
+    assert after < before
 
 
 @pytest.mark.parametrize("group", ["A", "C2"])
@@ -521,49 +807,149 @@ def test_m2_migration_12_late_unconfirmed_daughters_do_not_leak_true_positions()
 
 def _deviation_for(train: TrainingSet, supervised: np.ndarray | None = None) -> DeviationSet:
     mask = np.ones(len(train.migration.delta), dtype=bool) if supervised is None else np.asarray(supervised, dtype=bool)
+    anchors = []
+    for frame_no, state in enumerate(train.frames):
+        anchor = np.arange(len(state.attrs.keys) * 3, dtype=np.float64).reshape(len(state.attrs.keys), 3) + frame_no
+        anchors.append(anchor - anchor.mean(axis=0, keepdims=True))
     delta = train.migration.delta + np.asarray([0.3, -0.2, 0.1], dtype=np.float64)
+    sigma_z = np.asarray([7.0, 8.0, 9.0], dtype=np.float64)
     return DeviationSet(
-        tuple(np.zeros_like(state.pos) for state in train.frames),
+        tuple(anchors),
         delta,
         mask,
-        delta[mask].std(axis=0, ddof=0),
+        sigma_z,
         {"10-40": 0, "50-90": int(np.count_nonzero(~mask)), "100-140": 0, "150-200": 0, "other": 0},
     )
 
 
-def test_m2_migration_D4_deviation_batch_filters_targets_and_preserves_rng() -> None:
-    train = _train("C2")
+@pytest.mark.parametrize("group", ["B2", "C2"])
+def test_m2_migration_D4_deviation_batch_filters_targets_and_preserves_rng(group: str) -> None:
+    train = _train(group)
     mask = np.ones(len(train.migration.delta), dtype=bool)
     mask[3] = False
     deviation = _deviation_for(train, mask)
     seed = 20261129
     ordinary_rng = np.random.default_rng(seed)
     deviation_rng = np.random.default_rng(seed)
-    batch = np.asarray([1, 0, 4], dtype=np.int64)
-    ordinary = make_migration_batch(train, batch, "C2", 2.0, ordinary_rng)
-    got = make_migration_batch(train, batch, "C2", 2.0, deviation_rng, deviation=deviation)
+    batch = np.asarray([17, 1, 9, 25, 3], dtype=np.int64) if group == "B2" else np.asarray([1, 0, 4], dtype=np.int64)
+    ordinary = make_migration_batch(train, batch, group, 2.0, ordinary_rng)
+    got = make_migration_batch(train, batch, group, 2.0, deviation_rng, deviation=deviation)
     assert ordinary_rng.bit_generator.state == deviation_rng.bit_generator.state
-    assert got[1].shape[1] == 8
-    assert got[2].numel() == 23
+    assert np.any(np.abs(np.concatenate(deviation.anchor_cen)) > 0.0)
+    if group == "B2":
+        ordered = batch[np.lexsort((batch, train.migration.frame_idx[batch]))]
+        sample_idx = ordered
+        ordered_frames = train.migration.frame_idx[ordered]
+        expected_cells = train.migration.cell_idx[ordered]
+        expected_tau_cols = ordinary[4].numpy()
+        np.testing.assert_allclose(got[1][:, 3].numpy(), expected_tau_cols, rtol=0.0, atol=0.0)
+    else:
+        ordered = np.sort(batch)
+        sample_idx = np.concatenate([np.flatnonzero(train.migration.frame_idx == frame) for frame in ordered])
+        ordered_frames = ordered
+        expected_cells = np.concatenate([
+            np.asarray(sorted(set(train.migration.cell_idx[train.migration.frame_idx == frame])), dtype=np.int64)
+            for frame in ordered
+        ])
+        np.testing.assert_allclose(got[1][:, 3:5].numpy(), ordinary[1][:, 3:5].numpy(), rtol=0.0, atol=0.0)
+    expected_rng = np.random.default_rng(seed)
+    full_noise_by_frame = {}
+    for frame in (np.unique(ordered_frames) if group == "B2" else ordered):
+        full_noise_by_frame[int(frame)] = expected_rng.normal(0.0, 2.0, size=train.frames[int(frame)].pos.shape)
+        if group == "C2":
+            expected_rng.uniform(0.0, 1.0)
+            expected_rng.normal(0.0, 1.0, size=(len(expected_cells) // len(ordered), 3))
+    expected_d = []
+    noise_offset = 0
+    if group == "B2":
+        frame_groups = [(int(frame), np.flatnonzero(ordered_frames == frame)) for frame in np.unique(ordered_frames)]
+    else:
+        frame_groups = [(int(frame), np.arange(np.count_nonzero(train.migration.frame_idx == frame))) for frame in ordered]
+    for frame, local_rows in frame_groups:
+        state = train.frames[frame]
+        noisy_centered = state.pos + full_noise_by_frame[frame]
+        noisy_centered -= noisy_centered.mean(axis=0, keepdims=True)
+        expected_d.append((noisy_centered[expected_cells[local_rows]] - deviation.anchor_cen[frame][expected_cells[local_rows]]) / 10.0)
+    expected_d = np.concatenate(expected_d, axis=0)
+    np.testing.assert_allclose(got[1][:, -3:].numpy(), expected_d.astype(np.float32), rtol=0.0, atol=1e-6)
+    keep = deviation.supervised[sample_idx]
+    np.testing.assert_array_equal(got[2].numpy(), np.flatnonzero(keep))
+    np.testing.assert_allclose(got[3].numpy(), deviation.delta_d[sample_idx][keep], rtol=0.0, atol=1e-7)
+    np.testing.assert_allclose(got[4].numpy(), ordinary[4].numpy()[keep], rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(got[5].numpy() / deviation.sigma_z, ordinary[5].numpy()[keep] / train.sigma_z, rtol=0.0, atol=1e-6)
     with pytest.raises(ValueError, match="target_mode"):
-        make_migration_batch(train, batch, "C2", 0.0, np.random.default_rng(1), target_mode="noisy_current", deviation=deviation)
+        make_migration_batch(train, batch, group, 0.0, np.random.default_rng(1), target_mode="noisy_current", deviation=deviation)
 
 
 def test_m2_migration_D5_deviation_dimensions() -> None:
     assert MigrationNet("B2", deviation_input=True).extra_dim == 7
     assert MigrationNet("C2", deviation_input=True).extra_dim == 8
-    assert MigrationNet("B2").backbone.encoder.in_dim == MigrationNet("B2", deviation_input=True).backbone.encoder.in_dim
+    for left, right in (
+        (MigrationNet("C2").backbone.encoder, MigrationNet("C2", deviation_input=True).backbone.encoder),
+        (MigrationNet("B2").backbone.encoder, MigrationNet("B2", deviation_input=True).backbone.encoder),
+    ):
+        assert {key: tuple(value.shape) for key, value in left.state_dict().items()} == {
+            key: tuple(value.shape) for key, value in right.state_dict().items()
+        }
+    weights = Path("runs/run_m2_probe_v2/weights_20261127_230000")
+    for group in ("B2", "C2"):
+        net = DivisionNet(group)
+        net.load_state_dict(torch.load(weights / f"div_{group}_c50.pt", map_location="cpu"))
 
 
-def test_m2_migration_D6_deviation_sample_requires_anchor_and_uses_network() -> None:
-    train = _train("C2")
-    op = MigrationOperator("C2", hidden=8, deviation_input=True)
-    op.fit(train, 0.0, 1, seed=20261129, deviation=_deviation_for(train))
-    feats = encode_frame(train.frames[0], "C2", train.envelope_axes)
+@pytest.mark.parametrize("group", ["B2", "C2"])
+def test_m2_migration_D6_deviation_sample_requires_anchor_and_uses_network(group: str) -> None:
+    train = _train(group)
+    feats = encode_frame(train.frames[0], group, train.envelope_axes)
+    tf = collate_frames([feats])
+    anchor_cen = np.arange(len(feats.x_rel) * 3, dtype=np.float64).reshape(len(feats.x_rel), 3)
+    anchor_cen -= anchor_cen.mean(axis=0, keepdims=True)
+    moving = np.asarray([1, 3], dtype=np.int64)
+
+    class Recorder(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.extras: list[torch.Tensor] = []
+
+        def forward(self, tf, extra):
+            del tf
+            self.extras.append(extra.detach().clone())
+            return torch.zeros((extra.shape[0], 3), dtype=torch.float32)
+
+    op = MigrationOperator(group, hidden=8, deviation_input=True)
+    recorder = Recorder()
+    op.net = recorder
+    op.sigma_z = np.asarray([2.0, 3.0, 4.0])
     with pytest.raises(ValueError, match="anchor_cen"):
-        op.sample(feats, np.arange(len(feats.x_rel)), torch.Generator().manual_seed(1))
-    position = MigrationOperator("C2", hidden=8)
-    position.net = torch.nn.Identity()
-    position.sigma_z = np.ones(3)
-    with pytest.raises(ValueError, match="anchor_cen"):
-        position.sample(feats, np.arange(len(feats.x_rel)), torch.Generator().manual_seed(1), anchor_cen=np.zeros_like(feats.x_rel))
+        op.sample(feats, moving, torch.Generator().manual_seed(1))
+    op._sample_torch(tf, moving, torch.Generator().manual_seed(2), z_scale=0.0, anchor_cen=anchor_cen)
+    assert len(recorder.extras) == 8
+    expected_d = (tf.x_rel.numpy() - anchor_cen) / 10.0
+    for extra in recorder.extras:
+        np.testing.assert_allclose(extra.numpy()[moving, -3:], expected_d[moving], rtol=0.0, atol=1e-6)
+    assert np.any(np.abs(anchor_cen) > 0.0)
+
+    torch.manual_seed(17)
+    op._sample_torch(tf, moving, torch.Generator().manual_seed(3), anchor_cen=anchor_cen)
+    after_deviation = torch.rand(1)
+    position = MigrationOperator(group, hidden=8)
+    position.net = Recorder()
+    position.sigma_z = op.sigma_z.copy()
+    torch.manual_seed(17)
+    position._sample_torch(tf, moving, torch.Generator().manual_seed(3))
+    after_position = torch.rand(1)
+    torch.testing.assert_close(after_deviation, after_position, rtol=0.0, atol=0.0)
+
+    with pytest.raises(ValueError, match="shape"):
+        op.sample(feats, moving, torch.Generator().manual_seed(4), anchor_cen=anchor_cen[:-1])
+    with pytest.raises(ValueError, match="finetune"):
+        op.finetune(None, None, None)
+
+    class Constant(torch.nn.Module):
+        def forward(self, tf, extra):
+            del tf
+            return torch.full((extra.shape[0], 3), 0.37, dtype=torch.float32)
+
+    op.net = Constant()
+    got = op._sample_torch(tf, moving, torch.Generator().manual_seed(5), z_scale=0.0, anchor_cen=anchor_cen)
+    np.testing.assert_allclose(got.numpy(), np.full((len(moving), 3), 0.37) * op.sigma_z, rtol=0.0, atol=1e-6)

@@ -970,9 +970,6 @@ def _single_step_diagnostics(
         group, 128, mig_path, np.asarray(metadata["sigma_z"], dtype=np.float64),
         deviation_input=config["migration_input"] == "anchor_deviation",
     )
-    rows_by_frame: dict[int, list[tuple[int, int]]] = {}
-    for row, (frame, cell) in enumerate(zip(v0.migration.frame_idx, v0.migration.cell_idx, strict=True)):
-        rows_by_frame.setdefault(int(frame), []).append((row, int(cell)))
     eligible = np.asarray([
         row for row, frame_idx in enumerate(v0.migration.frame_idx)
         if float(v0.frames[int(frame_idx)].t_min) <= 200.16
@@ -980,6 +977,11 @@ def _single_step_diagnostics(
     ], dtype=np.int64)
     if len(eligible) == 0:
         raise ValueError("no eligible single-step rows in the scoring window")
+    eligible_rows = set(int(row) for row in eligible)
+    rows_by_frame: dict[int, list[tuple[int, int]]] = {}
+    for row, (frame, cell) in enumerate(zip(v0.migration.frame_idx, v0.migration.cell_idx, strict=True)):
+        if row in eligible_rows:
+            rows_by_frame.setdefault(int(frame), []).append((row, int(cell)))
     all_rows = eligible
     rng = np.random.default_rng(20261127)
     chosen = rng.choice(all_rows, size=min(n_samples, len(all_rows)), replace=len(all_rows) < n_samples)
@@ -1347,6 +1349,7 @@ def run_diagnostic_item(
     weights_sha256: dict[str, str],
     params: dict[str, Any],
     timeout_s: float = 2400.0,
+    process_holder: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Run one diagnostic in an isolated process and cache only matching results."""
     expected = {"commit": commit, "weights_sha256": weights_sha256, "params": params}
@@ -1359,6 +1362,8 @@ def run_diagnostic_item(
     queue = context.Queue()
     process = context.Process(target=_diagnostic_child, args=(target, args, queue))
     process.start()
+    if process_holder is not None:
+        process_holder.append(process)
     process.join(timeout=float(timeout_s))
     if process.is_alive():
         process.terminate()

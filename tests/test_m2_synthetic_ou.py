@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -216,7 +217,7 @@ def _small_known_anchor_run(module, output_dir: Path) -> dict:
         max_workers=1,
         anchor="known",
         combos=[("B2", "clean", 0.5)],
-        overrides={"train_embryos": 2, "train_frames": 5, "roll_embryos": 2, "roll_steps": 2, "epochs": 1},
+        overrides={"train_embryos": 2, "train_frames": 5, "roll_embryos": 2, "roll_steps": 2, "epochs": 1, "probe_cells": 8, "probe_z": 8},
     )
 
 
@@ -345,13 +346,15 @@ def test_m2_ou_O15_deviation_combo_reports_declared_beta_and_true_rollout(tmp_pa
     payload = module.run_precheck(
         None, tmp_path, max_workers=1, anchor="known", model="deviation", noise="iid", beta_set="window",
         combos=[("C2", "clean", 0.5)],
-        overrides={"n_letters": 2, "hidden": 8, "train_embryos": 2, "train_frames": 5, "roll_embryos": 2, "roll_steps": 2, "epochs": 1},
+        overrides={"n_letters": 2, "hidden": 8, "train_embryos": 2, "train_frames": 5, "roll_embryos": 2, "roll_steps": 2, "epochs": 1, "probe_cells": 8, "probe_z": 8},
     )
     combo = json.loads((tmp_path / "combo_C2_clean_0p5_deviation_iid_window.json").read_text())
     np.testing.assert_allclose(combo["params"]["beta"], D2_BETA)
     assert combo["params"]["model"] == "deviation"
     np.testing.assert_allclose(combo["slope_ratio_to_beta"], np.asarray(combo["response_slope"]["measured"]) / D2_BETA)
-    assert combo["s_roll"] != combo["s_true"]
+    np.testing.assert_array_equal(combo["s_roll"], combo["s_roll_true_mu"])
+    assert combo["s_roll_inference_anchor"] is not None
+    assert not np.allclose(combo["s_roll_true_mu"], combo["s_roll_inference_anchor"])
     assert payload["constants"]["model"] == "deviation"
 
 
@@ -366,16 +369,23 @@ def test_m2_ou_O18_deviation_stop_boundaries_and_nonfinite() -> None:
         }
 
     assert module.d_precheck_decision(result())["stop"] is False
+    assert module.d_precheck_decision(result(ratios=(0.8, 1.25, 1.0)))["stop"] is False
     assert module.d_precheck_decision(result(ratios=(0.8 - 1e-9, 1.0, 1.0)))["stop"] is True
-    assert module.d_precheck_decision(result(stationary=(1.15 + 1e-9, 1.0, 1.0)))["stop"] is True
+    assert module.d_precheck_decision(result(ratios=(1.25 + 1e-9, 1.0, 1.0)))["stop"] is True
+    assert module.d_precheck_decision(result(stationary=(1.0, 1.15, 1.0)))["stop"] is False
+    assert module.d_precheck_decision(result(stationary=(1.0, 1.15 + 1e-9, 1.0)))["stop"] is True
+    assert module.d_precheck_decision(result(slope=(0.5, 1.4, 1.0)))["stop"] is False
     assert module.d_precheck_decision(result(slope=(0.5 - 1e-9, 1.0, 1.0)))["stop"] is True
+    assert module.d_precheck_decision(result(slope=(1.4 + 1e-9, 1.0, 1.0)))["stop"] is True
     for field in ("ratios", "slope_ratio_to_beta"):
+        for bad_value in (np.nan, np.inf, -np.inf):
+            bad = result()
+            bad[field][0] = bad_value
+            assert module.d_precheck_decision(bad)["stop"] is True
+    for bad_value in (np.nan, np.inf, -np.inf):
         bad = result()
-        bad[field][0] = np.nan
+        bad["roll_std_by_step"]["140"][0] = bad_value
         assert module.d_precheck_decision(bad)["stop"] is True
-    bad = result()
-    bad["roll_std_by_step"]["140"][0] = np.inf
-    assert module.d_precheck_decision(bad)["stop"] is True
 
 
 def test_m2_ou_O16_resume_validates_commit_and_complete_params(monkeypatch, tmp_path) -> None:
@@ -405,13 +415,15 @@ def test_m2_ou_O16_resume_validates_commit_and_complete_params(monkeypatch, tmp_
     )
     module.run_precheck(None, tmp_path, **{key: value for key, value in kwargs.items() if key != "config"})
     assert len(calls) == 2
+    assert {call[0] for call in calls} == {"B2", "C2"}
     calls.clear()
     module.run_precheck(None, tmp_path, **{key: value for key, value in kwargs.items() if key != "config"})
     assert calls == []
 
     path = tmp_path / "combo_B2_clean_0p5_deviation_iid_window.json"
+    original = json.loads(path.read_text())
     for field, value in (("commit", "0000000"), ("beta", [0.0, 0.0, 0.0]), ("noise_std", [0.0, 0.0, 0.0]), ("kernel_length_um", 1.0), ("beta_set", "all_time")):
-        payload = json.loads(path.read_text())
+        payload = json.loads(json.dumps(original))
         if field == "commit":
             payload[field] = value
         else:
@@ -420,14 +432,16 @@ def test_m2_ou_O16_resume_validates_commit_and_complete_params(monkeypatch, tmp_
         calls.clear()
         module.run_precheck(None, tmp_path, **{key: value for key, value in kwargs.items() if key != "config"})
         assert len(calls) == 1
+        assert calls[0][0] == "B2"
 
 
+@pytest.mark.slow
 def test_m2_ou_O17_position_combo_matches_golden_and_none_is_bitwise_legacy(tmp_path) -> None:
     module = _load_ou_script()
     result = module.run_precheck(
         None, tmp_path, max_workers=1, anchor="known", model="position", noise="iid", beta_set="window",
         combos=[("C2", "clean", 0.5)],
-        overrides={"train_embryos": 2, "train_frames": 5, "roll_embryos": 2, "roll_steps": 2, "epochs": 1},
+        overrides={"train_embryos": 2, "train_frames": 5, "roll_embryos": 2, "roll_steps": 2, "epochs": 1, "probe_cells": 8, "probe_z": 8},
     )
     got = json.loads((tmp_path / "combo_C2_clean_0p5.json").read_text())
     golden = json.loads((ROOT / "tests" / "fixtures" / "m2_ou_precheck_golden.json").read_text())
@@ -435,6 +449,8 @@ def test_m2_ou_O17_position_combo_matches_golden_and_none_is_bitwise_legacy(tmp_
     golden.pop("train_seconds", None)
     got.pop("commit", None)
     golden.pop("commit", None)
+    legacy_pos_sha256 = golden.pop("legacy_none_pos_sha256")
+    legacy_delta_sha256 = golden.pop("legacy_none_delta_sha256")
     assert got == golden
     keys, mu0, velocity = _canonical()
     first, _ = make_ou_training_set("C2", keys, mu0, velocity, OU_BETA, OU_NOISE_STD, 2, 5, 20261202, kernel_length_um=None)
@@ -442,4 +458,8 @@ def test_m2_ou_O17_position_combo_matches_golden_and_none_is_bitwise_legacy(tmp_
     for left, right in zip(first.frames, second.frames, strict=True):
         np.testing.assert_array_equal(left.pos, right.pos)
     np.testing.assert_array_equal(first.migration.delta, second.migration.delta)
+    pos_sha256 = hashlib.sha256(np.ascontiguousarray(np.asarray([state.pos for state in first.frames])).tobytes()).hexdigest()
+    delta_sha256 = hashlib.sha256(np.ascontiguousarray(first.migration.delta).tobytes()).hexdigest()
+    assert pos_sha256 == legacy_pos_sha256
+    assert delta_sha256 == legacy_delta_sha256
     assert result["constants"]["model"] == "position"

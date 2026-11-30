@@ -72,6 +72,8 @@ def _experiment_values(overrides: dict[str, Any] | None = None) -> dict[str, Any
         "fit_seed": FIT_SEED,
         "hidden": HIDDEN,
         "epochs": EPOCHS,
+        "probe_cells": 200,
+        "probe_z": 64,
         "beta": OU_BETA.copy(),
         "noise_std": OU_NOISE_STD.copy(),
         "envelope_axes": SYN_ENVELOPE_AXES.copy(),
@@ -113,7 +115,7 @@ def _combo_params(
         "sigma_v": np.asarray(sigma_v, dtype=np.float64).tolist(),
         "anchor": anchor,
     }
-    params.update({key: _json_value(value) for key, value in values.items()})
+    params.update({key: _json_value(value) for key, value in values.items() if key not in {"probe_cells", "probe_z"}})
     if model != "position":
         params.update({
             "model": model,
@@ -552,14 +554,14 @@ def _combo_task(args: tuple[Any, ...]) -> dict[str, Any]:
         values["roll_seed"],
         kernel_length_um=kernel_length_um,
     )
-    cells = np.random.default_rng(values["roll_seed"]).choice(len(keys), size=200, replace=True)
+    cells = np.random.default_rng(values["roll_seed"]).choice(len(keys), size=int(values["probe_cells"]), replace=True)
     if model == "deviation":
         assert inference_anchor is not None
         roll_anchor_cen, _ = centered_anchor(inference_anchor, roll_train.frames[0])
     else:
         roll_anchor_cen = None
     slopes, base = _probe_samples(
-        operator, roll_train.frames[0], group, cells, 64, values["roll_seed"], 1.0,
+        operator, roll_train.frames[0], group, cells, int(values["probe_z"]), values["roll_seed"], 1.0,
         anchor_cen=roll_anchor_cen,
     )
     s_true = deviations.reshape((-1, len(keys), 3)).std(axis=(0, 1), ddof=0)
@@ -569,6 +571,7 @@ def _combo_task(args: tuple[Any, ...]) -> dict[str, Any]:
     else:
         slope_formula = values["beta"] * s_true**2 / (s_true**2 + sigma**2)
     roll_deviations: list[np.ndarray] = []
+    roll_inference_deviations: list[np.ndarray] = []
     roll_positions: list[np.ndarray] = []
     by_step: dict[str, list[float]] = {}
     for embryo_no in range(values["roll_embryos"]):
@@ -601,13 +604,22 @@ def _combo_task(args: tuple[Any, ...]) -> dict[str, Any]:
             deviation = position - mu
             roll_deviations.append(deviation)
             roll_positions.append(position.copy())
+            if model == "deviation":
+                assert inference_anchor is not None
+                inference_anchor_k, _ = centered_anchor(inference_anchor, state)
+                roll_inference_deviations.append(position - inference_anchor_k)
             if (step_no + 1) % 10 == 0:
                 by_step[str(step_no + 1)] = [float(x) for x in deviation.std(axis=0, ddof=0)]
     roll_array = np.asarray(roll_deviations, dtype=np.float64).reshape((-1, len(keys), 3))
     roll_start = 100 if values["roll_steps"] >= 100 else max(0, values["roll_steps"] // 2)
     selected_roll = roll_array[(np.tile(np.arange(values["roll_steps"]), values["roll_embryos"]) >= roll_start)]
-    s_roll = selected_roll.std(axis=(0, 1), ddof=0)
-    ratios = s_roll / s_true
+    s_roll_true_mu = selected_roll.std(axis=(0, 1), ddof=0)
+    s_roll_inference_anchor = None
+    if model == "deviation":
+        inference_array = np.asarray(roll_inference_deviations, dtype=np.float64).reshape((-1, len(keys), 3))
+        selected_inference = inference_array[(np.tile(np.arange(values["roll_steps"]), values["roll_embryos"]) >= roll_start)]
+        s_roll_inference_anchor = selected_inference.std(axis=(0, 1), ddof=0)
+    ratios = s_roll_true_mu / s_true
     result = {
         "group": group,
         "target": target,
@@ -621,13 +633,19 @@ def _combo_task(args: tuple[Any, ...]) -> dict[str, Any]:
         "s_true": s_true.tolist(),
         "response_slope": {"measured": slopes.tolist(), "formula": slope_formula.tolist()},
         "single_step_std_ratio": (base.std(axis=(0, 1), ddof=0) / train.sigma_z).tolist(),
-        "s_roll": s_roll.tolist(),
+        "s_roll": s_roll_true_mu.tolist(),
         "ratios": ratios.tolist(),
         "score": float(np.mean(np.abs(np.log(ratios)))),
         "roll_std_by_step": by_step,
         "loss_curve": [float(x) for x in loss_curve],
         "train_seconds": float(train_seconds),
     }
+    if noise == "spatial":
+        result["kernel_length_um"] = float(kernel_length_um)
+        result["kernel_calibration"] = "lagged_centered_6nn_f72_144"
+    if model == "deviation":
+        result["s_roll_true_mu"] = s_roll_true_mu.tolist()
+        result["s_roll_inference_anchor"] = None if s_roll_inference_anchor is None else s_roll_inference_anchor.tolist()
     if noise == "spatial":
         learned_pairs = [[] for _ in range(3)]
         true_pairs = [[] for _ in range(3)]

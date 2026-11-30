@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from embryo4d.models.features import CellAttrs, DivisionSamples, FrameState, MigrationSamples, TrainingSet, encode_frame
+from embryo4d.models.anchor import DeviationSet
 from embryo4d.models.migration import MigrationOperator
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -366,6 +367,16 @@ def test_m2_scripts_O20_gate_preview_and_g2_stop_boundaries() -> None:
             })
     preview = module.dev_gate_preview(rows, ["M2_C2_c53_b1", "M2_C2_c53_b2"], "L0", {"envelope_oob_macro": 2.0, "overlap_lt_p01_real_macro": 3.0}, 0.8)
     assert preview["generators"]["M2_C2_c53_b1"]["G2_oob"]["mean"] == 2.0
+    b2_bad = [dict(row, generator="M2_B2_c53_b1", envelope_oob_macro=2.0 + 1e-9) for row in rows[:3]]
+    b2_preview = module.dev_gate_preview(
+        b2_bad + rows[:3], ["M2_B2_c53_b1", "M2_C2_c53_b1"], "L0",
+        {"envelope_oob_macro": 2.0, "overlap_lt_p01_real_macro": 3.0}, 0.8,
+    )
+    assert b2_preview["generators"]["M2_B2_c53_b1"]["G2_oob"]["mean"] > 2.0
+    assert module.g2_stop(
+        b2_preview["generators"]["M2_C2_c53_b1"],
+        {"envelope_oob_macro": 2.0, "overlap_lt_p01_real_macro": 3.0},
+    )["stop"] is False
     assert module.g2_stop({"envelope_oob_macro": 2.0, "overlap_lt_p01_real_macro": 3.0}, {"envelope_oob_macro": 2.0, "overlap_lt_p01_real_macro": 3.0})["stop"] is False
     stop = module.g2_stop({"envelope_oob_macro": 2.0 + 1e-9, "overlap_lt_p01_real_macro": 3.0}, {"envelope_oob_macro": 2.0, "overlap_lt_p01_real_macro": 3.0})
     assert stop["stop"] is True and "envelope_oob_macro" in stop["reasons"][0]
@@ -391,41 +402,85 @@ def test_m2_scripts_O21_diagnostic_resume_and_timeout(tmp_path) -> None:
         time.sleep(value)
         return {"n": value}
 
+    process_holder = []
     with pytest.raises(TimeoutError, match="timed out"):
-        module.run_diagnostic_item(tmp_path / "slow.json", slow, (2,), commit="abc", weights_sha256={}, params={}, timeout_s=0.05)
+        module.run_diagnostic_item(
+            tmp_path / "slow.json", slow, (2,), commit="abc", weights_sha256={}, params={}, timeout_s=0.05,
+            process_holder=process_holder,
+        )
     assert (tmp_path / "slow.timed_out.json").is_file()
+    assert len(process_holder) == 1 and not process_holder[0].is_alive()
 
 
-def _field_state(frame: int, t_min: float, keys: tuple[str, ...], positions: list[list[float]]) -> FrameState:
+def _field_state(frame: int, t_min: float, keys: tuple[str, ...], positions: list[list[float]], embryo: str = "e0") -> FrameState:
     n = len(keys)
     attrs = CellAttrs(keys, np.zeros(n, dtype=np.int64), np.zeros(n), np.ones(n, dtype=bool))
-    return FrameState("e0", frame, t_min, attrs, np.asarray(positions, dtype=np.float64))
+    return FrameState(embryo, frame, t_min, attrs, np.asarray(positions, dtype=np.float64))
 
 
 def test_m2_scripts_O22_deviation_field_boundaries_and_pair_counts() -> None:
     module = _load("run_m2_probe_v2")
-    keys = ("AB", "P1", "EMS")
-    states = [
-        _field_state(0, 10.0, keys, [[1, 0, 0], [2, 0, 0], [3, 0, 0]]),
-        _field_state(1, 11.0, ("AB.a", "AB.p", "P1", "EMS"), [[1, 0, 0], [3, 0, 0], [2, 0, 0], [3, 0, 0]]),
-        _field_state(10, 20.0, keys, [[2, 0, 0], [4, 0, 0], [6, 0, 0]]),
-        _field_state(20, 50.0, keys, [[3, 0, 0], [6, 0, 0], [9, 0, 0]]),
-        _field_state(30, 100.0, keys, [[4, 0, 0], [8, 0, 0], [12, 0, 0]]),
-        _field_state(40, 150.0, keys, [[5, 0, 0], [10, 0, 0], [15, 0, 0]]),
-        _field_state(50, 200.0, keys, [[6, 0, 0], [12, 0, 0], [18, 0, 0]]),
+    n_pairs = 50
+    keys = tuple(f"c{i}" for i in range(2 * n_pairs))
+    positions = np.asarray([[float(i // 2) + 0.01 * (i % 2), 0.0, 0.0] for i in range(2 * n_pairs)])
+    rng = np.random.default_rng(20261231)
+    independent = rng.normal(size=2 * n_pairs)
+    field_deviation = np.column_stack([
+        np.repeat(np.arange(1.0, n_pairs + 1.0), 2),
+        independent,
+        rng.normal(size=2 * n_pairs),
+    ])
+    field_states = [
+        _field_state(0, 20.0, keys, positions.tolist(), "field"),
+        _field_state(1, 40.0, keys, positions.tolist(), "field"),
+        _field_state(2, 50.0, keys, positions.tolist(), "field"),
     ]
-    anchors = {(state.embryo, state.frame): np.zeros_like(state.pos) for state in states}
+    states = field_states
+    anchors = {
+        (state.embryo, state.frame): state.pos - field_deviation
+        for state in field_states
+    }
+
+    persist_keys = ("p0", "p1")
+    persist_states = [
+        _field_state(0, 0.0, persist_keys, [[1, 0, 0], [2, 0, 0]], "persist"),
+        _field_state(10, 1.0, persist_keys, [[2, 0, 0], [4, 0, 0]], "persist"),
+        _field_state(30, 3.0, persist_keys, [[3, 0, 0], [6, 0, 0]], "persist"),
+    ]
+    states.extend(persist_states)
+    anchors.update({
+        (persist_states[0].embryo, persist_states[0].frame): np.zeros((2, 3)),
+        (persist_states[1].embryo, persist_states[1].frame): np.zeros((2, 3)),
+        (persist_states[2].embryo, persist_states[2].frame): np.zeros((2, 3)),
+    })
+    lineage_states = [
+        _field_state(0, 0.0, ("AB",), [[1, 0, 0]], "lineage"),
+        _field_state(1, 1.0, ("AB.a", "AB.p"), [[2, 0, 0], [2, 0, 0]], "lineage"),
+        _field_state(201, 201.0, ("AB.a", "AB.p"), [[4, 0, 0], [5, 0, 0]], "lineage"),
+    ]
+    states.extend(lineage_states)
+    anchors.update({
+        (lineage_states[0].embryo, lineage_states[0].frame): np.zeros((1, 3)),
+        (lineage_states[1].embryo, lineage_states[1].frame): np.zeros((2, 3)),
+        (lineage_states[2].embryo, lineage_states[2].frame): np.zeros((2, 3)),
+    })
     result = module.deviation_field_diagnostics(
         states,
         anchors,
-        events=[{"embryo": "e0", "mother": "AB", "daughter_1": "AB.a", "daughter_2": "AB.p", "t_div_min": 10.5}],
+        events=[
+            {"embryo": "lineage", "mother": "AB", "daughter_1": "AB.a", "daughter_2": "AB.p", "t_div_min": 0.5},
+            {"embryo": "lineage", "mother": "AB", "daughter_1": "AB.a", "daughter_2": "AB.p", "t_div_min": 0.5, "late_unconfirmed_2f": True},
+            {"embryo": "lineage", "mother": "AB", "daughter_1": "AB.a", "daughter_2": "AB.p", "t_div_min": 200.17},
+        ],
     )
-    assert result["nearest_neighbor"]["10-40"]["pairs"][0] > 0
+    assert result["nearest_neighbor"]["10-40"]["pairs"][0] == 2 * 2 * n_pairs * 6
+    assert result["nearest_neighbor"]["50-90"]["pairs"][0] == 2 * n_pairs * 6
+    assert result["nearest_neighbor"]["10-40"]["value"][0] > 0.99
+    assert abs(result["nearest_neighbor"]["10-40"]["value"][1]) < 0.2
     assert result["mother_to_child"]["pairs"] == 2
     assert result["mother_to_child"]["value"][0] == pytest.approx(2.0)
-    persistence_x = np.asarray([1, 2, 3, 2, 4, 6, 3, 6, 9, 4, 8, 12, 5, 10, 15], dtype=np.float64)
-    persistence_y = np.asarray([2, 4, 6, 3, 6, 9, 4, 8, 12, 5, 10, 15, 6, 12, 18], dtype=np.float64)
-    assert result["persistence"]["10"]["value"][0] == pytest.approx(float(np.sum(persistence_x * persistence_y) / np.sum(persistence_x * persistence_x)))
+    assert result["persistence"]["10"]["value"][0] == pytest.approx(2.0)
+    assert result["persistence"]["30"]["value"][0] == pytest.approx(3.0)
     one = _field_state(0, 40.0, ("AB",), [[1, 0, 0]])
     empty = module.deviation_field_diagnostics([one], {("e0", 0): np.zeros((1, 3))})
     assert np.isnan(empty["nearest_neighbor"]["10-40"]["value"][0])
@@ -454,6 +509,34 @@ def test_m2_scripts_O23_migration_v0_loss_uses_train_scales() -> None:
     expected = float(((torch.zeros_like(delta) - (delta - z)) ** 2).mean())
     assert got == pytest.approx(expected)
     assert got != pytest.approx(module._migration_v0_loss(net, v0, "B2"))
+
+
+def test_m2_scripts_O23_c53_callback_uses_deviation_train_sigma(monkeypatch) -> None:
+    module = _load("run_m2_probe_v2")
+    train_sigma = np.asarray([1.0, 2.0, 3.0])
+    v0_sigma = np.asarray([9.0, 9.0, 9.0])
+    deviation_train = DeviationSet((), np.zeros((0, 3)), np.zeros(0, dtype=bool), train_sigma, {})
+    deviation_v0 = DeviationSet((), np.zeros((0, 3)), np.zeros(0, dtype=bool), v0_sigma, {})
+    seen = []
+
+    class StubOperator:
+        def __init__(self, *args, **kwargs):
+            self.net = object()
+
+        def fit(self, *args, on_epoch_end=None, **kwargs):
+            if on_epoch_end is not None:
+                on_epoch_end(0, self.net)
+            return [0.0]
+
+    def fake_loss(net, v0, group, *, train=None, deviation=None):
+        seen.append(np.asarray(deviation.sigma_z).copy())
+        return 0.0
+
+    monkeypatch.setattr(module, "MigrationOperator", StubOperator)
+    monkeypatch.setattr(module, "_migration_v0_loss", fake_loss)
+    module._train_c53_migration(object(), object(), "B2", deviation_train, deviation_v0, 123)
+    assert len(seen) == 1
+    np.testing.assert_array_equal(seen[0], train_sigma)
 
 
 def _d_validation_fixture(module, tmp_path):
@@ -492,6 +575,16 @@ def test_m2_scripts_O24_d_startup_checks(tmp_path, monkeypatch) -> None:
     with pytest.raises(ValueError, match="deviation/iid/window"):
         module._validate_d_inputs(None, data, c50, threshold, precheck)
     precheck_data["constants"]["model"] = "deviation"
+    precheck_data["constants"]["noise"] = "ar1"
+    precheck.write_text(json.dumps(precheck_data))
+    with pytest.raises(ValueError, match="deviation/iid/window"):
+        module._validate_d_inputs(None, data, c50, threshold, precheck)
+    precheck_data["constants"]["noise"] = "iid"
+    precheck_data["constants"]["beta_set"] = "all_time"
+    precheck.write_text(json.dumps(precheck_data))
+    with pytest.raises(ValueError, match="deviation/iid/window"):
+        module._validate_d_inputs(None, data, c50, threshold, precheck)
+    precheck_data["constants"]["beta_set"] = "window"
     precheck_data["constants"]["beta"][0] += 1e-6
     precheck.write_text(json.dumps(precheck_data))
     with pytest.raises(ValueError, match="beta mismatch"):
@@ -522,6 +615,36 @@ def test_m2_scripts_O24_d_startup_checks(tmp_path, monkeypatch) -> None:
     mig_path.with_suffix(".json").write_text(json.dumps({"seed": 1, "sigma_z": [1, 1, 1]}))
     with pytest.raises(ValueError, match="c50 migration seed"):
         module._validate_d_inputs(None, data, c50, threshold, precheck)
+
+    # Exercise the real run_d startup path: the rejection must happen before training/output setup.
+    mig_path.with_suffix(".json").write_text(json.dumps({"seed": 20261130 + 10000 * module.GROUPS["B2"].generator_idx + 50, "sigma_z": [1, 1, 1]}))
+    precheck_data["d_decision"]["stop"] = True
+    precheck.write_text(json.dumps(precheck_data))
+    monkeypatch.setattr(module, "load_harness_data", lambda config: data)
+    monkeypatch.setattr(module, "_build_fold0_training", lambda data: pytest.fail("training reached before startup rejection"))
+    with pytest.raises(RuntimeError, match="d_decision.stop"):
+        module.run_d(None, tmp_path / "run_d_stop", tmp_path / "weights", c50, threshold, precheck, 1, 1)
+
+    # Once validation passes, a scoring-window unsupervised row is still a run_d startup rejection.
+    precheck_data["d_decision"]["stop"] = False
+    precheck.write_text(json.dumps(precheck_data))
+    attrs = CellAttrs(("AB",), np.zeros(1, dtype=np.int64), np.zeros(1), np.ones(1, dtype=bool))
+    frame = FrameState("e0", 0, 200.0, attrs, np.zeros((1, 3)))
+    tiny = TrainingSet(
+        "B2", "centered", ("e0",), (frame,),
+        MigrationSamples(np.asarray([0]), np.asarray([0]), np.zeros((1, 3))),
+        DivisionSamples(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty((0, 3)), np.empty((0, 3))),
+        np.ones(3), np.ones(3),
+    )
+    bad_deviation = SimpleNamespace(
+        supervised=np.asarray([False]), delta_d=np.zeros((1, 3)), sigma_z=np.ones(3), dropped_by_window={}
+    )
+    monkeypatch.setattr(module, "_build_fold0_training", lambda data: ([], [], object(), object(), tiny, tiny))
+    monkeypatch.setattr(module, "CausalAnchor", SimpleNamespace(fit=lambda tables: object()))
+    monkeypatch.setattr(module, "loo_causal_anchors", lambda tables: {})
+    monkeypatch.setattr(module, "build_deviation_set", lambda train, sources: bad_deviation)
+    with pytest.raises(RuntimeError, match="scoring window contains supervised=False"):
+        module.run_d(None, tmp_path / "run_d_window", tmp_path / "weights2", c50, threshold, precheck, 1, 1)
     assert module._window_has_unsupervised(
         SimpleNamespace(frames=[FrameState("e0", 0, 200.0, CellAttrs(("AB",), np.zeros(1, dtype=np.int64), np.zeros(1), np.ones(1, dtype=bool)), np.zeros((1, 3)))], migration=MigrationSamples(np.asarray([0]), np.asarray([0]), np.zeros((1, 3)))),
         SimpleNamespace(supervised=np.asarray([False])),
@@ -570,6 +693,60 @@ def test_m2_scripts_O25_and_P5_single_step_filters_rows_and_targets_cell(monkeyp
     result = module._single_step_diagnostics(data, weights, "c53", "B2", n_samples=8, n_z=2)
     assert result["n_samples"] == 1
     assert all(indices == [1] for indices, _ in seen)
+
+
+def test_m2_scripts_P5_known_response_uses_three_moving_cells_and_delta_d(monkeypatch, tmp_path) -> None:
+    module = _load("run_m2_probe_v2")
+    keys = ("AB", "ABa", "ABp", "EMS")
+    attrs = CellAttrs(keys, np.zeros(4, dtype=np.int64), np.zeros(4), np.ones(4, dtype=bool))
+    positions = np.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
+    frames = (FrameState("v0", 0, 200.0, attrs, positions),)
+    migration = MigrationSamples(np.zeros(4, dtype=np.int64), np.arange(4, dtype=np.int64), np.zeros((4, 3)))
+    empty_div = DivisionSamples(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty((0, 3)), np.empty((0, 3)))
+    v0 = TrainingSet("C2", "centered", ("v0",), frames, migration, empty_div, np.ones(3), np.ones(3))
+    deviation = SimpleNamespace(
+        delta_d=np.full((4, 3), [9.0, 0.0, 0.0]),
+        supervised=np.asarray([True, False, True, True]),
+        sigma_z=np.ones(3),
+    )
+    weights = tmp_path / "weights"
+    mig_path = weights / "mig_C2_c53.pt"
+    mig_path.parent.mkdir()
+    mig_path.write_bytes(b"x")
+    mig_path.with_suffix(".json").write_text(json.dumps({"sigma_z": [1, 1, 1]}))
+    seen = []
+
+    class StubOperator:
+        group = "C2"
+        deviation_input = True
+
+    monkeypatch.setattr(module, "_inner_train_v0_embryos", lambda data: (["train"], ["v0"]))
+    monkeypatch.setattr(module, "build_unit_train_tables", lambda *args, **kwargs: (SimpleNamespace(), None))
+    monkeypatch.setattr(module, "build_training_set", lambda tables, envelopes: v0)
+    monkeypatch.setattr(module, "CausalAnchor", SimpleNamespace(fit=lambda tables: object()))
+    monkeypatch.setattr(module, "centered_anchor", lambda source, state: (np.zeros_like(state.pos), np.ones(len(state.attrs.keys), dtype=bool)))
+    monkeypatch.setattr(module, "build_deviation_set", lambda train, sources: deviation)
+    monkeypatch.setattr(module, "_load_migration_operator", lambda *args, **kwargs: StubOperator())
+
+    def known_response(operator, feats, moving_idx, seed, n_z, anchor_cen=None):
+        del operator, seed, anchor_cen
+        moving_idx = np.asarray(moving_idx, dtype=np.int64)
+        x_rel = np.asarray(feats.x_rel)[moving_idx]
+        values = np.zeros((n_z, len(moving_idx), 3), dtype=np.float64)
+        values[:, :, 0] = -0.1 * x_rel[:, 0] / (1.0 - 1.0 / len(feats.x_rel))
+        seen.append(moving_idx.tolist())
+        return values
+
+    monkeypatch.setattr(module, "_sample_many_z", known_response)
+    data = SimpleNamespace(
+        traj_df=None, cells_df=None, events_df=None,
+        seeds={"b1_anonymization_base": 1},
+        envelopes_by_embryo={"train": np.ones(3), "v0": np.ones(3)},
+    )
+    result = module._single_step_diagnostics(data=data, weights_dir=weights, variant="c53", group="C2", n_samples=3, n_z=2)
+    assert all(indices == [0, 2, 3] for indices in seen)
+    assert result["single_step"]["coverage_90"] == [0.0, 1.0, 1.0]
+    np.testing.assert_allclose(result["response_slope"]["mean"], [-0.1, 0.0, 0.0], atol=1e-3)
 
 
 def test_m2_scripts_O26_c50_regression_diff_json_roundtrip() -> None:
