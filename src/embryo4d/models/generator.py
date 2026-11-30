@@ -490,8 +490,22 @@ class M2Generator(BaseGenerator):
         delta_mask = None
         if self.sampling_mode == "no_delta_g2_5":
             delta_mask = np.asarray([int(frame.attrs.generation[idx]) not in {2, 3, 4, 5} for idx in mothers], dtype=bool)
+        fixed_identity = None
+        if GROUPS[self.group].mode == "B1":
+            fixed_identity = np.asarray(
+                [record.mother_key in FIXED_IDENTITY_DIVISIONS for record in divisions],
+                dtype=bool,
+            )
         if not mean and delta_mask is None:
-            return self.division_op.sample(features, mothers, mother_pos, generator)
+            if fixed_identity is None:
+                return self.division_op.sample(features, mothers, mother_pos, generator)
+            return self.division_op.sample(
+                features,
+                mothers,
+                mother_pos,
+                generator,
+                fixed_identity=fixed_identity,
+            )
         return self.division_op.sample(
             features,
             mothers,
@@ -499,6 +513,7 @@ class M2Generator(BaseGenerator):
             generator,
             mean=mean,
             delta_noise_mask=delta_mask,
+            **({"fixed_identity": fixed_identity} if fixed_identity is not None else {}),
         )
 
     def _sample_l2_divisions(

@@ -14,6 +14,7 @@ import torch
 from embryo4d.baselines.l2 import L2Generator, _positive_daughter_is_d1, sample_vmf_3d
 from embryo4d.config import load_config
 from embryo4d.eval.constants import make_sample_seeds
+from embryo4d.eval.anonymize import FIXED_IDENTITY_DIVISIONS
 from embryo4d.eval.harness_m2 import (
     build_inner_split,
     build_unit_train_tables,
@@ -21,7 +22,12 @@ from embryo4d.eval.harness_m2 import (
     load_harness_data,
 )
 from embryo4d.manifest import create_run_dir, get_git_info, hash_paths, write_manifest
-from embryo4d.models.division import DivisionOperator, division_log_prob_parts, make_division_batch
+from embryo4d.models.division import (
+    DivisionOperator,
+    division_log_prob_parts,
+    fixed_identity_mask,
+    make_division_batch,
+)
 from embryo4d.models.features import GROUPS, build_frames_and_samples, build_training_set, encode_frame
 
 
@@ -38,7 +44,14 @@ def _mean_log_prob_parts(net, group: str, train, sample_idx: np.ndarray) -> dict
             train, idx, group, 0.0, np.random.default_rng(0)
         )
         parts = division_log_prob_parts(
-            net(tf, mother_rows), delta, log_s, u, symmetric=GROUPS[group].symmetric
+            net(tf, mother_rows),
+            delta,
+            log_s,
+            u,
+            symmetric=torch.as_tensor(
+                GROUPS[group].symmetric & ~fixed_identity_mask(train, idx, group),
+                dtype=torch.bool,
+            ),
         )
         for key in sums:
             sums[key] += float(parts[key].sum())
@@ -55,6 +68,7 @@ def _calibration(net, group: str, train, sample_idx: np.ndarray) -> dict[str, An
     sig_log_s: list[np.ndarray] = []
     kappas: list[np.ndarray] = []
     alignments: list[np.ndarray] = []
+    fixed_rows: list[np.ndarray] = []
     with torch.no_grad():
         for start in range(0, len(sample_idx), 256):
             idx = sample_idx[start:start + 256]
@@ -70,10 +84,12 @@ def _calibration(net, group: str, train, sample_idx: np.ndarray) -> dict[str, An
             sig_log_s.append(sigma_log_s_t.cpu().numpy())
             kappas.append(params.kappa.cpu().numpy())
             alignments.append((params.mu * u).sum(dim=-1).cpu().numpy())
+            fixed_rows.append(fixed_identity_mask(train, idx, group))
     z_delta_arr = np.concatenate(z_delta)
     z_log_s_arr = np.concatenate(z_log_s)
     kappa_arr = np.concatenate(kappas)
     alignment_arr = np.concatenate(alignments)
+    fixed_arr = np.concatenate(fixed_rows)
     kappa_median = float(np.median(kappa_arr))
     return {
         "z_delta_std": np.std(z_delta_arr, axis=0, ddof=0).tolist(),
@@ -81,7 +97,13 @@ def _calibration(net, group: str, train, sample_idx: np.ndarray) -> dict[str, An
         "sigma_delta_median": np.median(np.concatenate(sig_delta), axis=0).tolist(),
         "sigma_log_s_median": float(np.median(np.concatenate(sig_log_s))),
         "kappa_median": kappa_median,
-        "mean_u_dot_mu": float(np.mean(np.abs(alignment_arr) if GROUPS[group].symmetric else alignment_arr)),
+        "mean_u_dot_mu": float(
+            np.mean(
+                np.where(fixed_arr, alignment_arr, np.abs(alignment_arr))
+                if GROUPS[group].symmetric
+                else alignment_arr
+            )
+        ),
         "a3_kappa_median": float(1.0 - 1.0 / kappa_median) if kappa_median > 500.0 else float(
             1.0 / np.tanh(kappa_median) - 1.0 / kappa_median
         ),
@@ -174,7 +196,16 @@ def _sample_reference_l2(l2, eval_tables, records, seeds):
     return outputs
 
 
-def _prediction_metrics(predictions, records, unordered: bool) -> dict[str, float | int]:
+def _prediction_metrics(
+    predictions,
+    records,
+    unordered: bool,
+    fixed_identity: np.ndarray | None = None,
+) -> dict[str, float | int]:
+    if fixed_identity is not None:
+        fixed_identity = np.asarray(fixed_identity, dtype=bool)
+        if fixed_identity.shape != (len(records),):
+            raise ValueError("fixed_identity must have one value per record")
     rms_values: list[float] = []
     midpoint_values: list[float] = []
     spacing_values: list[float] = []
@@ -183,7 +214,7 @@ def _prediction_metrics(predictions, records, unordered: bool) -> dict[str, floa
             true_first = record["true_first"]
             true_second = record["true_second"]
             score = _rms(first[i], second[i], true_first, true_second)
-            if unordered:
+            if unordered or (fixed_identity is not None and not fixed_identity[i]):
                 score = min(score, _rms(first[i], second[i], true_second, true_first))
             rms_values.append(score)
             midpoint_values.append(float(np.linalg.norm(0.5 * (first[i] + second[i]) - 0.5 * (true_first + true_second))))
@@ -203,6 +234,10 @@ def _reference_comparison(train_tables, eval_tables, records, sampling_base):
     if excluded:
         raise RuntimeError(f"reference comparison excluded {len(excluded)} V_0 divisions")
     records_used = records
+    fixed_identity = np.asarray(
+        [record["mother"] in FIXED_IDENTITY_DIVISIONS for record in records_used],
+        dtype=bool,
+    )
     l2 = L2Generator()
     l2.fit(train_tables, {}, mode="B2", frame="centered")
     ref_r_predictions = _sample_reference_r(
@@ -222,6 +257,12 @@ def _reference_comparison(train_tables, eval_tables, records, sampling_base):
             name: {
                 "directed": _prediction_metrics(predictions, records_used, unordered=False),
                 "unordered_min": _prediction_metrics(predictions, records_used, unordered=True),
+                "mixed_fixed_identity": _prediction_metrics(
+                    predictions,
+                    records_used,
+                    unordered=False,
+                    fixed_identity=fixed_identity,
+                ),
             }
             for name, predictions in {
                 "ref_name_mean_point": ref_name_predictions,
@@ -260,12 +301,25 @@ def _evaluate_group(
             sample_rows = division_by_frame[frame_idx]
             mother_idx = division_v.mother_idx[sample_rows]
             features = encode_frame(state, group, train.envelope_axes, pos=state.pos)
-            first, second = operator.sample(features, mother_idx, state.pos[mother_idx], generator)
+            fixed = np.asarray(
+                [state.attrs.keys[int(idx)] in FIXED_IDENTITY_DIVISIONS for idx in mother_idx],
+                dtype=bool,
+            )
+            if GROUPS[group].mode == "B1":
+                first, second = operator.sample(
+                    features,
+                    mother_idx,
+                    state.pos[mother_idx],
+                    generator,
+                    fixed_identity=fixed,
+                )
+            else:
+                first, second = operator.sample(features, mother_idx, state.pos[mother_idx], generator)
             for local, sample_idx in enumerate(sample_rows):
                 true_first = division_v.d_first[sample_idx]
                 true_second = division_v.d_second[sample_idx]
                 score = _rms(first[local], second[local], true_first, true_second)
-                if GROUPS[group].symmetric:
+                if GROUPS[group].symmetric and not fixed[local]:
                     score = min(_rms(first[local], second[local], true_second, true_first), score)
                 rms_values.append(score)
                 midpoint_values.append(float(np.linalg.norm(0.5 * (first[local] + second[local]) - 0.5 * (true_first + true_second))))
@@ -382,7 +436,7 @@ def main() -> int:
                 )
         finally:
             operator.net.train()
-        pairing = "directed" if group in {"B2", "C2"} else "unordered_min"
+        pairing = "directed" if group in {"B2", "C2"} else "mixed_fixed_identity"
         reference_comparison = {
             **reference_base,
             "comparison_pairing": pairing,

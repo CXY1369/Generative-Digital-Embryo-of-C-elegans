@@ -14,6 +14,7 @@ from torch.nn import functional as F
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
+from embryo4d.eval.anonymize import FIXED_IDENTITY_DIVISIONS
 from embryo4d.models.features import (
     GROUPS,
     POS_SCALE_UM,
@@ -109,16 +110,51 @@ def division_targets(
     return delta, torch.log(distance), vector / distance[:, None]
 
 
+def fixed_identity_mask(train: TrainingSet, sample_idx: np.ndarray, group: str) -> np.ndarray:
+    """Return fixed-identity rows in ``make_division_batch`` order."""
+    sample_idx = np.sort(np.asarray(sample_idx, dtype=np.int64))
+    if GROUPS[group].mode != "B1":
+        return np.zeros(len(sample_idx), dtype=bool)
+    return np.asarray(
+        [
+            train.frames[int(train.division.frame_idx[idx])].attrs.keys[
+                int(train.division.mother_idx[idx])
+            ]
+            in FIXED_IDENTITY_DIVISIONS
+            for idx in sample_idx
+        ],
+        dtype=bool,
+    )
+
+
+def _validate_symmetric(symmetric: bool | torch.Tensor, n: int, u: torch.Tensor) -> bool | torch.Tensor:
+    if isinstance(symmetric, bool):
+        return symmetric
+    if not isinstance(symmetric, torch.Tensor):
+        raise ValueError("symmetric must be bool or a torch.bool tensor")
+    if symmetric.shape != (n,):
+        raise ValueError(f"symmetric tensor must have shape ({n},)")
+    if symmetric.dtype is not torch.bool:
+        raise ValueError("symmetric tensor must have dtype torch.bool")
+    return symmetric.to(device=u.device)
+
+
 def division_log_prob(
     p: DivisionParams,
     delta: torch.Tensor,
     log_s: torch.Tensor,
     u: torch.Tensor,
-    symmetric: bool,
+    symmetric: bool | torch.Tensor,
 ) -> torch.Tensor:
     delta_lp = -0.5 * (math.log(2.0 * math.pi) + p.delta_logvar + (delta - p.delta_mu) ** 2 / torch.exp(p.delta_logvar)).sum(dim=-1)
     logs_lp = -0.5 * (math.log(2.0 * math.pi) + p.logs_logvar + (log_s - p.logs_mu) ** 2 / torch.exp(p.logs_logvar))
-    dir_lp = symmetric_vmf_log_prob(u, p.mu, p.kappa) if symmetric else vmf_log_prob(u, p.mu, p.kappa)
+    symmetric = _validate_symmetric(symmetric, len(u), u)
+    directed_lp = vmf_log_prob(u, p.mu, p.kappa)
+    if isinstance(symmetric, bool):
+        dir_lp = symmetric_vmf_log_prob(u, p.mu, p.kappa) if symmetric else directed_lp
+    else:
+        symmetric_lp = symmetric_vmf_log_prob(u, p.mu, p.kappa)
+        dir_lp = torch.where(symmetric, symmetric_lp, directed_lp)
     return delta_lp + logs_lp + dir_lp
 
 
@@ -127,7 +163,7 @@ def division_log_prob_parts(
     delta: torch.Tensor,
     log_s: torch.Tensor,
     u: torch.Tensor,
-    symmetric: bool,
+    symmetric: bool | torch.Tensor,
 ) -> dict[str, torch.Tensor]:
     """Return the three division log-density terms and their sum."""
     delta_lp = -0.5 * (
@@ -136,7 +172,13 @@ def division_log_prob_parts(
     logs_lp = -0.5 * (
         math.log(2.0 * math.pi) + p.logs_logvar + (log_s - p.logs_mu) ** 2 / torch.exp(p.logs_logvar)
     )
-    dir_lp = symmetric_vmf_log_prob(u, p.mu, p.kappa) if symmetric else vmf_log_prob(u, p.mu, p.kappa)
+    symmetric = _validate_symmetric(symmetric, len(u), u)
+    directed_lp = vmf_log_prob(u, p.mu, p.kappa)
+    if isinstance(symmetric, bool):
+        dir_lp = symmetric_vmf_log_prob(u, p.mu, p.kappa) if symmetric else directed_lp
+    else:
+        symmetric_lp = symmetric_vmf_log_prob(u, p.mu, p.kappa)
+        dir_lp = torch.where(symmetric, symmetric_lp, directed_lp)
     return {"delta": delta_lp, "log_s": logs_lp, "u": dir_lp, "total": delta_lp + logs_lp + dir_lp}
 
 
@@ -236,7 +278,12 @@ class DivisionOperator:
             for batch in division_batches(train, batch_size, rng):
                 tf, mother_rows, delta, log_s, u = make_division_batch(train, batch, self.group, sigma_aug_um, rng)
                 params = self.net(tf, mother_rows)
-                loss = -division_log_prob(params, delta, log_s, u, symmetric=GROUPS[self.group].symmetric).mean()
+                fixed = fixed_identity_mask(train, batch, self.group)
+                symmetric = torch.as_tensor(
+                    GROUPS[self.group].symmetric & ~fixed,
+                    dtype=torch.bool,
+                )
+                loss = -division_log_prob(params, delta, log_s, u, symmetric=symmetric).mean()
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
@@ -260,6 +307,7 @@ class DivisionOperator:
         *,
         mean: bool = False,
         delta_noise_mask: np.ndarray | None = None,
+        fixed_identity: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         if self.net is None:
             raise RuntimeError("fit must be called before sample")
@@ -268,6 +316,10 @@ class DivisionOperator:
             delta_noise_mask = np.asarray(delta_noise_mask, dtype=bool)
             if delta_noise_mask.shape != (len(mother_idx),):
                 raise ValueError("delta_noise_mask must have one value per mother")
+        if fixed_identity is not None:
+            fixed_identity = np.asarray(fixed_identity, dtype=bool)
+            if fixed_identity.shape != (len(mother_idx),):
+                raise ValueError("fixed_identity must have one value per mother")
         if GROUPS[self.group].graph:
             tf = collate_frames([feats])
             mother_rows = torch.as_tensor(mother_idx, dtype=torch.int64)
@@ -287,6 +339,8 @@ class DivisionOperator:
             direction = sample_vmf(mu, kappa, generator)
             if GROUPS[self.group].symmetric:
                 flip = torch.rand(len(mother_idx), dtype=torch.float64, generator=generator) < 0.5
+                if fixed_identity is not None:
+                    flip = flip & ~torch.as_tensor(fixed_identity, dtype=torch.bool)
                 direction[flip] = -direction[flip]
             if mean:
                 delta = delta_mu
