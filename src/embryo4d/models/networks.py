@@ -151,46 +151,74 @@ class CellMLP(nn.Module):
 
 
 class MessagePassingNet(nn.Module):
-    def __init__(self, in_dim: int, out_dim: int, hidden: int = HIDDEN_DIM, n_layers: int = 3) -> None:
+    def __init__(
+        self, in_dim: int, out_dim: int, hidden: int = HIDDEN_DIM, n_layers: int = 3,
+        edge_deviation: bool = False,
+    ) -> None:
         super().__init__()
         self.hidden = hidden
+        self.edge_deviation = bool(edge_deviation)
+        edge_in = 2 * hidden + (7 if self.edge_deviation else 4)
         self.inp = nn.Linear(in_dim, hidden)
         self.edge_mlps = nn.ModuleList(
-            [nn.Sequential(nn.Linear(2 * hidden + 4, hidden), nn.SiLU(), nn.Linear(hidden, hidden)) for _ in range(n_layers)]
+            [nn.Sequential(nn.Linear(edge_in, hidden), nn.SiLU(), nn.Linear(hidden, hidden)) for _ in range(n_layers)]
         )
         self.node_mlps = nn.ModuleList(
             [nn.Sequential(nn.Linear(2 * hidden, hidden), nn.SiLU(), nn.Linear(hidden, hidden)) for _ in range(n_layers)]
         )
         self.out = nn.Linear(hidden, out_dim)
 
-    def forward(self, h0: torch.Tensor, x_rel: torch.Tensor, nbr: torch.Tensor) -> torch.Tensor:
+    @staticmethod
+    def edge_geometry(
+        x_rel: torch.Tensor, nbr: torch.Tensor, node_dev: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Return neighbor-minus-receiver geometry and already-scaled deviation differences."""
+        idx = nbr.clamp(min=0)
+        dx = (x_rel[idx] - x_rel[:, None, :]) / POS_SCALE_UM
+        dist = dx.norm(dim=-1, keepdim=True)
+        ddev = node_dev[idx] - node_dev[:, None, :] if node_dev is not None else None
+        return dx, dist, ddev
+
+    def forward(
+        self, h0: torch.Tensor, x_rel: torch.Tensor, nbr: torch.Tensor, node_dev: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self.edge_deviation != (node_dev is not None):
+            raise ValueError("node_dev must be given iff edge_deviation is True")
         if nbr.ndim != 2 or nbr.shape[1] != KNN_K:
             raise ValueError(f"nbr must have shape (N, {KNN_K})")
         h = self.inp(h0)
         mask = nbr >= 0
         idx = nbr.clamp(min=0)
-        dx = (x_rel[idx] - x_rel[:, None, :]) / POS_SCALE_UM
-        dist = dx.norm(dim=-1, keepdim=True)
+        dx, dist, ddev = self.edge_geometry(x_rel, nbr, node_dev)
         k_eff = mask.sum(dim=1, keepdim=True).clamp(min=1).to(h.dtype)
         for edge_mlp, node_mlp in zip(self.edge_mlps, self.node_mlps):
             hi = h[:, None, :].expand(-1, idx.shape[1], -1)
-            m = edge_mlp(torch.cat([hi, h[idx], dx, dist], dim=-1)) * mask[..., None]
+            pieces = [hi, h[idx], dx, dist]
+            if ddev is not None:
+                pieces.append(ddev)
+            m = edge_mlp(torch.cat(pieces, dim=-1)) * mask[..., None]
             agg = m.sum(dim=1) / k_eff
             h = h + node_mlp(torch.cat([h, agg], dim=-1))
         return self.out(h)
 
 
 class Backbone(nn.Module):
-    def __init__(self, group: str, out_dim: int, hidden: int = HIDDEN_DIM, extra_dim: int = 0) -> None:
+    def __init__(
+        self, group: str, out_dim: int, hidden: int = HIDDEN_DIM, extra_dim: int = 0,
+        edge_deviation: bool = False,
+    ) -> None:
         super().__init__()
         self.group = group
         self.extra_dim = int(extra_dim)
+        self.edge_deviation = bool(edge_deviation)
         if self.extra_dim < 0:
             raise ValueError("extra_dim must be non-negative")
+        if self.edge_deviation and (not GROUPS[group].graph or self.extra_dim < 3):
+            raise ValueError("edge_deviation requires a graph group and at least three extra columns")
         self.encoder = CellInputEncoder(group)
         net_in_dim = self.encoder.in_dim + self.extra_dim
         if GROUPS[group].graph:
-            self.net = MessagePassingNet(net_in_dim, out_dim, hidden=hidden)
+            self.net = MessagePassingNet(net_in_dim, out_dim, hidden=hidden, edge_deviation=self.edge_deviation)
         else:
             self.net = CellMLP(net_in_dim, out_dim, hidden=hidden)
 
@@ -210,7 +238,8 @@ class Backbone(nn.Module):
         if GROUPS[self.group].graph:
             if tf.nbr is None:
                 raise ValueError("graph group requires nbr")
-            return self.net(h0, tf.x_rel, tf.nbr)
+            node_dev = extra[:, -3:] if self.edge_deviation else None
+            return self.net(h0, tf.x_rel, tf.nbr, node_dev)
         if tf.nbr is not None:
             raise ValueError("non-graph group must not receive nbr")
         return self.net(h0)

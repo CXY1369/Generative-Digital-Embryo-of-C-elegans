@@ -953,3 +953,23 @@ def test_m2_migration_D6_deviation_sample_requires_anchor_and_uses_network(group
     op.net = Constant()
     got = op._sample_torch(tf, moving, torch.Generator().manual_seed(5), z_scale=0.0, anchor_cen=anchor_cen)
     np.testing.assert_allclose(got.numpy(), np.full((len(moving), 3), 0.37) * op.sigma_z, rtol=0.0, atol=1e-6)
+
+
+def test_m2_migration_MF5_edge_deviation_fit_and_sample() -> None:
+    train = _train("C2")
+    deviation = _deviation_for(train)
+    hidden = 8
+    op = MigrationOperator("C2", hidden=hidden, deviation_input=True, edge_deviation=True)
+    losses = op.fit(train, sigma_aug_um=0.5, epochs=1, seed=54, deviation=deviation)
+    assert np.isfinite(losses).all()
+    assert op.net.backbone.net.edge_mlps[0][0].in_features == 2 * hidden + 7
+    feats = encode_frame(train.frames[0], "C2", train.envelope_axes)
+    samples = op.sample(
+        feats, np.array([0, 2]), torch.Generator().manual_seed(9), anchor_cen=deviation.anchor_cen[0]
+    )
+    assert samples.shape == (2, 3)
+    assert np.isfinite(samples).all()
+    with pytest.raises(ValueError, match="edge_deviation"):
+        MigrationOperator("B2", deviation_input=True, edge_deviation=True)
+    with pytest.raises(ValueError, match="edge_deviation"):
+        MigrationNet("C2", edge_deviation=True)

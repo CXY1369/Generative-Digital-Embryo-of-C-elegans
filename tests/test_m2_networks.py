@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch import nn
 
-from embryo4d.models.features import CellAttrs, FrameState, encode_frame
+from embryo4d.models.features import POS_SCALE_UM, CellAttrs, FrameState, encode_frame
 from embryo4d.models.networks import (
     Backbone,
     CellInputEncoder,
@@ -118,3 +118,82 @@ def test_m2_networks_05_extra_inputs_are_appended_and_validated() -> None:
         net(tf, extra.double())
     with pytest.raises(ValueError, match="extra must be None"):
         Backbone("C2", 3)(collate_frames([encode_frame(state, "C2", (20.0, 15.0, 12.0))]), extra[:, :0])
+
+
+def test_m2_networks_N1_edge_deviation_direction_and_scale() -> None:
+    x_rel = torch.tensor([[0., 0., 0.], [3., 4., 0.], [0., 0., 2.], [0., 0., 3.]])
+    nbr = torch.tensor([[1, 2], [0, -1], [3, 0], [2, 1]])
+    node_dev = torch.tensor([[1., -2., 0.], [0., 1., 2.], [-2., 0., 1.], [2., 1., -1.]])
+    dx, dist, ddev = MessagePassingNet.edge_geometry(x_rel, nbr, node_dev)
+    torch.testing.assert_close(dx[0, 0], torch.tensor([3., 4., 0.]) / POS_SCALE_UM)
+    torch.testing.assert_close(dist[0, 0], torch.tensor([5. / POS_SCALE_UM]))
+    expected = torch.tensor([
+        [[-1., 3., 2.], [-3., 2., 1.]],
+        [[1., -3., -2.], [1., -3., -2.]],
+        [[4., 1., -2.], [3., -2., -1.]],
+        [[-4., -1., 2.], [-2., 0., 3.]],
+    ])
+    torch.testing.assert_close(ddev, expected, rtol=0, atol=0)
+    torch.testing.assert_close(ddev[0, 0], -ddev[1, 0], rtol=0, atol=0)
+
+
+def test_m2_networks_N2_backbone_passes_final_three_columns(monkeypatch) -> None:
+    tf = collate_frames([encode_frame(_frame("C2", n=4), "C2", (20., 15., 12.))])
+    extra = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    original = MessagePassingNet.forward
+    seen = []
+
+    def record(self, h0, x_rel, nbr, node_dev=None):
+        seen.append(node_dev)
+        return original(self, h0, x_rel, nbr, node_dev)
+
+    monkeypatch.setattr(MessagePassingNet, "forward", record)
+    Backbone("C2", 3, extra_dim=8, edge_deviation=True)(tf, extra)
+    Backbone("C2", 3, extra_dim=8)(tf, extra)
+    assert torch.equal(seen[0], extra[:, -3:])
+    assert seen[1] is None
+
+
+def test_m2_networks_N3_edge_geometry_translation_invariance() -> None:
+    x_rel = torch.tensor([[0., 2., 4.], [1., 0., 0.], [-1., 0., 2.]])
+    anchor = torch.tensor([[1., 0., 1.], [2., -2., 1.], [2., 2., 2.]])
+    nbr = torch.tensor([[1, 2], [0, 2], [0, 1]])
+    shift = torch.tensor([3.7, -12.1, 5.3])
+
+    def geometry(pos, a):
+        return MessagePassingNet.edge_geometry(pos, nbr, (pos - a) / POS_SCALE_UM)
+
+    for base, shifted in zip(geometry(x_rel, anchor), geometry(x_rel + shift, anchor + shift)):
+        torch.testing.assert_close(base, shifted, atol=1e-6, rtol=0)
+
+
+def test_m2_networks_N4_edge_deviation_dimensions_and_validation() -> None:
+    hidden = 8
+    plain = MessagePassingNet(5, 3, hidden=hidden)
+    assert plain.edge_mlps[0][0].in_features == 2 * hidden + 4
+    enabled = MessagePassingNet(5, 3, hidden=hidden, edge_deviation=True)
+    assert enabled.edge_mlps[0][0].in_features == 2 * hidden + 7
+    h0 = torch.zeros((2, 5))
+    pos = torch.zeros((2, 3))
+    nbr = torch.full((2, 6), -1, dtype=torch.int64)
+    with pytest.raises(ValueError, match="node_dev"):
+        enabled(h0, pos, nbr)
+    with pytest.raises(ValueError, match="node_dev"):
+        plain(h0, pos, nbr, pos)
+    with pytest.raises(ValueError, match="edge_deviation"):
+        Backbone("B2", 3, extra_dim=8, edge_deviation=True)
+    with pytest.raises(ValueError, match="edge_deviation"):
+        Backbone("C2", 3, extra_dim=2, edge_deviation=True)
+
+
+def test_m2_networks_N5_neighbor_output_uses_edge_deviation() -> None:
+    torch.manual_seed(42)
+    net = MessagePassingNet(5, 3, hidden=8, edge_deviation=True)
+    h0 = torch.randn(2, 5)
+    x_rel = torch.tensor([[0., 0., 0.], [1., 0., 0.]])
+    nbr = torch.tensor([[1, -1, -1, -1, -1, -1], [0, -1, -1, -1, -1, -1]])
+    node_dev = torch.zeros_like(x_rel)
+    baseline = net(h0, x_rel, nbr, node_dev)
+    node_dev[1, 0] = 1.
+    changed = net(h0, x_rel, nbr, node_dev)
+    assert not torch.allclose(baseline[0], changed[0])

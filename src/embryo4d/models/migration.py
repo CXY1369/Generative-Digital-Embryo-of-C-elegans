@@ -40,14 +40,18 @@ def _validate_target_mode(target_mode: str) -> str:
 
 
 class MigrationNet(nn.Module):
-    def __init__(self, group: str, hidden: int = HIDDEN_DIM, deviation_input: bool = False) -> None:
+    def __init__(
+        self, group: str, hidden: int = HIDDEN_DIM, deviation_input: bool = False, edge_deviation: bool = False,
+    ) -> None:
         super().__init__()
         if group not in GROUPS:
             raise KeyError(group)
         self.group = group
         self.deviation_input = bool(deviation_input)
+        if edge_deviation and (not self.deviation_input or not GROUPS[group].graph):
+            raise ValueError("edge_deviation requires deviation_input and a graph group")
         self.extra_dim = (5 if GROUPS[group].graph else 4) + (3 if self.deviation_input else 0)
-        self.backbone = Backbone(group, out_dim=3, hidden=hidden, extra_dim=self.extra_dim)
+        self.backbone = Backbone(group, out_dim=3, hidden=hidden, extra_dim=self.extra_dim, edge_deviation=edge_deviation)
 
     def forward(self, tf: TorchFeatures, extra: torch.Tensor) -> torch.Tensor:
         return self.backbone(tf, extra)
@@ -304,12 +308,17 @@ def _assert_is_moving_consistent(train: TrainingSet, tables: TrainTables | None 
 
 
 class MigrationOperator:
-    def __init__(self, group: str, hidden: int = HIDDEN_DIM, deviation_input: bool = False) -> None:
+    def __init__(
+        self, group: str, hidden: int = HIDDEN_DIM, deviation_input: bool = False, edge_deviation: bool = False,
+    ) -> None:
         if group not in GROUPS:
             raise KeyError(group)
         self.group = group
         self.hidden = int(hidden)
         self.deviation_input = bool(deviation_input)
+        self.edge_deviation = bool(edge_deviation)
+        if self.edge_deviation and (not self.deviation_input or not GROUPS[group].graph):
+            raise ValueError("edge_deviation requires deviation_input and a graph group")
         self.net: MigrationNet | None = None
         self.sigma_z = np.zeros(3, dtype=np.float64)
         self.epoch_seconds: list[float] = []
@@ -342,7 +351,9 @@ class MigrationOperator:
         torch.manual_seed(seed)
         rng = np.random.default_rng(seed)
         self.sigma_z = np.asarray(train.sigma_z if deviation is None else deviation.sigma_z, dtype=np.float64).copy()
-        self.net = MigrationNet(self.group, hidden=self.hidden, deviation_input=self.deviation_input)
+        self.net = MigrationNet(
+            self.group, hidden=self.hidden, deviation_input=self.deviation_input, edge_deviation=self.edge_deviation,
+        )
         optimizer = AdamW(self.net.parameters(), lr=lr, weight_decay=weight_decay)
         if GROUPS[self.group].graph:
             batch_count = len(np.unique(train.migration.frame_idx))
