@@ -448,6 +448,8 @@ def _diagnostic_specs(
     ediv_c: int,
     sampling_mode: str,
     c50_weights_dir: Path | None = None,
+    *,
+    n_samples: int = M_DEFAULT,
 ) -> list[GeneratorSpec]:
     div_path, mig_path = _weight_paths(weights_dir, group, variant, c50_weights_dir)
     config = variant_config(variant)
@@ -480,7 +482,7 @@ def _diagnostic_specs(
             "B2",
             "B2",
             12 if group == "B2" else 13,
-            M_DEFAULT,
+            n_samples,
         ),
     ]
 
@@ -501,11 +503,14 @@ def _ablation_task(args: tuple, *, progress: _DiagnosticProgress | None = None) 
     if len(args) == 7:
         config, variant, group, weights_dir, ediv_ab, ediv_c, sampling_mode = args
         c50_weights_dir = None
+        n_samples = M_DEFAULT
     else:
-        config, variant, group, weights_dir, c50_weights_dir, ediv_ab, ediv_c, sampling_mode = args
+        config, variant, group, weights_dir, c50_weights_dir, ediv_ab, ediv_c, sampling_mode, n_samples = args
     torch.set_num_threads(1)
     data = load_harness_data(config)
-    specs = _diagnostic_specs(data, variant, group, weights_dir, ediv_ab, ediv_c, sampling_mode, c50_weights_dir)
+    specs = _diagnostic_specs(
+        data, variant, group, weights_dir, ediv_ab, ediv_c, sampling_mode, c50_weights_dir, n_samples=n_samples,
+    )
     if progress is not None:
         class ProgressGenerator(M2Generator):
             def rollout_trajectory(self, test_inputs, seed):
@@ -1823,7 +1828,7 @@ def _run_d_diagnostics(
             diagnostics[item] = run_diagnostic_item(
                 diag_dir / f"{item}.json",
                 _ablation_task,
-                ((config, variant, group, weights_dir, c50_weights_dir, ediv_ab, ediv_c, sampling_mode),),
+                ((config, variant, group, weights_dir, c50_weights_dir, ediv_ab, ediv_c, sampling_mode, params["n_samples"]),),
                 commit=commit, weights_sha256=weight_hashes[variant][group], params=params, track_progress=True,
             )
     for group in ("B2", "C2"):
