@@ -973,3 +973,110 @@ def test_m2_migration_MF5_edge_deviation_fit_and_sample() -> None:
         MigrationOperator("B2", deviation_input=True, edge_deviation=True)
     with pytest.raises(ValueError, match="edge_deviation"):
         MigrationNet("C2", edge_deviation=True)
+
+
+def test_m2_migration_MF1_reports_only_supervised_rows_and_their_batch_frames() -> None:
+    train = _train("C2", n_frames=4)
+    rows = train.migration
+    selected = rows.cell_idx < np.array([2, 3, 2])[rows.frame_idx]
+    train = dataclasses.replace(train, migration=MigrationSamples(
+        rows.frame_idx[selected], rows.cell_idx[selected], rows.delta[selected],
+    ))
+    deviation = _deviation_for(train, np.array([True, True, False, False, False, True, True]))
+    batch = np.array([2, 0, 1])
+    without_frame = make_migration_batch(train, batch, "C2", 0., np.random.default_rng(15), deviation=deviation)
+    with_frame = make_migration_batch(
+        train, batch, "C2", 0., np.random.default_rng(15), deviation=deviation, return_row_frame=True,
+    )
+    assert len(with_frame) == 7 and len(without_frame) == 6
+    for field in dataclasses.fields(TorchFeatures):
+        actual = getattr(with_frame[0], field.name)
+        expected = getattr(without_frame[0], field.name)
+        if expected is None:
+            assert actual is None
+        else:
+            assert torch.equal(actual, expected)
+    for actual, expected in zip(with_frame[1:6], without_frame[1:], strict=True):
+        assert torch.equal(actual, expected)
+    assert torch.equal(with_frame[2], torch.tensor([0, 1, 16, 17]))
+    assert with_frame[6].dtype == torch.int64
+    assert torch.equal(with_frame[6], torch.tensor([0, 0, 2, 2]))
+    for group in ("A", "B2"):
+        with pytest.raises(ValueError, match="row_frame"):
+            make_migration_batch(
+                _train(group), np.array([0]), group, 0., np.random.default_rng(1), return_row_frame=True,
+            )
+
+
+def test_m2_migration_MF2_frame_equal_weight_loss_skips_missing_supervision() -> None:
+    from embryo4d.models.migration import _migration_loss
+
+    velocity = torch.tensor([[1., 2., 3.], [0., 3., 0.], [2., 0., 0.], [0., 0., 4.]])
+    delta = z = torch.full_like(velocity, 2.)
+    frames = torch.tensor([0, 2, 2, 2])
+    # Row squared sums are 14, 9, 4, and 16.
+    expected_frame = (14 / 3 + (9 + 4 + 16) / 9) / 2
+    expected_row = (14 + 9 + 4 + 16) / 12
+    assert _migration_loss(velocity, delta, z, frames, "frame").item() == pytest.approx(expected_frame)
+    assert _migration_loss(velocity, delta, z, None, "row").item() == pytest.approx(expected_row)
+    assert expected_frame != expected_row
+
+
+def test_m2_migration_MF3_fit_uses_same_residual_for_interpolation_and_supervision(monkeypatch) -> None:
+    from embryo4d.models import migration
+
+    train = _train("C2", n_frames=4)
+    deviation = _deviation_for(train)
+    hand_q = 5. + np.arange(len(deviation.delta_d) * 3, dtype=float).reshape(-1, 3) / 10.
+    sent = dataclasses.replace(deviation, delta_d=hand_q)
+    interpolate = migration._make_extra
+    loss = migration._migration_loss
+    seen_q = []
+    seen_delta = []
+
+    def wrap_interpolation(tau, z, delta, sigma_z, is_moving=None):
+        seen_q.append(delta[is_moving].detach().clone())
+        return interpolate(tau, z, delta, sigma_z, is_moving)
+
+    def wrap_loss(velocity, delta, z, row_frame, weighting):
+        seen_delta.append(delta.detach().clone())
+        return loss(velocity, delta, z, row_frame, weighting)
+
+    monkeypatch.setattr(migration, "_make_extra", wrap_interpolation)
+    monkeypatch.setattr(migration, "_migration_loss", wrap_loss)
+    MigrationOperator("C2", hidden=8, deviation_input=True, edge_deviation=True).fit(
+        train, 0.5, 1, seed=55, deviation=sent,
+    )
+    expected = torch.tensor(hand_q, dtype=torch.float32)
+    assert torch.equal(torch.cat(seen_q), expected)
+    assert torch.equal(torch.cat(seen_delta), expected)
+    assert not np.allclose(hand_q, deviation.delta_d)
+
+
+def test_m2_migration_MF4_fit_uses_the_selected_weighting(monkeypatch) -> None:
+    from embryo4d.models import migration
+
+    train = _train("C2", n_frames=4)
+    deviation = _deviation_for(train)
+    original = migration._migration_loss
+    seen = []
+
+    def wrap_loss(velocity, delta, z, row_frame=None, weighting="row"):
+        seen.append((weighting, row_frame))
+        return original(velocity, delta, z, row_frame, weighting)
+
+    monkeypatch.setattr(migration, "_migration_loss", wrap_loss)
+    for weighting in ("frame", "row"):
+        seen.clear()
+        MigrationOperator("C2", hidden=8, deviation_input=True).fit(
+            train, 0., 1, seed=56, deviation=deviation, loss_weighting=weighting,
+        )
+        assert seen and all(value == weighting for value, _ in seen)
+        assert all((rows is None) == (weighting == "row") for _, rows in seen)
+    with pytest.raises(ValueError, match="loss_weighting"):
+        MigrationOperator("B2", hidden=8).fit(_train("B2"), 0., 1, seed=56, loss_weighting="frame")
+    unsupervised = dataclasses.replace(deviation, supervised=np.zeros_like(deviation.supervised))
+    with pytest.raises(ValueError, match="no supervised"):
+        MigrationOperator("C2", hidden=8, deviation_input=True).fit(
+            train, 0., 1, seed=56, deviation=unsupervised, loss_weighting="frame",
+        )

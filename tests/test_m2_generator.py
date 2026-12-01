@@ -754,3 +754,312 @@ def test_m2_generator_D12_c53_rollout_is_finite_centered_and_reproducible(real_b
         np.testing.assert_allclose(left.pos.mean(axis=0), 0.0, atol=1e-9)
         np.testing.assert_array_equal(left.pos, right.pos)
 
+
+
+@pytest.fixture
+def repulsion_bundle():
+    all_embryos = [f"synthetic_{i}" for i in range(6)]
+    _, train_embryos, _ = build_inner_split(0, all_embryos)
+    trajectories, cells, events = [], [], []
+    founders = {"AB": "AB", "P1": "P1", "EMS": "EMS", "P2": "P2", "ABa": "AB", "ABp": "AB"}
+    t_div = 1.5 * DT_MIN
+    rng = np.random.default_rng(249)
+    for embryo in train_embryos:
+        positions_by_frame = []
+        for frame_no in range(6):
+            keys = ["AB", "P1", "EMS", "P2"] if frame_no < 2 else ["ABa", "ABp", "P1", "EMS", "P2"]
+            x = np.column_stack((np.arange(len(keys), dtype=float), np.zeros((len(keys), 2))))
+            x += 0.12 * rng.normal(size=x.shape)
+            x -= x.mean(axis=0)
+            positions_by_frame.append(dict(zip(keys, x, strict=True)))
+            for key, (ap, lr, dv) in zip(keys, x, strict=True):
+                trajectories.append(dict(embryo=embryo, cell=key, frame=frame_no, t_min=frame_no * DT_MIN,
+                                         ap=ap, lr=lr, dv=dv))
+        for key, founder in founders.items():
+            daughter = key in {"ABa", "ABp"}
+            cells.append(dict(
+                embryo=embryo, cell=key, founder=founder, generation=3 if daughter else 2,
+                birth_frame=2 if daughter else 0, birth_t_min=t_div if daughter else 0.,
+                div_t_min=t_div if key == "AB" else np.nan, end_frame=1 if key == "AB" else 5,
+                end_reason="divided" if key == "AB" else "recording_end", cycle_min=t_div if key == "AB" else np.nan,
+            ))
+        event = dict(embryo=embryo, mother="AB", daughter_1="ABa", daughter_2="ABp",
+                     mother_end_frame=1, birth_frame=2, t_div_min=t_div, late_unconfirmed_2f=False)
+        for prefix, coordinates in (
+            ("mother_end", positions_by_frame[1]["AB"]),
+            ("d1_birth", positions_by_frame[2]["ABa"]),
+            ("d2_birth", positions_by_frame[2]["ABp"]),
+        ):
+            event.update({f"{prefix}_{axis}": value for axis, value in zip(("ap", "lr", "dv"), coordinates, strict=True)})
+        events.append(event)
+    tables = TrainTables(
+        pd.DataFrame(trajectories), pd.DataFrame(cells), pd.DataFrame(events), dict.fromkeys(train_embryos, 5),
+    )
+    envelope = {"axes_body": np.eye(3).tolist(), "semi_axes_um": [20., 15., 12.]}
+    registration = {"train_embryos": train_embryos, "train_envelopes": dict.fromkeys(train_embryos, envelope)}
+    return all_embryos, tables, registration
+
+
+def _repulsion_gen(bundle, c=55, **overrides):
+    switches = {
+        "edge_deviation": c >= 54,
+        "repulsion": "pair_quadratic_v1" if c >= 55 else "none",
+        "loss_weighting": "frame" if c == 56 else "row",
+        "migration_input": "anchor_deviation", "epochs_mig": 1, "epochs_div": 1, "hidden": 8, "base_c": 50,
+    }
+    return M2Generator("C2", "m2", "m2", 0, c, bundle[0], **(switches | overrides))
+
+
+def _fit_repulsion_gen(gen, bundle):
+    gen.fit(bundle[1], bundle[2], "B2", "centered")
+    return gen
+
+
+def _fake_repulsion_fit(inputs, *, alpha=0.8, stop=()):
+    from embryo4d.models.repulsion import RepulsionFit
+
+    return RepulsionFit(
+        r0_mid_t=(0., 200.), r0_um=(4., 4.), alpha=alpha, alpha_ci=(0.4, 1.2),
+        iv_denominator=10., n_pairs=800, dropped={}, n_coincident=0, sensitivities={}, boot_alphas=(),
+        n_boot=2000, boot_seed=20261231, train_embryos=inputs.train_embryos, input_sha256=inputs.input_sha256,
+        stop_reasons=stop,
+    )
+
+
+def test_m2_generator_G1_repulsion_configuration_validation(repulsion_bundle):
+    all_embryos, tables, registration = repulsion_bundle
+    for c in (53, 54, 55, 56):
+        _repulsion_gen(repulsion_bundle, c)._validate_fit(tables, registration, "B2", "centered")
+    for c, overrides in (
+        (54, {"migration_input": "position"}),
+        (55, {"edge_deviation": False}),
+        (54, {"loss_weighting": "frame"}),
+        (54, {"repulsion_fit": "fixture.json"}),
+    ):
+        with pytest.raises(ValueError):
+            _repulsion_gen(repulsion_bundle, c, **overrides)._validate_fit(tables, registration, "B2", "centered")
+    b2 = M2Generator("B2", "m2", "m2", 0, 54, all_embryos, migration_input="anchor_deviation", edge_deviation=True)
+    with pytest.raises(ValueError, match="edge_deviation"):
+        b2._validate_fit(tables, registration, "B2", "centered")
+
+
+def _expected_q_for_generator(training, baseline, params):
+    from embryo4d.models.repulsion import repulsion_displacement
+
+    q = baseline.delta_d.copy()
+    for frame_idx in np.unique(training.migration.frame_idx):
+        state = training.frames[frame_idx]
+        rows = np.flatnonzero(training.migration.frame_idx == frame_idx)
+        cells = training.migration.cell_idx[rows]
+        disp, _ = repulsion_displacement(state.pos, state.t_min, cells, params)
+        q[rows] -= disp[cells]
+    return q
+
+
+def test_m2_generator_G2_metadata_new_keys_enforced_and_legacy_c53_loads(repulsion_bundle, monkeypatch, tmp_path):
+    from embryo4d.models import generator
+    from embryo4d.models.anchor import build_deviation_set
+
+    _, tables, registration = repulsion_bundle
+    training = build_training_set(tables, registration["train_envelopes"])
+    loo = loo_causal_anchors(tables)
+    baseline = build_deviation_set(training, loo)
+    fit = _fake_repulsion_fit(generator.fit_inputs(training, loo, tables.events))
+    monkeypatch.setattr(generator, "fit_repulsion", _fake_repulsion_fit)
+    q = _expected_q_for_generator(training, baseline, fit.params())
+    q_sigma = np.std(q[baseline.supervised], axis=0, ddof=0)
+    expected = {}
+    for c in (53, 54, 55, 56):
+        gen = _repulsion_gen(repulsion_bundle, c)
+        expected[c] = gen._expected_migration_metadata(
+            registration["train_embryos"], q_sigma if c >= 55 else baseline.sigma_z, fit if c >= 55 else None,
+        )
+        assert expected[c]["edge_deviation"] is (c >= 54)
+        assert expected[c]["loss_weighting"] == ("frame" if c == 56 else "row")
+        assert expected[c]["repulsion"] == (fit.metadata() if c >= 55 else None)
+
+    weight_path = tmp_path / "migration.pt"
+    torch.save(MigrationNet("C2", hidden=8, deviation_input=True).state_dict(), weight_path)
+    old = {k: v for k, v in expected[53].items() if k not in {"edge_deviation", "loss_weighting", "repulsion"}}
+    weight_path.with_suffix(".json").write_text(json.dumps(old))
+    legacy = _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, 53, migration_weights=str(weight_path)), repulsion_bundle)
+    assert legacy.migration_op.net is not None
+
+    for source, target, key in ((55, 54, "repulsion"), (56, 55, "loss_weighting")):
+        # Match the seed and scale so each mismatch exercises the specific metadata key.
+        metadata = expected[source] | {"seed": expected[target]["seed"], "sigma_z": expected[target]["sigma_z"]}
+        weight_path.with_suffix(".json").write_text(json.dumps(metadata))
+        with pytest.raises(ValueError, match=f"metadata mismatch for {key}"):
+            _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, target, migration_weights=str(weight_path)), repulsion_bundle)
+    for c, key in ((55, "repulsion"), (54, "edge_deviation")):
+        metadata = {k: v for k, v in expected[c].items() if k != key}
+        weight_path.with_suffix(".json").write_text(json.dumps(metadata))
+        with pytest.raises(ValueError, match=f"metadata mismatch for {key}"):
+            _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, c, migration_weights=str(weight_path)), repulsion_bundle)
+
+
+@pytest.fixture
+def record_repulsion_fit(monkeypatch):
+    from embryo4d.models import generator
+
+    original_fit = MigrationOperator.fit
+    original_inputs = generator.fit_inputs
+    received_fits, received_sources = [], []
+
+    def capture_fit(self, training, **kwargs):
+        received_fits.append((training, kwargs))
+        return original_fit(self, training, **kwargs)
+
+    def capture_inputs(training, sources, events):
+        received_sources.append(sources)
+        return original_inputs(training, sources, events)
+
+    monkeypatch.setattr(MigrationOperator, "fit", capture_fit)
+    monkeypatch.setattr(generator, "fit_inputs", capture_inputs)
+    monkeypatch.setattr(generator, "fit_repulsion", _fake_repulsion_fit)
+    return received_fits, received_sources
+
+
+def test_m2_generator_G3_c55_self_training_uses_clean_residual_loo_and_c55_seed(repulsion_bundle, record_repulsion_fit):
+    from embryo4d.models.anchor import build_deviation_set
+    from embryo4d.models.features import GROUPS
+
+    _, tables, _ = repulsion_bundle
+    fits, sources = record_repulsion_fit
+    ref_loo = loo_causal_anchors(tables)
+    first = _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, sigma_aug_mig_um=0.25), repulsion_bundle)
+    second = _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, sigma_aug_mig_um=1.0), repulsion_bundle)
+    assert len(fits) == len(sources) == 2
+    assert first.repulsion_fit_result is not None and second.repulsion_fit_result is not None
+    for (training, kwargs), given_anchors in zip(fits, sources, strict=True):
+        baseline = build_deviation_set(training, ref_loo)
+        expected = _expected_q_for_generator(training, baseline, first.repulsion_fit_result.params())
+        assert kwargs["seed"] == first._seed(55)
+        assert kwargs["seed"] == 20261130 + 10000 * GROUPS["C2"].generator_idx + 55
+        assert set(given_anchors) == set(training.embryos)
+        assert all(e not in source.train_embryos for e, source in given_anchors.items())
+        np.testing.assert_allclose(kwargs["deviation"].delta_d, expected, rtol=0, atol=1e-14)
+        np.testing.assert_allclose(kwargs["deviation"].sigma_z, expected[baseline.supervised].std(axis=0), rtol=0, atol=1e-14)
+    np.testing.assert_array_equal(fits[0][1]["deviation"].delta_d, fits[1][1]["deviation"].delta_d)
+    assert not np.array_equal(expected, baseline.delta_d)
+
+
+@pytest.fixture
+def c55_step_bundle(repulsion_bundle, record_repulsion_fit):
+    gen = _fit_repulsion_gen(_repulsion_gen(repulsion_bundle), repulsion_bundle)
+    embryo = repulsion_bundle[2]["train_embryos"][0]
+    attrs = CellAttrs(("AB", "P1", "EMS", "P2"), np.full(4, 2), np.zeros(4), np.ones(4, dtype=bool))
+    pos = np.array([[0., 0., 0.], [0.35, 0., 0.], [0., 1.3, 0.], [8., 2., 1.]])
+    return gen, FrameState(embryo, 1, DT_MIN, attrs, pos - pos.mean(axis=0))
+
+
+@pytest.mark.parametrize("sampling_mode", ["full", "all_mean"], ids=["G4", "G5"])
+def test_m2_generator_G4_G5_step_adds_repulsion_on_input_frame(c55_step_bundle, sampling_mode, monkeypatch):
+    from embryo4d.models import generator
+
+    gen, frame = c55_step_bundle
+    gen.sampling_mode = sampling_mode
+    divisions = [DivisionRecord(1.5 * DT_MIN, "AB", ("ABa", "ABp"))]
+    kept = np.array([1, 2, 3])
+    dd = np.array([[0.25, -0.1, 0.15], [0.2, 0.3, 0.4], [-0.15, 0.02, 0.1]])
+    sample_calls, rep_calls, daughter_calls = [], [], []
+    original_repulsion = generator.repulsion_displacement
+    original_division = gen._sample_m2_divisions
+
+    def sample(feats, moving_idx, rng, *, z_scale, anchor_cen):
+        sample_calls.append((moving_idx.copy(), z_scale))
+        return dd.copy()
+
+    def record_repulsion(pos, t_min, indices, params):
+        rep_calls.append((pos.copy(), indices.copy()))
+        return original_repulsion(pos, t_min, indices, params)
+
+    def record_daughters(*args, **kwargs):
+        first, second = original_division(*args, **kwargs)
+        daughter_calls.append(np.stack([first, second], axis=1).reshape(-1, 3))
+        return first, second
+
+    monkeypatch.setattr(gen.migration_op, "sample", sample)
+    monkeypatch.setattr(generator, "repulsion_displacement", record_repulsion)
+    monkeypatch.setattr(gen, "_sample_m2_divisions", record_daughters)
+    out = gen._step(frame, divisions, [], gen._make_rngs(11))
+    assert len(sample_calls) == len(rep_calls) == len(daughter_calls) == 1
+    assert sample_calls[0][1] == (0. if sampling_mode == "all_mean" else 1.)
+    np.testing.assert_array_equal(sample_calls[0][0], kept)
+    np.testing.assert_array_equal(rep_calls[0][0], frame.pos)
+    np.testing.assert_array_equal(rep_calls[0][1], kept)
+    assert out.attrs.keys == ("P1", "EMS", "P2", "ABa", "ABp")
+    anchor_k, _ = centered_anchor(gen.anchor, frame)
+    anchor_next, _ = centered_anchor(gen.anchor, dataclasses.replace(out, pos=np.zeros_like(out.pos)))
+    params = gen.repulsion_fit_result.params()
+    rep, _ = original_repulsion(frame.pos, frame.t_min, kept, params)
+    assert np.any(rep[kept] != 0.)
+    np.testing.assert_array_equal(rep[0], 0.)
+    without_mother, _ = original_repulsion(frame.pos[kept], frame.t_min, np.arange(3), params)
+    assert not np.allclose(rep[kept], without_mother)
+    expected_kept = frame.pos[kept] + (anchor_next[:3] - anchor_k[kept]) + dd + rep[kept]
+    raw = np.concatenate((expected_kept, daughter_calls[0]))
+    np.testing.assert_allclose(out.pos, raw - raw.mean(axis=0), rtol=0, atol=1e-14)
+
+
+def test_m2_generator_G6_c54_c56_fit_real_flow_with_expected_settings(repulsion_bundle, record_repulsion_fit, monkeypatch):
+    from embryo4d.models import migration
+
+    fits, _ = record_repulsion_fit
+    loss_weightings = []
+    original = migration._migration_loss
+
+    def record_loss(velocity, delta, z, row_frame=None, weighting="row"):
+        loss_weightings.append((weighting, row_frame is not None))
+        return original(velocity, delta, z, row_frame, weighting)
+
+    monkeypatch.setattr(migration, "_migration_loss", record_loss)
+    a = _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, 54), repulsion_bundle)
+    b = _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, 56), repulsion_bundle)
+    assert a.migration_op.net.backbone.net.edge_mlps[0][0].in_features == 2 * a.hidden + 7
+    assert fits[0][1]["seed"] == a._seed(54)
+    assert a._expected_migration_metadata(repulsion_bundle[2]["train_embryos"], a.migration_op.sigma_z)["edge_deviation"]
+    assert fits[1][1]["seed"] == b._seed(56)
+    assert fits[1][1]["loss_weighting"] == "frame"
+    assert set(loss_weightings) == {("row", False), ("frame", True)}
+
+
+def test_m2_generator_G7_scientific_stop_prevents_fit(repulsion_bundle, monkeypatch):
+    from embryo4d.models import generator
+
+    called = []
+    original = MigrationOperator.fit
+
+    def record(self, *args, **kwargs):
+        called.append(True)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(MigrationOperator, "fit", record)
+    monkeypatch.setattr(generator, "fit_repulsion", lambda inputs: _fake_repulsion_fit(inputs, stop=("ci_includes_zero",)))
+    with pytest.raises(generator.RepulsionStop, match="ci_includes_zero"):
+        _fit_repulsion_gen(_repulsion_gen(repulsion_bundle), repulsion_bundle)
+    assert called == []
+
+
+def test_m2_generator_G8_repulsion_file_hash_and_alpha(repulsion_bundle, monkeypatch, tmp_path):
+    from embryo4d.models import generator
+
+    _, tables, registration = repulsion_bundle
+    train = build_training_set(tables, registration["train_envelopes"])
+    inputs = generator.fit_inputs(train, loo_causal_anchors(tables), tables.events)
+    result = _fake_repulsion_fit(inputs, alpha=0.91)
+    path = tmp_path / "repulsion_fit_C2.json"
+    calls = []
+
+    def record(inputs):
+        calls.append(inputs)
+        return _fake_repulsion_fit(inputs)
+
+    monkeypatch.setattr(generator, "fit_repulsion", record)
+    path.write_text(json.dumps(result.to_json() | {"input_sha256": "changed"}))
+    with pytest.raises(ValueError, match="input_sha256"):
+        _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, repulsion_fit=str(path)), repulsion_bundle)
+    path.write_text(json.dumps(result.to_json()))
+    gen = _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, repulsion_fit=str(path)), repulsion_bundle)
+    assert gen.repulsion_fit_result.alpha == 0.91
+    assert calls == []

@@ -105,6 +105,9 @@ def _make_extra(
     return extra, y_tau
 
 
+_MigrationBatch = tuple[TorchFeatures, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+
+
 def make_migration_batch(
     train: TrainingSet,
     batch: np.ndarray,
@@ -114,16 +117,20 @@ def make_migration_batch(
     *,
     target_mode: str = "clean",
     deviation: DeviationSet | None = None,
-) -> tuple[TorchFeatures, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_row_frame: bool = False,
+) -> _MigrationBatch | tuple[*_MigrationBatch, torch.Tensor]:
     """Construct one deterministic migration batch.
 
     A/B batches contain migration sample indices; C batches contain frame indices.
+    Graph batches can also return each supervised row's sorted batch frame index.
     """
     target_mode = _validate_target_mode(target_mode)
     if deviation is not None and target_mode != "clean":
         raise ValueError("deviation input requires target_mode='clean'")
     if train.mode != GROUPS[group].mode:
         raise ValueError(f"group {group} requires mode {GROUPS[group].mode}, got {train.mode}")
+    if return_row_frame and not GROUPS[group].graph:
+        raise ValueError("return_row_frame requires a graph group")
     batch = np.asarray(batch, dtype=np.int64)
     sigma_z = train.sigma_z if deviation is None else deviation.sigma_z
     if GROUPS[group].graph:
@@ -133,12 +140,13 @@ def make_migration_batch(
         feats: list[FrameFeatures] = []
         extras: list[torch.Tensor] = []
         moving_rows: list[int] = []
+        row_frame: list[int] = []
         deltas: list[np.ndarray] = []
         taus: list[float] = []
         zs: list[np.ndarray] = []
         noise_rows: list[np.ndarray] = []
         offset = 0
-        for frame_idx in frames:
+        for batch_frame, frame_idx in enumerate(frames):
             state = train.frames[int(frame_idx)]
             if sigma_aug_um > 0.0:
                 noise = rng.normal(0.0, sigma_aug_um, size=state.pos.shape)
@@ -172,12 +180,15 @@ def make_migration_batch(
                 extra_f = torch.cat([extra_f, torch.as_tensor(d, dtype=torch.float32)], dim=1)
             extras.append(extra_f)
             if deviation is None:
-                moving_rows.extend((offset + cells).tolist())
+                supervised_cells = cells
             else:
                 supervised = deviation.supervised[
                     [rows_by_frame[int(frame_idx)][int(cell)] for cell in cells]
                 ]
-                moving_rows.extend((offset + cells[supervised]).tolist())
+                supervised_cells = cells[supervised]
+            moving_rows.extend((offset + supervised_cells).tolist())
+            if return_row_frame:
+                row_frame.extend([batch_frame] * len(supervised_cells))
             deltas.append(delta_f)
             taus.extend([tau_f] * len(cells))
             zs.append(z_f)
@@ -197,14 +208,10 @@ def make_migration_batch(
             all_delta = all_delta[selected]
             all_tau = all_tau[selected]
             all_z = all_z[selected]
-        return (
-            tf,
-            extra,
-            torch.as_tensor(moving_rows, dtype=torch.int64),
-            all_delta,
-            all_tau,
-            all_z,
-        )
+        result = (tf, extra, torch.as_tensor(moving_rows, dtype=torch.int64), all_delta, all_tau, all_z)
+        if return_row_frame:
+            return (*result, torch.as_tensor(row_frame, dtype=torch.int64))
+        return result
 
     ordered = np.lexsort((batch, train.migration.frame_idx[batch]))
     sample_idx = batch[ordered]
@@ -307,6 +314,25 @@ def _assert_is_moving_consistent(train: TrainingSet, tables: TrainTables | None 
             )
 
 
+def _migration_loss(
+    velocity: torch.Tensor,
+    delta: torch.Tensor,
+    z: torch.Tensor,
+    row_frame: torch.Tensor | None,
+    weighting: str,
+) -> torch.Tensor:
+    sq = (velocity - (delta - z)) ** 2
+    if weighting == "row":
+        return sq.mean()
+    if weighting == "frame":
+        if row_frame is None or len(row_frame) == 0:
+            raise ValueError("frame-weighted migration batch has no supervised rows")
+        per_row = sq.mean(dim=1)
+        frames = torch.unique(row_frame)
+        return torch.stack([per_row[row_frame == frame].mean() for frame in frames]).mean()
+    raise ValueError(f"unsupported loss_weighting: {weighting!r}")
+
+
 class MigrationOperator:
     def __init__(
         self, group: str, hidden: int = HIDDEN_DIM, deviation_input: bool = False, edge_deviation: bool = False,
@@ -336,8 +362,13 @@ class MigrationOperator:
         validation_tables: TrainTables | None = None,
         target_mode: str = "clean",
         deviation: DeviationSet | None = None,
+        loss_weighting: str = "row",
     ) -> list[float]:
         target_mode = _validate_target_mode(target_mode)
+        if loss_weighting not in {"row", "frame"}:
+            raise ValueError(f"unsupported loss_weighting: {loss_weighting!r}")
+        if loss_weighting == "frame" and not GROUPS[self.group].graph:
+            raise ValueError("loss_weighting='frame' requires a graph group")
         if train.mode != GROUPS[self.group].mode:
             raise ValueError(f"group {self.group} requires mode {GROUPS[self.group].mode}, got {train.mode}")
         if len(train.migration.delta) == 0:
@@ -374,13 +405,20 @@ class MigrationOperator:
             total = 0.0
             count = 0
             for batch in batches:
-                tf, extra, moving_rows, delta, tau, z = make_migration_batch(
-                    train, batch, self.group, sigma_aug_um, rng, target_mode=target_mode, deviation=deviation
-                )
+                if loss_weighting == "frame":
+                    tf, extra, moving_rows, delta, tau, z, row_frame = make_migration_batch(
+                        train, batch, self.group, sigma_aug_um, rng, target_mode=target_mode,
+                        deviation=deviation, return_row_frame=True,
+                    )
+                else:
+                    tf, extra, moving_rows, delta, tau, z = make_migration_batch(
+                        train, batch, self.group, sigma_aug_um, rng, target_mode=target_mode, deviation=deviation
+                    )
+                    row_frame = None
                 del tau
                 raw = self.net(tf, extra)[moving_rows]
                 velocity = raw * _sigma_tensor(self.sigma_z)
-                loss = ((velocity - (delta - z)) ** 2).mean()
+                loss = _migration_loss(velocity, delta, z, row_frame, loss_weighting)
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
