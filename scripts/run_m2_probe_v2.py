@@ -1624,7 +1624,7 @@ def run_d(
             diagnostics[item] = run_diagnostic_item(
                 diag_dir / f"{item}.json",
                 _single_step_task,
-                (config, weights_dir, c50_weights_dir, variant, group),
+                ((config, weights_dir, c50_weights_dir, variant, group),),
                 commit=context["commit"],
                 weights_sha256=hashes,
                 params={"variant": variant, "group": group, "n_samples": 400 if group == "B2" else 100, "n_z": 64, "max_t_min": 200.16},
@@ -1642,7 +1642,7 @@ def run_d(
             diagnostics[item] = run_diagnostic_item(
                 diag_dir / f"{item}.json",
                 _ablation_task,
-                (config, variant, group, weights_dir, c50_weights_dir, ediv_ab, ediv_c, sampling_mode),
+                ((config, variant, group, weights_dir, c50_weights_dir, ediv_ab, ediv_c, sampling_mode),),
                 commit=context["commit"],
                 weights_sha256={"division": sha256_file(div_path), "migration": sha256_file(mig_path)},
                 params={"variant": variant, "group": group, "sampling_mode": sampling_mode},
@@ -1653,7 +1653,7 @@ def run_d(
         diagnostics[item] = run_diagnostic_item(
             diag_dir / f"{item}.json",
             _deviation_field_task,
-            (config, weights_dir, c50_weights_dir, group, ediv_ab, ediv_c, 32),
+            ((config, weights_dir, c50_weights_dir, group, ediv_ab, ediv_c, 32),),
             commit=context["commit"],
             weights_sha256={"division": sha256_file(div_path), "migration": sha256_file(mig_path)},
             params={"variant": "c53", "group": group, "n_samples": 32, "max_t_min": 200.16},
