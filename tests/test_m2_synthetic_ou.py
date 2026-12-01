@@ -134,7 +134,7 @@ def _candidate(group: str, target: str, sigma: float, ratios: list[float], score
             ["boundary_best_lower"],
         ),
         (
-            [_candidate("C2", "clean", 0.5, [1.0, 1.1, 1.2], 0.2), _candidate("C2", "noisy_current", 0.15, [1.0, 1.0, 1.0], 0.05), _candidate("C2", "noisy_current", 0.25, [1.0, 1.0, 1.0], 0.06), _candidate("C2", "noisy_current", 0.5, [1.0, 1.0, 1.0], 0.07)],
+            [_candidate("C2", "clean", 0.5, [1.0, 1.1, 1.25], 0.2), _candidate("C2", "noisy_current", 0.15, [1.0, 1.0, 1.0], 0.05), _candidate("C2", "noisy_current", 0.25, [1.0, 1.0, 1.0], 0.06), _candidate("C2", "noisy_current", 0.5, [1.0, 1.0, 1.0], 0.07)],
             0.15,
             ["clean_not_reproduced"],
             ["boundary_best_lower"],
