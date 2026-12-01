@@ -5,12 +5,14 @@ from __future__ import annotations
 import importlib.util
 import dataclasses
 import json
+import multiprocessing as mp
 from pathlib import Path
 import sys
 import time
 from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 
@@ -780,3 +782,223 @@ def test_m2_scripts_O26_c50_regression_diff_json_roundtrip() -> None:
 
     shorter = current[:1]
     assert module.c50_regression_diff(shorter, baseline)["diffs"][0][0] == "rows.length"
+
+
+@pytest.mark.parametrize(
+    "samples,old_progress,expected",
+    [(12, False, 10), (None, False, None), (0, False, 0), (None, True, None)],
+    ids=["twelve", "before-initial", "after-initial", "stale"],
+)
+def test_m2_scripts_diagnostic_timeout_reads_persisted_progress(
+    tmp_path, monkeypatch, samples, old_progress, expected,
+) -> None:
+    module = _load("run_m2_probe_v2")
+    ctx = mp.get_context("fork")
+    at_block = ctx.Event()
+    release = ctx.Event()
+
+    def blocked(*, progress):
+        if samples is not None:
+            progress.start(100)
+            for _ in range(samples):
+                progress.advance()
+        at_block.set()
+        release.wait()
+
+    def process_at_block(*args, **kwargs):
+        process = ctx.Process(*args, **kwargs)
+        join = process.join
+
+        def synchronized_join(timeout=None):
+            if timeout is None:
+                return join()
+            if not at_block.wait(5):
+                process.terminate()
+                join()
+                pytest.fail("diagnostic child never reached the requested checkpoint")
+            return join(timeout=0)
+
+        process.join = synchronized_join
+        return process
+
+    monkeypatch.setattr(module.mp, "get_context", lambda method: SimpleNamespace(Process=process_at_block))
+    path = tmp_path / "blocked.json"
+    if old_progress:
+        path.with_suffix(".progress.json").write_text('{"completed_samples": 90, "n_samples": 100}')
+    processes = []
+    with pytest.raises(TimeoutError, match="diagnostic timed out"):
+        module.run_diagnostic_item(
+            path, blocked, (), commit="abc", weights_sha256={}, params={"n_samples": 100},
+            track_progress=True, process_holder=processes,
+        )
+    saved = json.loads(path.with_suffix(".timed_out.json").read_text())
+    assert saved["completed_samples"] == expected
+    assert saved["actual_n_samples"] == (100 if samples is not None else None)
+    assert saved["elapsed_seconds"] >= 0
+    assert len(saved["loadavg_start"]) == len(saved["loadavg_end"]) == 3
+    assert not processes[0].is_alive()
+
+
+def test_m2_scripts_diagnostic_records_a_large_result_and_final_progress(tmp_path) -> None:
+    module = _load("run_m2_probe_v2")
+
+    def sample(*, progress):
+        progress.start(12)
+        for _ in range(12):
+            progress.advance()
+        return "x" * 200_000
+
+    path = tmp_path / "large.json"
+    result = module.run_diagnostic_item(
+        path, sample, (), commit="abc", weights_sha256={}, params={"n_samples": 12},
+        track_progress=True, timeout_s=5,
+    )
+    assert result["result"] == "x" * 200_000
+    assert result["completed_samples"] == result["actual_n_samples"] == 12
+    assert result["elapsed_seconds"] >= 0
+    assert len(result["loadavg_start"]) == len(result["loadavg_end"]) == 3
+    assert json.loads(path.with_suffix(".progress.json").read_text()) == {
+        "completed_samples": 12, "n_samples": 12,
+    }
+
+
+def test_m2_scripts_O27_run_d_dispatches_all_diagnostics(tmp_path, monkeypatch) -> None:
+    module = _load("run_m2_probe_v2")
+    monkeypatch.chdir(tmp_path)
+    weights, c50_weights, output = (tmp_path / name for name in ("c53", "c50", "result"))
+    weights.mkdir()
+    c50_weights.mkdir()
+    thr_file, precheck_file = (tmp_path / name for name in ("threshold.json", "precheck.json"))
+    for path in (thr_file, precheck_file):
+        path.write_text("{}")
+    context = {
+        "commit": "synthetic-head", "precheck_sha256": module.sha256_file(precheck_file),
+        "thr_sha256": module.sha256_file(thr_file), "c50": {},
+        "thr": {"thr_cov90": 0.7, "g2_thr": {"envelope_oob_macro": 0.1, "overlap_lt_p01_real_macro": 0.1}},
+    }
+    for group, seed in (("B2", 20351183), ("C2", 20371183)):
+        for path in (weights / f"mig_{group}_c53.pt", c50_weights / f"mig_{group}_c50.pt",
+                     c50_weights / f"div_{group}_c50.pt"):
+            path.write_text(path.name)
+            path.with_suffix(".json").write_text(json.dumps({"seed": seed, "sigma_z": [1, 1, 1]}))
+        context["c50"][group] = {
+            "migration": str(c50_weights / f"mig_{group}_c50.pt"),
+            "migration_metadata": {"sigma_z": [1, 1, 1]},
+        }
+    empty = pd.DataFrame({"embryo": pd.Series(dtype=str), "stage_min": [], "frame": [], "t_min": []})
+    bundle = SimpleNamespace(
+        embryos=["train", "val"], envelopes_by_embryo={"train": [1, 1, 1], "val": [1, 1, 1]},
+        traj_df=empty, cells_df=empty, events_df=empty, eval_frames_df=empty,
+        seeds={"sampling_base": 10, "b1_anonymization_base": 20}, rs_tables={"r_s_centered_um": {}},
+    )
+    monkeypatch.setattr(module, "load_harness_data", lambda config: bundle)
+    monkeypatch.setattr(module, "_validate_d_inputs", lambda *args: context)
+    training = SimpleNamespace(frames=[], migration=SimpleNamespace(frame_idx=[]))
+    monkeypatch.setattr(module, "_build_fold0_training", lambda data: (["train"], ["val"], None, None, training, training))
+    monkeypatch.setattr(module, "_inner_train_v0_embryos", lambda data: (["train"], ["val"]))
+    monkeypatch.setattr(module, "CausalAnchor", SimpleNamespace(fit=lambda tables: object()))
+    monkeypatch.setattr(module, "loo_causal_anchors", lambda tables: {})
+    monkeypatch.setattr(module, "build_deviation_set", lambda *args: SimpleNamespace(supervised=[]))
+    monkeypatch.setattr(module, "_load_migration_operator", lambda *args: SimpleNamespace(net=object()))
+    monkeypatch.setattr(module, "_migration_v0_loss", lambda *args, **kwargs: 0.25)
+
+    class InlineBlockPool:
+        def __init__(self, max_workers):
+            assert max_workers == 4
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def map(self, fn, args):
+            return map(fn, args)
+
+    def block(args):
+        _, variant, number, *_ = args
+        names = ["R", "L0", "L2"]
+        for group in ("B2", "C2"):
+            names += [f"M2_{group}_{variant}_b{number}", f"CTL_{group}mig_{variant}_b{number}"]
+        return variant, number, {"inner": {"rows": [
+            dict(generator=name, embryo="val", p1_delta_vs_R_by_stage={i: 0.0 for i in range(10, 210, 10)},
+                 p3_local_macro=0.5, p3_full_macro=0.5, width_90_um_macro=1,
+                 coverage_90_macro=0.8, envelope_oob_macro=0.05, overlap_lt_p01_real_macro=0.2)
+            for name in names
+        ]}}
+
+    monkeypatch.setattr(module, "ProcessPoolExecutor", InlineBlockPool)
+    monkeypatch.setattr(module, "_evaluate_block_task", block)
+
+    def single(data, weights_dir, variant, group, n_samples=400, n_z=64, c50_weights_dir=None, progress=None):
+        assert (output / "d_pre_diag.json").is_file()
+        if progress is not None:
+            progress.start(n_samples)
+            for _ in range(n_samples):
+                progress.advance()
+        return dict(variant=variant, group=group, weights=str(weights_dir), c50=str(c50_weights_dir),
+                    n_samples=n_samples, n_z=n_z)
+
+    def evaluate(specs, split, frame, data, *, folds, max_workers):
+        assert (split, frame, folds, max_workers) == ("inner", "centered", [0], 1)
+        spec, = specs
+        generator = spec.cls(**spec.kwargs)
+        for seed in range(spec.M):
+            generator.rollout_trajectory(None, seed)
+        return {"units": [], "inner": {"rows": [dict(generator=spec.name, M=spec.M, **spec.kwargs)]}}
+
+    def generator(data, weights_dir, variant, group, ediv_ab, ediv_c, c50_weights_dir):
+        path = output / f"{variant}_{group}_generator_args.json"
+        path.write_text(json.dumps([str(weights_dir), variant, group, ediv_ab, ediv_c, str(c50_weights_dir)]))
+        return SimpleNamespace(fit=lambda *args: None, rollout_trajectory=lambda *args: [])
+
+    monkeypatch.setattr(module, "_single_step_diagnostics", single)
+    monkeypatch.setattr(module.M2Generator, "rollout_trajectory", lambda *args: [])
+    monkeypatch.setattr(module, "evaluate", evaluate)
+    monkeypatch.setattr(module, "_persistence_generator", generator)
+    monkeypatch.setattr(module, "build_unit_train_tables", lambda *args: (None, None))
+    monkeypatch.setattr(module, "build_training_set", lambda *args: training)
+    monkeypatch.setattr(module, "build_b2_test_inputs", lambda *args, **kwargs: None)
+
+    result = module.run_d(None, output, weights, c50_weights, thr_file, precheck_file, 200, 60)
+    diagnostics = result["diagnostics"]
+    expected_names = []
+    for variant in ("c50", "c53"):
+        for group, n_samples in (("B2", 400), ("C2", 100)):
+            name = f"{variant}_{group}_single_step"
+            expected_names.append(name)
+            label, actual = diagnostics[name]["result"]
+            assert label == f"{variant}_{group}"
+            assert actual == dict(variant=variant, group=group, weights=str(weights), c50=str(c50_weights),
+                                  n_samples=n_samples, n_z=64)
+    for variant, mode in (("c50", "all_mean"), ("c53", "all_mean"), ("c53", "migration_mean"), ("c53", "no_delta_g2_5")):
+        for group in ("B2", "C2"):
+            name = f"{variant}_{group}_{mode}"
+            expected_names.append(name)
+            label, actual = diagnostics[name]["result"]
+            row, = actual["rows"]
+            assert label == name
+            assert (row["c"], row["group"], row["sampling_mode"], row["M"]) == (int(variant[1:]), group, mode, 32)
+            assert row["division_weights"] == str(c50_weights / f"div_{group}_c50.pt")
+            assert row["migration_weights"] == str((weights if variant == "c53" else c50_weights) / f"mig_{group}_{variant}.pt")
+    for group in ("B2", "C2"):
+        name = f"c53_{group}_deviation_field"
+        expected_names.append(name)
+        label, actual = diagnostics[name]["result"]
+        assert label == f"c53_{group}"
+        assert actual["val"]["n_samples"] == len(actual["val"]["generated"]) == 32
+        assert json.loads((output / f"{label}_generator_args.json").read_text()) == [
+            str(weights), "c53", group, 200, 60, str(c50_weights),
+        ]
+    assert list(diagnostics) == expected_names
+    for record in diagnostics.values():
+        assert record["completed_samples"] == record["actual_n_samples"] == record["params"]["n_samples"]
+    pre_diag = json.loads((output / "d_pre_diag.json").read_text())
+    assert pre_diag["c50_v0_baseline"] == {"B2": 0.25, "C2": 0.25}
+    assert pre_diag["g2_stop"]["stop"] is True
+    raw = json.loads((output / "blocks_raw.json").read_text())
+    assert set(raw) == {"c50_block1", "c50_block2", "c53_block1", "c53_block2", "_meta"}
+    assert raw["_meta"]["commit"] == context["commit"]
+    manifest = json.loads((output / "manifest.json").read_text())
+    assert manifest["extra"]["status"] == "completed"
+    assert manifest["outputs"]["d_pre_diag.json"] == module.sha256_file(output / "d_pre_diag.json")

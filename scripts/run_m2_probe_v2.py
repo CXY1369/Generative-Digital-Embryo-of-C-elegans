@@ -7,7 +7,9 @@ import argparse
 import dataclasses
 import json
 import multiprocessing as mp
+import os
 import subprocess
+import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -28,7 +30,7 @@ from embryo4d.eval.harness_m2 import (
     m1_baseline_specs,
 )
 from embryo4d.eval.runner import compute_p1_delta
-from embryo4d.manifest import get_git_info, sha256_file
+from embryo4d.manifest import get_git_info, sha256_file, write_manifest
 from embryo4d.models.anchor import CausalAnchor, build_deviation_set, centered_anchor, loo_causal_anchors
 from embryo4d.models.division import DivisionOperator
 from embryo4d.models.features import DT_MIN, DivisionRecord, FrameFeatures, FrameState, GROUPS, build_training_set, encode_frame
@@ -495,7 +497,7 @@ def _evaluate_block_task(args: tuple[str | None, str, int, Path, int, int]) -> t
     return variant, block, evaluate(specs, "inner", "centered", data, folds=[0], max_workers=1)
 
 
-def _ablation_task(args: tuple[str | None, str, str, Path, int, int, str]) -> tuple[str, dict[str, Any]]:
+def _ablation_task(args: tuple, *, progress: _DiagnosticProgress | None = None) -> tuple[str, dict[str, Any]]:
     if len(args) == 7:
         config, variant, group, weights_dir, ediv_ab, ediv_c, sampling_mode = args
         c50_weights_dir = None
@@ -504,6 +506,17 @@ def _ablation_task(args: tuple[str | None, str, str, Path, int, int, str]) -> tu
     torch.set_num_threads(1)
     data = load_harness_data(config)
     specs = _diagnostic_specs(data, variant, group, weights_dir, ediv_ab, ediv_c, sampling_mode, c50_weights_dir)
+    if progress is not None:
+        class ProgressGenerator(M2Generator):
+            def rollout_trajectory(self, test_inputs, seed):
+                trajectory = super().rollout_trajectory(test_inputs, seed)
+                progress.advance()
+                return trajectory
+
+        _, v0_embryos = _inner_train_v0_embryos(data)
+        spec, = specs
+        progress.start(len(v0_embryos) * int(spec.M))
+        specs = [dataclasses.replace(spec, cls=ProgressGenerator)]
     evaluated = evaluate(specs, "inner", "centered", data, folds=[0], max_workers=1)
     target = f"M2_{group}_{variant}_{sampling_mode}"
     return f"{variant}_{group}_{sampling_mode}", {
@@ -512,15 +525,20 @@ def _ablation_task(args: tuple[str | None, str, str, Path, int, int, str]) -> tu
     }
 
 
-def _single_step_task(args: tuple[str | None, Path, str, str]) -> tuple[str, dict[str, Any]]:
+def _single_step_task(args: tuple, *, progress: _DiagnosticProgress | None = None) -> tuple[str, dict[str, Any]]:
     if len(args) == 4:
+        # The probe_v2 driver retains its original sampling configuration.
         config, weights_dir, variant, group = args
         c50_weights_dir = None
+        n_samples, n_z = 400, 64
     else:
-        config, weights_dir, c50_weights_dir, variant, group = args
+        config, weights_dir, c50_weights_dir, variant, group, n_samples, n_z = args
     torch.set_num_threads(1)
     data = load_harness_data(config)
-    return f"{variant}_{group}", _single_step_diagnostics(data, weights_dir, variant, group, c50_weights_dir=c50_weights_dir)
+    return f"{variant}_{group}", _single_step_diagnostics(
+        data, weights_dir, variant, group, n_samples=n_samples, n_z=n_z,
+        c50_weights_dir=c50_weights_dir, progress=progress,
+    )
 
 
 def _persistence_task(args: tuple[str | None, Path, str, str, int, int]) -> tuple[str, dict[str, Any]]:
@@ -947,6 +965,8 @@ def _single_step_diagnostics(
     n_samples: int = 400,
     n_z: int = 64,
     c50_weights_dir: Path | None = None,
+    *,
+    progress: _DiagnosticProgress | None = None,
 ) -> dict[str, Any]:
     """Estimate local response and one-step calibration on the held-out V0 frames."""
     train_embryos, v0_embryos = _inner_train_v0_embryos(data)
@@ -985,6 +1005,8 @@ def _single_step_diagnostics(
     all_rows = eligible
     rng = np.random.default_rng(20261127)
     chosen = rng.choice(all_rows, size=min(n_samples, len(all_rows)), replace=len(all_rows) < n_samples)
+    if progress is not None:
+        progress.start(len(chosen))
     beta = np.asarray([-0.0426, -0.0456, -0.0235], dtype=np.float64)
     derivatives: list[np.ndarray] = []
     model_means: list[np.ndarray] = []
@@ -1036,6 +1058,8 @@ def _single_step_diagnostics(
         widths.append(hi - lo)
         residual_z.append(np.divide(true - base.mean(axis=0), base.std(axis=0, ddof=0), out=np.full(3, np.nan), where=base.std(axis=0, ddof=0) > 0))
         derivatives.append(np.diagonal(np.mean((plus - minus) / 2.0, axis=0)))
+        if progress is not None:
+            progress.advance()
     model_mean = np.asarray(model_means)
     model_std = np.asarray(model_stds)
     true_delta = np.asarray(true_deltas)
@@ -1143,11 +1167,15 @@ def _persistence_diagnostics(
     }
 
 
-def _deviation_field_task(args: tuple[str | None, Path, Path, str, int, int, int]) -> tuple[str, dict[str, Any]]:
+def _deviation_field_task(
+    args: tuple[str | None, Path, Path, str, int, int, int], *, progress: _DiagnosticProgress | None = None,
+) -> tuple[str, dict[str, Any]]:
     config, weights_dir, c50_weights_dir, group, ediv_ab, ediv_c, n_samples = args
     torch.set_num_threads(1)
     data = load_harness_data(config)
     train_embryos, v0_embryos, train_b2, _, train, _ = _build_fold0_training(data)
+    if progress is not None:
+        progress.start(len(v0_embryos) * n_samples)
     full_anchor = CausalAnchor.fit(train_b2)
     generator = _persistence_generator(data, weights_dir, "c53", group, ediv_ab, ediv_c, c50_weights_dir)
     registration = {
@@ -1187,6 +1215,8 @@ def _deviation_field_task(args: tuple[str | None, Path, Path, str, int, int, int
                 for state in generated
             }
             generated_fields.append(deviation_field_diagnostics(generated, generated_anchors))
+            if progress is not None:
+                progress.advance()
         edge_upgrade_suggested = False
         for window in ("100-140", "150-200"):
             true_values = np.asarray(true_field["nearest_neighbor"][window]["value"], dtype=np.float64)
@@ -1333,11 +1363,55 @@ def _window_has_unsupervised(train, deviation, max_t_min: float = 200.16) -> boo
     )
 
 
-def _diagnostic_child(target, args, queue) -> None:
+class _DiagnosticProgress:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.n_samples: int | None = None
+        self.completed = 0
+
+    def _write(self) -> None:
+        temp = self.path.with_suffix(".tmp")
+        temp.write_text(json.dumps({"completed_samples": self.completed, "n_samples": self.n_samples}) + "\n",
+                        encoding="utf-8")
+        os.replace(temp, self.path)
+
+    def start(self, n_samples: int) -> None:
+        self.n_samples = n_samples
+        self._write()
+
+    def advance(self) -> None:
+        self.completed += 1
+        if self.completed % 10 == 0:
+            self._write()
+
+    def finish(self) -> None:
+        if self.n_samples is not None:
+            self._write()
+
+
+def _read_diagnostic_progress(path: Path) -> dict[str, Any]:
     try:
-        queue.put({"ok": True, "result": target(*args)})
+        progress = json.loads(path.read_text(encoding="utf-8"))
+        completed, total = progress["completed_samples"], progress["n_samples"]
+        if type(completed) is int and type(total) is int and 0 <= completed <= total:
+            return {"completed_samples": completed, "actual_n_samples": total}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return {"completed_samples": None, "actual_n_samples": None}
+
+
+def _diagnostic_child(target, args, result_path: Path, progress_path: Path | None) -> None:
+    try:
+        if progress_path is None:
+            result = target(*args)
+        else:
+            progress = _DiagnosticProgress(progress_path)
+            result = target(*args, progress=progress)
+            progress.finish()
+        message = {"ok": True, "result": result}
     except BaseException as exc:  # pragma: no cover - exercised through parent error handling
-        queue.put({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        message = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    result_path.write_text(json.dumps(message), encoding="utf-8")
 
 
 def run_diagnostic_item(
@@ -1348,8 +1422,9 @@ def run_diagnostic_item(
     commit: str,
     weights_sha256: dict[str, str],
     params: dict[str, Any],
-    timeout_s: float = 2400.0,
+    timeout_s: float = 10800.0,
     process_holder: list[Any] | None = None,
+    track_progress: bool = False,
 ) -> dict[str, Any]:
     """Run one diagnostic in an isolated process and cache only matching results."""
     expected = {"commit": commit, "weights_sha256": weights_sha256, "params": params}
@@ -1358,31 +1433,49 @@ def run_diagnostic_item(
         if all(cached.get(key) == value for key, value in expected.items()):
             return cached
     path.parent.mkdir(parents=True, exist_ok=True)
+    progress_path = path.with_suffix(".progress.json")
+    progress_path.unlink(missing_ok=True)
+    progress_path.with_suffix(".tmp").unlink(missing_ok=True)
     context = mp.get_context("fork") if "fork" in mp.get_all_start_methods() else mp.get_context("spawn")
-    queue = context.Queue()
-    process = context.Process(target=_diagnostic_child, args=(target, args, queue))
-    process.start()
-    if process_holder is not None:
-        process_holder.append(process)
-    process.join(timeout=float(timeout_s))
-    if process.is_alive():
-        process.terminate()
-        process.join()
+    started = time.monotonic()
+    loadavg_start = os.getloadavg()
+    # Write the result outside the IPC pipe so the child can exit before join,
+    # even when a deviation-field result exceeds the pipe buffer.
+    with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+        result_path = Path(scratch) / "result.json"
+        process = context.Process(target=_diagnostic_child, args=(
+            target, args, result_path, progress_path if track_progress else None,
+        ))
+        process.start()
+        if process_holder is not None:
+            process_holder.append(process)
+        process.join(timeout=float(timeout_s))
+        timed_out = process.is_alive()
+        if timed_out:
+            process.terminate()
+            process.join()
+        timing = {
+            "elapsed_seconds": time.monotonic() - started,
+            "loadavg_start": list(loadavg_start),
+            "loadavg_end": list(os.getloadavg()),
+        }
+        progress_path.with_suffix(".tmp").unlink(missing_ok=True)
+        progress_record = _read_diagnostic_progress(progress_path)
+        if not timed_out:
+            if not result_path.is_file() or process.exitcode != 0:
+                raise RuntimeError(f"diagnostic exited without a result: {path.name}")
+            message = json.loads(result_path.read_text(encoding="utf-8"))
+    if timed_out:
         timeout_payload = {
-            **expected,
-            "timed_out": True,
-            "completed_samples": 0,
+            **expected, **timing, **progress_record, "timed_out": True,
         }
         path.with_name(path.stem + ".timed_out.json").write_text(
             json.dumps(timeout_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
         raise TimeoutError(f"diagnostic timed out: {path.name}")
-    if queue.empty():
-        raise RuntimeError(f"diagnostic exited without a result: {path.name}")
-    message = queue.get()
     if not message.get("ok"):
         raise RuntimeError(str(message.get("error")))
-    payload = {**expected, "timed_out": False, "result": message["result"]}
+    payload = {**expected, **timing, **progress_record, "timed_out": False, "result": message["result"]}
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return payload
 
@@ -1432,8 +1525,16 @@ def run_d(
     precheck_file: Path,
     ediv_ab: int,
     ediv_c: int,
+    *,
+    c50_b2_reference: Path | None = None,
 ) -> dict[str, Any]:
     """Train c53 and evaluate only fold 0, with resumable diagnostics."""
+    started = time.monotonic()
+    git_info = get_git_info(Path.cwd())
+    expected_b2 = (
+        None if c50_b2_reference is None
+        else json.loads(c50_b2_reference.read_text(encoding="utf-8"))["result"]
+    )
     torch.set_num_threads(1)
     data = load_harness_data(config)
     context = _validate_d_inputs(config, data, c50_weights_dir, thr_file, precheck_file)
@@ -1490,6 +1591,38 @@ def run_d(
         torch.save(operator.net.state_dict(), mig_path)
         mig_meta_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         training_records[group] = metadata
+    blocks_started = time.monotonic()
+    stage_seconds = {"preparation_and_weights": blocks_started - started}
+    weight_hashes = {}
+    for variant in ("c50", "c53"):
+        weight_hashes[variant] = {}
+        for group in ("B2", "C2"):
+            division, migration = _weight_paths(weights_dir, group, variant, c50_weights_dir)
+            weight_hashes[variant][group] = {"division": sha256_file(division), "migration": sha256_file(migration)}
+    inputs = {
+        "thr_file": {"path": str(thr_file.resolve()), "sha256": context["thr_sha256"], "commit": context["thr"].get("commit")},
+        "precheck": {"path": str(precheck_file.resolve()), "sha256": context["precheck_sha256"]},
+    }
+
+    def write_run_manifest(status: str) -> None:
+        artifacts = {
+            str(path.relative_to(output_dir)): sha256_file(path)
+            for path in sorted(output_dir.rglob("*.json"))
+            if path.name != "manifest.json"
+        }
+        write_manifest(
+            output_dir, "run_m2_probe_v2", Path.cwd(),
+            params={"driver": "d", "config": config, "folds": [0], "ediv_ab": ediv_ab, "ediv_c": ediv_c},
+            input_hashes={
+                **{record["path"]: record["sha256"] for record in inputs.values()},
+                **{f"{variant}/{group}/{kind}": digest for variant, groups in weight_hashes.items()
+                   for group, hashes in groups.items() for kind, digest in hashes.items()},
+            },
+            output_hashes=artifacts,
+            extra={"status": status, "stage_seconds": stage_seconds, "elapsed_seconds": time.monotonic() - started},
+            git_info={**git_info, "commit": context["commit"]},
+        )
+
     block_tasks = [
         (config, variant, block, weights_dir, c50_weights_dir, ediv_ab, ediv_c)
         for variant in ("c50", "c53")
@@ -1500,7 +1633,12 @@ def run_d(
         for variant, block, evaluated in executor.map(_evaluate_block_task, block_tasks):
             raw_blocks[f"{variant}_block{block}"] = evaluated
     raw_blocks_path = output_dir / "blocks_raw.json"
-    raw_blocks_path.write_text(json.dumps(raw_blocks, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    raw_payload = {**raw_blocks, "_meta": {
+        "commit": context["commit"], "folds": [0], "weights_sha256": weight_hashes, **inputs,
+    }}
+    raw_blocks_path.write_text(json.dumps(raw_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    regression_started = time.monotonic()
+    stage_seconds["evaluation_blocks"] = regression_started - blocks_started
     baseline_path = Path("runs/run_m2_probe_v2/20261128_000000/probe_v2.json")
     c50_regression: dict[str, Any] = {}
     c50_failures: dict[str, Any] = {}
@@ -1517,6 +1655,8 @@ def run_d(
             }
             if result["diffs"]:
                 c50_failures[f"c50_block{block}"] = result["diffs"]
+    gates_started = time.monotonic()
+    stage_seconds["c50_regression"] = gates_started - regression_started
     if c50_failures:
         first_block = sorted(c50_failures)[0]
         first_diff = c50_failures[first_block][0]
@@ -1538,6 +1678,7 @@ def run_d(
             ) + "\n",
             encoding="utf-8",
         )
+        write_run_manifest("c50_regression_mismatch")
         raise RuntimeError(f"c50 regression mismatch in {first_block} at {first_diff[0]}")
     r1: dict[str, Any] = {group: {} for group in ("B2", "C2")}
     for group in ("B2", "C2"):
@@ -1605,6 +1746,8 @@ def run_d(
                     for embryo in sorted({str(row["embryo"]) for row in selected})
                 },
             }
+    v0_started = time.monotonic()
+    stage_seconds["r1_gates_and_absolute_comparison"] = v0_started - gates_started
     c50_v0_baseline: dict[str, float] = {}
     for group in ("B2", "C2"):
         mig_path = Path(context["c50"][group]["migration"])
@@ -1614,53 +1757,8 @@ def run_d(
         )
         assert operator.net is not None
         c50_v0_baseline[group] = _migration_v0_loss(operator.net, v0, group, train=train)
-    diagnostics: dict[str, Any] = {}
-    diag_dir = output_dir / "diag"
-    for variant in ("c50", "c53"):
-        for group in ("B2", "C2"):
-            div_path, mig_path = _weight_paths(weights_dir, group, variant, c50_weights_dir)
-            hashes = {"division": sha256_file(div_path), "migration": sha256_file(mig_path)}
-            item = f"{variant}_{group}_single_step"
-            diagnostics[item] = run_diagnostic_item(
-                diag_dir / f"{item}.json",
-                _single_step_task,
-                ((config, weights_dir, c50_weights_dir, variant, group),),
-                commit=context["commit"],
-                weights_sha256=hashes,
-                params={"variant": variant, "group": group, "n_samples": 400 if group == "B2" else 100, "n_z": 64, "max_t_min": 200.16},
-            )
-    ablation_specs = [
-        ("c50", "all_mean"),
-        ("c53", "all_mean"),
-        ("c53", "migration_mean"),
-        ("c53", "no_delta_g2_5"),
-    ]
-    for variant, sampling_mode in ablation_specs:
-        for group in ("B2", "C2"):
-            div_path, mig_path = _weight_paths(weights_dir, group, variant, c50_weights_dir)
-            item = f"{variant}_{group}_{sampling_mode}"
-            diagnostics[item] = run_diagnostic_item(
-                diag_dir / f"{item}.json",
-                _ablation_task,
-                ((config, variant, group, weights_dir, c50_weights_dir, ediv_ab, ediv_c, sampling_mode),),
-                commit=context["commit"],
-                weights_sha256={"division": sha256_file(div_path), "migration": sha256_file(mig_path)},
-                params={"variant": variant, "group": group, "sampling_mode": sampling_mode},
-            )
-    for group in ("B2", "C2"):
-        div_path, mig_path = _weight_paths(weights_dir, group, "c53", c50_weights_dir)
-        item = f"c53_{group}_deviation_field"
-        diagnostics[item] = run_diagnostic_item(
-            diag_dir / f"{item}.json",
-            _deviation_field_task,
-            ((config, weights_dir, c50_weights_dir, group, ediv_ab, ediv_c, 32),),
-            commit=context["commit"],
-            weights_sha256={"division": sha256_file(div_path), "migration": sha256_file(mig_path)},
-            params={"variant": "c53", "group": group, "n_samples": 32, "max_t_min": 200.16},
-        )
-    summary = {
+    pre_diag = {
         "commit": context["commit"],
-        "blocks": raw_blocks,
         "blocks_raw": str(raw_blocks_path.resolve()),
         "c50_regression": c50_regression,
         "r1": r1,
@@ -1669,16 +1767,75 @@ def run_d(
         "dev_gate_preview": previews,
         "g2_stop": gate_stop,
         "c50_v0_baseline": c50_v0_baseline,
-        "diagnostics": diagnostics,
         "C1": "unchanged; G1/G2 not judged",
-        "precheck": {"path": str(precheck_file.resolve()), "sha256": context["precheck_sha256"]},
-        "thr_file": {"path": str(thr_file.resolve()), "sha256": context["thr_sha256"], "commit": context["thr"].get("commit")},
+        **inputs,
         "folds": [0],
     }
-    (output_dir / "d_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return {
-        **summary,
-    }
+    (output_dir / "d_pre_diag.json").write_text(json.dumps(pre_diag, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    diagnostics_started = time.monotonic()
+    stage_seconds["c50_v0_baseline_and_pre_diag"] = diagnostics_started - v0_started
+    status = "diagnostic_failed"
+    try:
+        diagnostics = _run_d_diagnostics(
+            config, output_dir / "diag", weights_dir, c50_weights_dir, ediv_ab, ediv_c,
+            context["commit"], weight_hashes, expected_b2,
+        )
+        summary = {**pre_diag, "blocks": raw_blocks, "diagnostics": diagnostics}
+        (output_dir / "d_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        status = "completed"
+        return summary
+    except TimeoutError:
+        status = "diagnostic_timeout"
+        raise
+    finally:
+        stage_seconds["diagnostics"] = time.monotonic() - diagnostics_started
+        write_run_manifest(status)
+
+
+def _run_d_diagnostics(
+    config, diag_dir, weights_dir, c50_weights_dir, ediv_ab, ediv_c, commit, weight_hashes, expected_b2,
+) -> dict[str, Any]:
+    diagnostics: dict[str, Any] = {}
+    for variant in ("c50", "c53"):
+        for group in ("B2", "C2"):
+            item = f"{variant}_{group}_single_step"
+            params = {"variant": variant, "group": group, "n_samples": 400 if group == "B2" else 100,
+                      "n_z": 64, "max_t_min": 200.16}
+            diagnostics[item] = run_diagnostic_item(
+                diag_dir / f"{item}.json",
+                _single_step_task,
+                ((config, weights_dir, c50_weights_dir, variant, group, params["n_samples"], params["n_z"]),),
+                commit=commit, weights_sha256=weight_hashes[variant][group], params=params, track_progress=True,
+            )
+            if item == "c50_B2_single_step" and expected_b2 is not None:
+                if json.dumps(diagnostics[item]["result"], sort_keys=True) != json.dumps(expected_b2, sort_keys=True):
+                    raise RuntimeError("c50 B2 single-step result differs from the prior run")
+    ablation_specs = [
+        ("c50", "all_mean"),
+        ("c53", "all_mean"),
+        ("c53", "migration_mean"),
+        ("c53", "no_delta_g2_5"),
+    ]
+    for variant, sampling_mode in ablation_specs:
+        for group in ("B2", "C2"):
+            item = f"{variant}_{group}_{sampling_mode}"
+            params = {"variant": variant, "group": group, "sampling_mode": sampling_mode, "n_samples": M_DEFAULT}
+            diagnostics[item] = run_diagnostic_item(
+                diag_dir / f"{item}.json",
+                _ablation_task,
+                ((config, variant, group, weights_dir, c50_weights_dir, ediv_ab, ediv_c, sampling_mode),),
+                commit=commit, weights_sha256=weight_hashes[variant][group], params=params, track_progress=True,
+            )
+    for group in ("B2", "C2"):
+        item = f"c53_{group}_deviation_field"
+        params = {"variant": "c53", "group": group, "n_samples": 32, "max_t_min": 200.16}
+        diagnostics[item] = run_diagnostic_item(
+            diag_dir / f"{item}.json",
+            _deviation_field_task,
+            ((config, weights_dir, c50_weights_dir, group, ediv_ab, ediv_c, params["n_samples"]),),
+            commit=commit, weights_sha256=weight_hashes["c53"][group], params=params, track_progress=True,
+        )
+    return diagnostics
 
 
 def run_probe_v2(
@@ -1826,6 +1983,7 @@ def main() -> None:
     parser.add_argument("--c50-weights-dir", type=Path, default=Path("runs/run_m2_probe_v2/weights"))
     parser.add_argument("--thr-file", type=Path, default=Path("runs/run_m2_cov90_threshold/20261129_151902/cov90_threshold.json"))
     parser.add_argument("--precheck-file", type=Path, default=Path("runs/run_m2_ou_sigma_aug/20261129_220000/ou_sigma_aug.json"))
+    parser.add_argument("--c50-b2-reference", type=Path, default=Path("/private/tmp/m2-run-d-9f00e03/diag/c50_B2_single_step.json"))
     parser.add_argument("--ediv-ab", type=int, default=150)
     parser.add_argument("--ediv-c", type=int, default=60)
     args = parser.parse_args()
@@ -1839,6 +1997,7 @@ def main() -> None:
             args.precheck_file,
             args.ediv_ab,
             args.ediv_c,
+            c50_b2_reference=args.c50_b2_reference,
         )
     else:
         if args.thr_cov90 is None:
