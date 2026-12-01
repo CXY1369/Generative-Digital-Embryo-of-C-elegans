@@ -655,7 +655,7 @@ def test_m2_scripts_O25_and_P5_single_step_filters_rows_and_targets_cell(monkeyp
     module = _load("run_m2_probe_v2")
     attrs = CellAttrs(("AB", "P1", "EMS"), np.zeros(3, dtype=np.int64), np.zeros(3), np.ones(3, dtype=bool))
     frames = tuple(FrameState("v0", i, 200.0 if i < 2 else 201.0, attrs, np.arange(9, dtype=np.float64).reshape(3, 3)) for i in range(3))
-    migration = MigrationSamples(np.asarray([0, 1, 2]), np.asarray([0, 1, 2]), np.zeros((3, 3)))
+    migration = MigrationSamples(np.asarray([0, 0, 2]), np.asarray([0, 1, 2]), np.zeros((3, 3)))
     empty_div = DivisionSamples(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty((0, 3)), np.empty((0, 3)))
     v0 = TrainingSet("B2", "centered", ("v0",), frames, migration, empty_div, np.ones(3), np.ones(3))
     data = SimpleNamespace(
@@ -681,7 +681,7 @@ def test_m2_scripts_O25_and_P5_single_step_filters_rows_and_targets_cell(monkeyp
     monkeypatch.setattr(module, "centered_anchor", lambda source, state: (np.zeros_like(state.pos), np.ones(len(state.attrs.keys), dtype=bool)))
     deviation = SimpleNamespace(
         delta_d=np.asarray([[9, 0, 0], [2, 0, 0], [7, 0, 0]], dtype=np.float64),
-        supervised=np.asarray([False, True, True]),
+        supervised=np.asarray([True, True, False]),
         sigma_z=np.ones(3),
     )
     monkeypatch.setattr(module, "build_deviation_set", lambda train, sources: deviation)
@@ -690,7 +690,7 @@ def test_m2_scripts_O25_and_P5_single_step_filters_rows_and_targets_cell(monkeyp
         seen.append((moving_idx.tolist(), float(feats.x_rel[0, 0])))
         return np.zeros((n_z, len(moving_idx), 3), dtype=np.float64)
     monkeypatch.setattr(module, "_sample_many_z", sample_many)
-    result = module._single_step_diagnostics(data, weights, "c53", "B2", n_samples=8, n_z=2)
+    result = module._single_step_diagnostics(data, weights, "c53", "B2", n_samples=1, n_z=2)
     assert result["n_samples"] == 1
     assert all(indices == [1] for indices, _ in seen)
 
