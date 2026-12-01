@@ -337,6 +337,7 @@ def test_m2_ou_O13_spatial_kernel_and_correlated_noise() -> None:
     length = calibrate_kernel_length(mu_cen_frames, D2_BETA, range(72, 145))
     assert length == pytest.approx(21.846, abs=0.05)
     theoretical = kernel_nn_score(mu_cen_frames, length, D2_BETA, range(72, 145))
+    assert float(np.mean(theoretical)) == pytest.approx(0.5, abs=0.002)
     np.testing.assert_allclose(theoretical, [0.515, 0.541, 0.444], atol=0.002)
     train, deviations = make_ou_training_set(
         "C2", keys, mu0, velocity, D2_BETA, D2_NOISE_STD, 13, 145, 20261202,
