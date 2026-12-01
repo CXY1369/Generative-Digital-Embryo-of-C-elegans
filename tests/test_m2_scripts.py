@@ -705,7 +705,7 @@ def test_m2_scripts_P5_known_response_uses_three_moving_cells_and_delta_d(monkey
     empty_div = DivisionSamples(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty((0, 3)), np.empty((0, 3)))
     v0 = TrainingSet("C2", "centered", ("v0",), frames, migration, empty_div, np.ones(3), np.ones(3))
     deviation = SimpleNamespace(
-        delta_d=np.full((4, 3), [9.0, 0.0, 0.0]),
+        delta_d=np.asarray([[9.0, 0.0, 0.0], [8.0, 0.0, 0.0], [7.0, 0.0, 0.0], [6.0, 0.0, 0.0]]),
         supervised=np.asarray([True, False, True, True]),
         sigma_z=np.ones(3),
     )
@@ -746,6 +746,7 @@ def test_m2_scripts_P5_known_response_uses_three_moving_cells_and_delta_d(monkey
     result = module._single_step_diagnostics(data=data, weights_dir=weights, variant="c53", group="C2", n_samples=3, n_z=2)
     assert all(indices == [0, 2, 3] for indices in seen)
     assert result["single_step"]["coverage_90"] == [0.0, 1.0, 1.0]
+    np.testing.assert_allclose(result["single_step"]["true_displacement_std"], [np.std([9.0, 7.0, 6.0]), 0.0, 0.0])
     np.testing.assert_allclose(result["response_slope"]["mean"], [-0.1, 0.0, 0.0], atol=1e-3)
 
 
