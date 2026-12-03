@@ -124,6 +124,7 @@ def make_migration_batch(
     return_row_frame: bool = False,
     exclusion: ExclusionParams | None = None,
     sisters_by_frame: Mapping[int, np.ndarray] | None = None,
+    noise_lambda: float = 0.0,
 ) -> _MigrationBatch | tuple[*_MigrationBatch, torch.Tensor]:
     """Construct one deterministic migration batch.
 
@@ -139,6 +140,8 @@ def make_migration_batch(
         raise ValueError("return_row_frame requires a graph group")
     if exclusion is not None and not GROUPS[group].graph:
         raise ValueError("exclusion requires a graph group")
+    if noise_lambda != 0.0 and not GROUPS[group].graph:
+        raise ValueError("bond noise requires a graph group")
     batch = np.asarray(batch, dtype=np.int64)
     sigma_z = train.sigma_z if deviation is None else deviation.sigma_z
     if GROUPS[group].graph:
@@ -174,7 +177,13 @@ def make_migration_batch(
             if len(cells) == 0:
                 raise ValueError(f"C group batch contains frame without migration samples: {frame_idx}")
             tau_f = float(rng.uniform(0.0, 1.0))
-            z_f = rng.normal(0.0, 1.0, size=(len(cells), 3)) * sigma_z[None, :]
+            if noise_lambda == 0.0:
+                z_f = rng.normal(0.0, 1.0, size=(len(cells), 3)) * sigma_z[None, :]
+            else:
+                from embryo4d.models.noise_prior import bond_noise
+
+                eps = rng.normal(0.0, 1.0, size=(len(cells), 3))
+                z_f = bond_noise(pos, cells, sigma_z, noise_lambda, eps)
             delta_f = np.stack([
                 (train.migration.delta if deviation is None else deviation.delta_d)[rows_by_frame[int(frame_idx)][int(cell)]]
                 for cell in cells
@@ -388,6 +397,7 @@ class MigrationOperator:
         self.epoch_seconds: list[float] = []
         self.exclusion: ExclusionParams | None = None
         self.sisters_by_frame: Mapping[int, np.ndarray] | None = None
+        self.noise_lambda = 0.0
         self.frame_weight: np.ndarray | None = None
         self.loss_weighting_table: dict | None = None
 
@@ -448,6 +458,8 @@ class MigrationOperator:
         batch_options = {}
         if self.exclusion is not None:
             batch_options.update(exclusion=self.exclusion, sisters_by_frame=self.sisters_by_frame)
+        if self.noise_lambda != 0.0:
+            batch_options["noise_lambda"] = self.noise_lambda
         for epoch in range(int(epochs)):
             epoch_start = time.perf_counter()
             perm = rng.permutation(frame_candidates if GROUPS[self.group].graph else len(train.migration.frame_idx))
@@ -532,12 +544,23 @@ class MigrationOperator:
         z_scale: float = 1.0,
         differentiable: bool = False,
         anchor_cen: np.ndarray | torch.Tensor | None = None,
+        pos_full: np.ndarray | None = None,
     ) -> torch.Tensor:
         if self.net is None:
             raise RuntimeError("fit must be called before sample")
         moving_idx = np.asarray(moving_idx, dtype=np.int64)
         n_cells = int(tf.x_rel.shape[0])
-        z = torch.randn((len(moving_idx), 3), generator=generator, dtype=torch.float64) * torch.as_tensor(self.sigma_z, dtype=torch.float64)
+        if self.noise_lambda != 0.0 and (pos_full is None or pos_full.shape != (n_cells, 3)):
+            raise ValueError(f"pos_full must have shape ({n_cells}, 3) for bond noise")
+        eps = torch.randn((len(moving_idx), 3), generator=generator, dtype=torch.float64)
+        if self.noise_lambda == 0.0:
+            z = eps * torch.as_tensor(self.sigma_z, dtype=torch.float64)
+        else:
+            from embryo4d.models.noise_prior import bond_noise
+
+            z = torch.as_tensor(
+                bond_noise(pos_full, moving_idx, self.sigma_z, self.noise_lambda, eps.numpy()), dtype=torch.float64,
+            )
         y = float(z_scale) * z
         for i in range(EULER_STEPS):
             tau = i / EULER_STEPS
@@ -558,6 +581,7 @@ class MigrationOperator:
         *,
         z_scale: float = 1.0,
         anchor_cen: np.ndarray | None = None,
+        pos_full: np.ndarray | None = None,
     ) -> np.ndarray:
         if self.net is None:
             raise RuntimeError("fit must be called before sample")
@@ -594,6 +618,7 @@ class MigrationOperator:
                 generator,
                 z_scale=z_scale,
                 anchor_cen=sample_anchor,
+                **({"pos_full": pos_full} if self.noise_lambda != 0.0 else {}),
             )
         return y.detach().cpu().numpy()
 

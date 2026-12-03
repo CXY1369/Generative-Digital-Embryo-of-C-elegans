@@ -1162,3 +1162,78 @@ def test_TW03_time_weighted_loss_uses_sorted_frames_and_batch_size(monkeypatch):
     assert any(not np.array_equal(batch, np.sort(batch)) for batch, _ in batches)
     for (batch, local), weight in zip(batches, used, strict=True):
         np.testing.assert_array_equal(weight, expected[np.sort(batch)][local])
+
+
+def test_NB06_batch_and_sampling_use_the_same_bond_noise_without_legacy_draws(monkeypatch):
+    import scipy.linalg
+    from embryo4d.models import noise_prior
+
+    train = _train("C2", n_frames=3)
+    state = train.frames[0]
+    cells = np.arange(len(state.pos))
+    snapshot = []
+    project = noise_prior.bond_noise
+
+    def record_noise(pos, moving, sigma, lam, eps):
+        assert lam > 0.0, "independent noise must bypass bond_noise"
+        snapshot.append((np.asarray(pos).copy(), moving.copy(), np.asarray(eps).copy()))
+        return project(pos, moving, sigma, lam, eps)
+
+    used_cholesky = []
+    for module in (np.linalg, scipy.linalg):
+        original = module.cholesky
+
+        def record_cholesky(*args, original=original, **kwargs):
+            used_cholesky.append(True)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, "cholesky", record_cholesky)
+    monkeypatch.setattr(noise_prior, "bond_noise", record_noise)
+
+    rng_old, rng_zero = [np.random.default_rng(20261202) for _ in range(2)]
+    legacy = make_migration_batch(train, np.array([0]), "C2", 0., rng_old)
+    zero = make_migration_batch(train, np.array([0]), "C2", 0., rng_zero, noise_lambda=0.)
+    for left, right in zip(legacy[1:], zero[1:], strict=True):
+        assert torch.equal(left, right)
+    assert rng_old.bit_generator.state == rng_zero.bit_generator.state
+    assert not used_cholesky and not snapshot
+
+    rng_exp = np.random.default_rng(20261202)
+    rng_exp.uniform(0., 1.)
+    eps_train = rng_exp.normal(0., 1., size=(len(cells), 3))
+    expected_train = project(state.pos, cells, train.sigma_z, 5., eps_train)
+    adjusted = make_migration_batch(
+        train, np.array([0]), "C2", 0., np.random.default_rng(20261202), noise_lambda=5.,
+    )
+    np.testing.assert_array_equal(adjusted[5].numpy(), expected_train.astype(np.float32))
+    np.testing.assert_array_equal(snapshot[0][0], state.pos)
+    np.testing.assert_array_equal(snapshot[0][1], cells)
+    np.testing.assert_array_equal(snapshot[0][2], eps_train)
+
+    class ZeroFlow(torch.nn.Module):
+        def forward(self, tf, extra):
+            return torch.zeros((len(tf.x_rel), 3), dtype=extra.dtype)
+
+    op = MigrationOperator("C2", hidden=8)
+    op.net = ZeroFlow()
+    op.sigma_z = train.sigma_z.copy()
+    tf = collate_frames([encode_frame(state, "C2", train.envelope_axes)])
+    ref_rng = torch.Generator().manual_seed(993)
+    eps_sample = torch.randn((len(cells), 3), generator=ref_rng, dtype=torch.float64)
+    expected_old = eps_sample * torch.as_tensor(train.sigma_z)
+    old_rng = torch.Generator().manual_seed(993)
+    used_cholesky.clear()
+    assert torch.equal(op._sample_torch(tf, cells, old_rng), expected_old)
+    assert torch.equal(old_rng.get_state(), ref_rng.get_state())
+    assert not used_cholesky
+
+    op.noise_lambda = 5.
+    expected_sample = project(state.pos, cells, train.sigma_z, 5., eps_sample.numpy())
+    changed_rng = torch.Generator().manual_seed(993)
+    actual = op._sample_torch(tf, cells, changed_rng, pos_full=state.pos)
+    np.testing.assert_array_equal(actual.numpy(), expected_sample)
+    assert torch.equal(changed_rng.get_state(), ref_rng.get_state())
+    np.testing.assert_array_equal(snapshot[-1][0], state.pos)
+    np.testing.assert_array_equal(snapshot[-1][2], eps_sample.numpy())
+    with pytest.raises(ValueError, match="pos_full"):
+        op._sample_torch(tf, cells, torch.Generator().manual_seed(993))

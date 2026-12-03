@@ -27,6 +27,7 @@ from embryo4d.models.anchor import T0_BIRTH_RULES, CausalAnchor, build_deviation
 from embryo4d.models.features import (
     DT_MIN,
     GROUPS,
+    KNN_K,
     POS_SCALE_UM,
     B2EventCursor,
     DivisionRecord,
@@ -37,7 +38,9 @@ from embryo4d.models.features import (
     t0_attrs_b1,
     t0_attrs_b2,
 )
-from embryo4d.models.migration import TIME_WINDOW_WEIGHTING, MigrationNet, MigrationOperator, time_window_weights
+from embryo4d.models.migration import (
+    TIME_WINDOW_WEIGHTING, MigrationNet, MigrationOperator, _moving_cells_by_frame, time_window_weights,
+)
 from embryo4d.models.repulsion import (
     ALPHA_BOOT_SEED,
     ALPHA_N_BOOT,
@@ -49,6 +52,7 @@ from embryo4d.models.repulsion import (
     repulsion_displacement,
     residual_deviation,
 )
+from embryo4d.models.noise_prior import NOISE_PRIOR_FORM, W_CUT, fit_lambda
 
 if TYPE_CHECKING:
     from embryo4d.models.exclusion import ExclusionParams
@@ -304,6 +308,7 @@ class M2Generator(BaseGenerator):
         self.repulsion_fit_result: RepulsionFit | None = None
         self.anchor: CausalAnchor | None = None
         self.pi_params: ExclusionParams | None = None
+        self.noise_prior_fit: dict | None = None
         self.l2: L2Generator | None = None
         self.division_op: DivisionOperator | None = None
         self.migration_plug: _L2VelocityMigration | None = None
@@ -517,6 +522,14 @@ class M2Generator(BaseGenerator):
             if self.pi_params is None:
                 raise ValueError("pi metadata requires the fitted exclusion parameters")
             metadata["pi"] = self.pi_params.metadata()
+        if self.noise_prior != "none":
+            if self.noise_prior_fit is None:
+                raise ValueError("noise_prior metadata requires a fitted lambda")
+            metadata["noise_prior"] = {
+                "form": NOISE_PRIOR_FORM, "lambda": self.noise_prior_fit["lambda"],
+                "rho_target": self.noise_prior_fit["rho_target"], "lambda_curve": self.noise_prior_fit["curve"],
+                "knn": KNN_K, "w_cut": W_CUT, "graph": "full_frame_filtered",
+            }
         if self.loss_weighting == TIME_WINDOW_WEIGHTING:
             if self.migration_op is None or self.migration_op.loss_weighting_table is None:
                 raise ValueError("time-window metadata requires the fitted frame weights")
@@ -546,13 +559,15 @@ class M2Generator(BaseGenerator):
         fit_start = time.perf_counter()
         self.repulsion_fit_result = None
         train_embryos, envelopes = self._validate_fit(train_tables, registration, mode, frame)
-        stage_b_switches = [switch for switch in self._stage_b_switches() if switch not in {"pi", "loss_weighting"}]
+        stage_b_switches = [switch for switch in self._stage_b_switches()
+                            if switch not in {"pi", "noise_prior", "loss_weighting"}]
         if stage_b_switches:
             raise ValueError(f"model switches require Stage B implementation: {', '.join(stage_b_switches)}")
         self.l2 = None
         self.migration_plug = None
         self.anchor = None
         self.pi_params = None
+        self.noise_prior_fit = None
         if self.division == "l2" or self.migration == "l2_velocity":
             self.l2 = L2Generator()
             self.l2.fit(train_tables, registration, mode, frame)
@@ -633,6 +648,10 @@ class M2Generator(BaseGenerator):
                 deviation_input=self.migration_input == "anchor_deviation",
                 edge_deviation=self.edge_deviation,
             )
+            if self.noise_prior != "none":
+                assert deviation_train is not None
+                self.noise_prior_fit = fit_lambda(training, deviation_train, _moving_cells_by_frame(training))
+                self.migration_op.noise_lambda = self.noise_prior_fit["lambda"]
             if self.pi_params is not None:
                 from embryo4d.models.exclusion import sisters_by_train_frame
 
@@ -888,6 +907,7 @@ class M2Generator(BaseGenerator):
                         rngs.mig_rng,
                         z_scale=z_scale,
                         anchor_cen=anchor_k,
+                        **({"pos_full": frame.pos} if self.noise_prior != "none" else {}),
                     )
                     if self.repulsion_fit_result is not None:
                         rep, _ = repulsion_displacement(

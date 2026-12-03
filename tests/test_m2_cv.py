@@ -629,3 +629,59 @@ def test_ru09_reversion_winner_uses_absolute_p3_tie_and_guardrails(cv_rules):
     assert decision.reversion_winner(results, slopes, cv_rules)["winner"] == "T2"
     results["T2"]["metrics"] = _rule_metrics("T2", p3_10_40=0.082, coverage=0.4)
     assert decision.reversion_winner(results, slopes, cv_rules)["winner"] == "T1"
+
+
+def _diagnostic_state(pos, frame=0, t_min=0.0, embryo="E"):
+    from embryo4d.models.features import CellAttrs, FrameState
+
+    values = np.asarray(pos, dtype=np.float64)
+    n = len(values)
+    attrs = CellAttrs(tuple(f"cell{i}" for i in range(n)), np.ones(n, dtype=int), np.zeros(n), np.zeros(n, dtype=bool))
+    return FrameState(embryo, frame, t_min, attrs, values)
+
+
+def _isotropic_diagnostic_fixture():
+    rng = np.random.default_rng(20261202)
+    states = [_diagnostic_state(rng.normal(size=(50, 3)), frame) for frame in range(400)]
+    displacements = list(rng.normal(size=(400, 50, 3)))
+    return states, displacements, [np.arange(50)] * 400
+
+
+def test_DG01_eta_separates_radial_transverse_and_isotropic_noise():
+    from embryo4d.eval.cv_diagnostics import eta_fingerprint
+
+    state = _diagnostic_state([[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0]])
+    radial = np.array([[1.0, 0, 0], [-1.0, 0, 0]])
+    tangent = np.array([[0.0, 1.0, 0], [0.0, -1.0, 0]])
+    moving = [np.array([0, 1])] * 2
+    rs = eta_fingerprint([state, state], [radial, -radial], moving)
+    ts = eta_fingerprint([state, state], [tangent, -tangent], moving)
+    assert rs["eta_par"] > 0.0 and rs["eta_perp"] == 0.0
+    assert ts["eta_perp"] > 0.0 and ts["eta_par"] == 0.0
+
+    states, dd, moving = _isotropic_diagnostic_fixture()
+    iso = eta_fingerprint(states, dd, moving)
+    assert iso["n_states"] == 400
+    assert iso["n_pairs"] > 1000
+    assert iso["eta_par"] == pytest.approx(1.0, abs=0.05)
+    assert iso["eta_perp"] == pytest.approx(1.0, abs=0.05)
+
+
+def test_DG02_eta_uses_per_axis_variance_and_whitens_only_displacement():
+    from embryo4d.eval.cv_diagnostics import eta_fingerprint
+
+    state = _diagnostic_state([[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0]])
+    dd = [np.array([[1., 2., 3.], [-1., -2., -3.]]), np.array([[-2., 1., 0.], [2., -1., 0.]])]
+    result = eta_fingerprint([state, state], dd, [np.array([0, 1])] * 2)
+    # Var(-2, 4) = 9 and mean(v_f) = (14/3 + 5/3) / 2.
+    assert result["eta_par"] == pytest.approx(27.0 / 19.0)
+    assert result["eta_perp"] == pytest.approx(42.0 / 19.0)
+
+    states, dd, moving = _isotropic_diagnostic_fixture()
+    shifted = eta_fingerprint(states, [part + [10., -10., 0.] for part in dd], moving)
+    assert shifted["eta_par"] == pytest.approx(1.0, abs=0.05)
+    assert shifted["eta_perp"] == pytest.approx(1.0, abs=0.05)
+    white = eta_fingerprint(states, dd, moving, whiten=True)
+    distorted = eta_fingerprint(states, [part * [1., 1., 3.] for part in dd], moving, whiten=True)
+    assert distorted["n_pairs"] == white["n_pairs"]
+    assert distorted["ratio"] == pytest.approx(white["ratio"], abs=0.02)
