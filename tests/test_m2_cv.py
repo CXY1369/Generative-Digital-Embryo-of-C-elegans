@@ -12,6 +12,7 @@ import pytest
 import yaml
 
 from embryo4d.eval import harness_m2 as harness
+from embryo4d.eval import cv_inner as decision
 from embryo4d.eval.constants import DEFAULT_SEEDS, STAGES_MIN, make_sample_seeds, select_eval_frames
 
 
@@ -385,3 +386,246 @@ def test_cv10_aggregation_adds_stage_metrics_and_preserves_inner_rows():
     row, = harness._aggregate_cv_inner([unit], [spec], rs, stages=(10, 20, 30))["rows"]
     assert np.isnan(row["p1_delta_vs_R_by_stage"][30])
     assert row["p1_delta_vs_R_macro"] == 1.0
+
+
+@pytest.fixture(scope="module")
+def cv_rules():
+    path = Path(__file__).resolve().parents[1] / "configs/m2/cv_rules_v107.yaml"
+    with path.open() as handle:
+        return yaml.safe_load(handle)
+
+
+def _rule_metrics(arm, **overrides):
+    defaults = {
+        "g1": 0.0, "overlap": 0.03, "oob": 0.0, "coverage": 0.5,
+        "p3_10_40": 0.1, "p3_50_90": 0.1, "p3_100_200": 0.0, "p3_all": np.nan,
+    }
+    defaults.update(overrides)
+    return [
+        decision.ArmMetrics(arm, fold, embryo, **{
+            metric: value[fold] if isinstance(value, dict) else value
+            for metric, value in defaults.items()
+        })
+        for fold, embryos in decision.CV_HOLDOUT.items()
+        for embryo in embryos
+    ]
+
+
+def _rule_fingerprints(arm, ratio=0.5, perp=0.4):
+    return [decision.NetFingerprint(arm, fold, 0.3, perp, ratio) for fold in decision.CV_HOLDOUT]
+
+
+def _rule_network(**arms):
+    defaults = {"C_t0": (0.03, 0.5), "N0": (0.010, 0.5)}
+    defaults.update(arms)
+    results = {
+        arm: {"metrics": _rule_metrics(arm, overlap=overlap),
+              "fingerprints": _rule_fingerprints(arm, ratio)}
+        for arm, (overlap, ratio) in defaults.items()
+    }
+    results["truth"] = {"fingerprints": _rule_fingerprints("truth", ratio=0.8)}
+    return results
+
+
+def test_ru01_relative_change_masks_paired_missing_and_handles_zero_control():
+    assert decision.rel_change([0.07] * 13, [0.1] * 13) == pytest.approx(-0.30)
+    assert np.isnan(decision.rel_change([0.07] * 13, [0.0] * 13))
+    assert decision.rel_change([0.07, np.nan, 0.9], [0.1, 0.2, np.nan]) == pytest.approx(-0.30)
+
+
+def test_ru02_fold_direction_excludes_zero_and_pairs_by_key():
+    control = _rule_metrics("C_t0", overlap=0.1)
+    arm = _rule_metrics("N1", overlap={1: 0.07, 2: 0.1, 3: 0.08})
+    assert decision.folds_same_sign(arm, control[::-1], "overlap", -1) == 2
+    with pytest.raises(ValueError, match="keys"):
+        decision.folds_same_sign(arm[:-1], control, "overlap", -1)
+
+
+@pytest.mark.parametrize(("metric", "boundary", "outside"), [
+    ("g1", 0.005, np.inf), ("p3_100_200", 0.005, np.inf),
+    ("oob", 0.01, np.inf), ("coverage", 0.47, -np.inf),
+])
+def test_ru03_guardrails_include_boundaries_and_exclude_next_float(cv_rules, metric, boundary, outside):
+    control = _rule_metrics("C_t0")
+    arm = _rule_metrics("N0", **{metric: boundary})
+    assert decision.guardrails(arm, control, cv_rules)["pass"]
+    arm = _rule_metrics("N0", **{metric: np.nextafter(boundary, outside)})
+    verdict = decision.guardrails(arm, control, cv_rules)
+    assert not verdict["pass"]
+    assert {key for key, passed in verdict["checks"].items() if not passed} == {metric}
+
+
+def test_ru03_guardrails_required_fields_and_unique_keys(cv_rules):
+    control = _rule_metrics("C_t0")
+    improved = _rule_metrics("N0", coverage=0.6)
+    assert decision.guardrails(improved, control, cv_rules)["pass"]
+    for coverage in (0.469, np.nan):
+        arm = _rule_metrics("N0", coverage=coverage)
+        assert not decision.guardrails(arm, control, cv_rules)["pass"]
+    for rows, ctrls in ((improved + improved[:1], control), (improved, control + control[:1])):
+        with pytest.raises(ValueError, match="duplicate"):
+            decision.guardrails(rows, ctrls, cv_rules)
+
+
+@pytest.mark.parametrize(("name", "overlap", "ratio", "perp", "expected"), [
+    ("N0", 0.068, 0.3, 0.4, "strong"),
+    ("N1", 0.068, 0.56, 0.4, "strong"),
+    ("N1", 0.070, 0.56, 0.4, "strong"),
+    ("N1", 0.080, 0.56, 0.4, "weak"),
+    ("N1", 0.068, 0.54, 0.4, "none"),
+    ("N1", 0.068, 0.56, 0.46, "none"),
+    ("N1", {1: 0.1105, 2: 0.1105, 3: 0.0}, 0.56, 0.4, "none"),
+])
+def test_ru04_network_qualification(cv_rules, name, overlap, ratio, perp, expected):
+    arm = _rule_metrics(name, overlap=overlap)
+    ctrl = _rule_metrics("C_t0", overlap=0.1)
+    assert decision.network_qualification(
+        arm, ctrl, _rule_fingerprints(name, ratio, perp), _rule_fingerprints("C_t0"),
+        _rule_fingerprints("truth", 0.8), cv_rules, is_pi_only=name == "N0",
+    ) == expected
+
+
+@pytest.mark.parametrize(("arms", "states", "winner", "branch", "requested"), [
+    ({"N0": (0.028, 0.5), "N1": (0.019, 0.6)}, {}, "N1", "replace", []),
+    ({"N1": (0.019, 0.6)}, {}, "N1", "replace", []),
+    ({"N1": (0.0205, 0.6)}, {}, None, "coexist", ["N1+Pi"]),
+    ({"N1": (0.0205, 0.6), "N1+Pi": (0.010, 0.6)}, {"N1+Pi": "done"}, "N1+Pi", "coexist", []),
+    ({"N1": (0.0205, 0.6), "N1+Pi": (0.012, 0.6)}, {"N1+Pi": "done"}, "N0", "coexist", []),
+    ({"N1": (0.0205, 0.6), "N1+Pi": (0.010, 0.53)}, {"N1+Pi": "done"}, "N0", "coexist", []),
+    ({"N1": (0.0205, 0.6)}, {"N1+Pi": "failed"}, "N0", "coexist", []),
+    ({}, {}, "N0", "retain", []),
+    ({"N0": (0.028, 0.5)}, {}, None, "vacant", []),
+    ({"N0": (0.028, 0.5), "N1": (0.023, 0.6)}, {}, None, "vacant", []),
+])
+def test_ru05_network_ordered_branches(cv_rules, arms, states, winner, branch, requested):
+    results = _rule_network(**arms)
+    verdict = decision.choose_network(results, states, cv_rules)
+    assert (verdict["c58"], verdict["branch"], verdict["need_arms"]) == (winner, branch, requested)
+    assert verdict["trace"]
+    if states.get("N1+Pi") == "failed":
+        assert decision.choose_network(results, states, cv_rules)["need_arms"] == []
+
+
+@pytest.mark.parametrize(("arms", "n_star", "branch"), [
+    ({"N1": (0.019, 0.6), "N2": (0.0185, 0.6), "N3": (0.018, 0.6)}, "N1", "replace"),
+    ({"N1": (0.023, 0.5), "N2": (0.019, 0.6), "N3": (0.018, 0.6)}, "N2", "replace"),
+    ({"N1": (0.0215, 0.6), "N2": (0.0205, 0.6), "N3": (0.025, 0.5)}, "N1", "coexist"),
+    ({"N1": (0.0, 0.6), "N2": (0.0, 0.6), "N3": (0.025, 0.5)}, "N1", "replace"),
+    ({"N1": (0.0001, 0.6), "N2": (0.0, 0.6), "N3": (0.025, 0.5)}, "N2", "replace"),
+])
+def test_ru05_network_ties_prefer_simpler_arm_even_if_weak(cv_rules, arms, n_star, branch):
+    verdict = decision.choose_network(_rule_network(**arms), {"N3": "done"}, cv_rules)
+    assert (verdict["n_star"], verdict["branch"]) == (n_star, branch)
+
+
+def test_ru06_n3_requested_once_before_coexistence(cv_rules):
+    results = _rule_network(N1=(0.022, 0.6), N2=(0.023, 0.6))
+    assert decision.choose_network(results, {}, cv_rules)["need_arms"] == ["N3"]
+    assert decision.choose_network(_rule_network(N1=(0.023, 0.6)), {}, cv_rules)["need_arms"] == ["N1+Pi"]
+    for state in ("failed", "disabled"):
+        verdict = decision.choose_network(results, {"N3": state}, cv_rules)
+        assert (verdict["n_star"], verdict["need_arms"]) == ("N1", ["N1+Pi"])
+    states = {}
+    needs = []
+    for _ in range(3):
+        verdict = decision.choose_network(results, states, cv_rules)
+        needs.append(verdict["need_arms"])
+        states.update(dict.fromkeys(verdict["need_arms"], "failed"))
+        if not verdict["need_arms"]:
+            break
+    assert needs == [["N3"], ["N1+Pi"], []]
+    assert verdict["c58"] == "N0"
+
+
+def _rule_screen(arm, early=(1.0, 1.0, 0.10), screen=(1.0, 1.0, 0.10), late=(1.0, 1.0, 0.10)):
+    return {
+        window: [
+            decision.DivisionScreenMetrics(arm, row.fold, row.embryo, *values)
+            for row in _rule_metrics(arm)
+        ]
+        for window, values in (((0, 10), early), ((10, 40), screen), ((100, 200), late))
+    }
+
+
+@pytest.mark.parametrize(("screen", "late", "early", "expected"), [
+    ((0.85, 1.03, 0.10), (1.0, 1.0, 0.10), (1.0, 1.0, 0.10), None),
+    ((0.94, 0.95, 0.10), (1.0, 1.0, 0.10), (1.0, 1.0, 0.10), "D1"),
+    ((0.87, 1.02, 0.10), (1.0, 1.0, 0.10), (1.0, 1.0, 0.10), "D1"),
+    ((0.94, 0.95, 0.10), (1.0, 1.025, 0.10), (1.0, 1.0, 0.10), None),
+    ((0.94, 0.95, 0.10), (1.0, 1.0, 0.10), (1.0, 1.06, 0.10), None),
+    ((0.94, 0.95, 0.10), (1.0, 1.0, 0.10), (1.0, 1.0, 0.12), None),
+])
+def test_ru07_division_screen_checks_both_errors_in_each_window(cv_rules, screen, late, early, expected):
+    rows = {"C_t0": _rule_screen("C_t0"), "D1": _rule_screen("D1", early, screen, late)}
+    assert decision.division_screen_winner(rows, cv_rules)["winner"] == expected
+
+
+def test_ru07_division_screen_uses_absolute_improvement_score_tie(cv_rules):
+    rows = {
+        "C_t0": _rule_screen("C_t0"), "D1": _rule_screen("D1", screen=(0.945, 0.945, 0.1)),
+        "D2": _rule_screen("D2", screen=(0.93, 0.93, 0.1)),
+    }
+    assert decision.division_screen_winner(rows, cv_rules)["winner"] == "D1"
+    rows["D2"] = _rule_screen("D2", screen=(0.92, 0.92, 0.1))
+    assert decision.division_screen_winner(rows, cv_rules)["winner"] == "D2"
+
+
+def _rule_iv(beta, weak=False):
+    return {"beta": beta, "strength": 0.2 if weak else 0.5, "n": 300, "weak": weak}
+
+
+@pytest.mark.parametrize(("truth", "model", "weak", "p3_l0", "expected"), [
+    ((-0.10, -0.10, -0.10), (+0.08, -0.09, -0.09), (), 0.09, False),
+    ((+0.10, +0.10, +0.10), (+0.18, +0.18, +0.18), (), 0.09, False),
+    ((-0.10, -0.10, -0.10), (+0.08, +0.08, -0.09), (2,), 0.09, False),
+    ((-0.10, -0.10, -0.10), (+0.08, +0.08, -0.09), (), 0.10, False),
+    ((-0.10, -0.10, -0.10), (+0.08, +0.08, -0.09), (), 0.09, True),
+])
+def test_ru08_reversion_trigger_needs_signed_gap_two_strong_folds_and_worse_p3(
+    cv_rules, truth, model, weak, p3_l0, expected,
+):
+    table = {(0, 20): {
+        fold: {"beta_true": _rule_iv(t, fold in weak), "beta_model": _rule_iv(m, fold in weak)}
+        for fold, (t, m) in enumerate(zip(truth, model), 1)
+    }}
+    verdict = decision.reversion_trigger(
+        table, _rule_metrics("C_t0"), _rule_metrics("L0", p3_10_40=p3_l0), cv_rules,
+    )
+    assert verdict["trigger"] is expected
+    assert verdict["window"] == ((0, 20) if expected else None)
+
+
+def test_ru09_entry_checks_direct_parent_and_reversion_beta(cv_rules):
+    child = _rule_metrics("N0+D1", p3_10_40=0.09)
+    parent = _rule_metrics("N0", p3_10_40=0.091)
+    control = _rule_metrics("C_t0", p3_10_40=0.10)
+    assert decision.division_closed_loop_pass(child, control, cv_rules)
+    assert not decision.entry_validation_pass(child, parent, "division", cv_rules)["pass"]
+    child = _rule_metrics("N0+T1", p3_10_40=0.08)
+    beta = {
+        "window": (0, 20), "beta_true": dict.fromkeys(range(1, 4), -0.1),
+        "beta_parent": dict.fromkeys(range(1, 4), 0.0),
+        "beta_child": dict.fromkeys(range(1, 4), -0.04),
+    }
+    verdict = decision.entry_validation_pass(child, parent, "reversion", cv_rules, beta=beta)
+    assert not verdict["pass"]
+    beta["beta_child"] = dict.fromkeys(range(1, 4), -0.06)
+    assert decision.entry_validation_pass(child, parent, "reversion", cv_rules, beta=beta)["pass"]
+    with pytest.raises(ValueError, match="beta"):
+        decision.entry_validation_pass(child, parent, "reversion", cv_rules)
+
+
+def test_ru09_reversion_winner_uses_absolute_p3_tie_and_guardrails(cv_rules):
+    results = {
+        "C_t0": {"metrics": _rule_metrics("C_t0")},
+        "T1": {"metrics": _rule_metrics("T1", p3_10_40=0.080)},
+        "T2": {"metrics": _rule_metrics("T2", p3_10_40=0.082)},
+    }
+    slopes = {
+        "window": (0, 20), "beta_true": dict.fromkeys(range(1, 4), -0.1),
+        "beta_parent": dict.fromkeys(range(1, 4), 0.0),
+        "beta_child": {arm: dict.fromkeys(range(1, 4), -0.06) for arm in ("T1", "T2")},
+    }
+    assert decision.reversion_winner(results, slopes, cv_rules)["winner"] == "T2"
+    results["T2"]["metrics"] = _rule_metrics("T2", p3_10_40=0.082, coverage=0.4)
+    assert decision.reversion_winner(results, slopes, cv_rules)["winner"] == "T1"
