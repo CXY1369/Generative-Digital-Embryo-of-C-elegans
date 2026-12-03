@@ -12,7 +12,7 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
 from embryo4d.baselines.base import TrainTables
-from embryo4d.models.anchor import DeviationSet
+from embryo4d.models.anchor import CVDataStop, DeviationSet
 from embryo4d.models.features import (
     GROUPS,
     POS_SCALE_UM,
@@ -376,7 +376,7 @@ def time_window_weights(train: TrainingSet, deviation: DeviationSet | None = Non
     if np.any(counts == 0):
         labels = ("[0, 20)", "[20, 40)", "[40, 100)", "[100, inf)")
         empty = [label for label, count in zip(labels, counts, strict=True) if count == 0]
-        raise ValueError(f"time windows without supervised migration frames: {', '.join(empty)}")
+        raise CVDataStop(f"time windows without supervised migration frames: {', '.join(empty)}")
     window_weight = (len(frame_ids) / len(starts)) / counts
     weights = np.zeros(len(train.frames), dtype=np.float32)
     weights[frame_ids] = window_weight[bins]
@@ -397,7 +397,7 @@ def _migration_loss(
         return sq.mean()
     if weighting in {"frame", TIME_WINDOW_WEIGHTING}:
         if row_frame is None or len(row_frame) == 0:
-            raise ValueError("frame-weighted migration batch has no supervised rows")
+            raise CVDataStop("frame-weighted migration batch has no supervised rows")
         per_row = sq.mean(dim=1)
         frames = torch.unique(row_frame)
         per_frame = torch.stack([per_row[row_frame == frame].mean() for frame in frames])
@@ -456,7 +456,7 @@ class MigrationOperator:
         if train.mode != GROUPS[self.group].mode:
             raise ValueError(f"group {self.group} requires mode {GROUPS[self.group].mode}, got {train.mode}")
         if len(train.migration.delta) == 0:
-            raise ValueError("migration training set is empty")
+            raise CVDataStop("migration training set is empty")
         if self.deviation_input and deviation is None:
             raise ValueError("deviation input requires a DeviationSet")
         if not self.deviation_input and deviation is not None:

@@ -546,6 +546,7 @@ class M2Generator(BaseGenerator):
             metadata["noise_prior"] = {
                 "form": NOISE_PRIOR_FORM, "lambda": self.noise_prior_fit["lambda"],
                 "rho_target": self.noise_prior_fit["rho_target"], "lambda_curve": self.noise_prior_fit["curve"],
+                "n_zero_variance_frames": self.noise_prior_fit["n_zero_variance_frames"],
                 "knn": KNN_K, "w_cut": W_CUT, "graph": "full_frame_filtered",
             }
         if self.edge_geometry != "static":
@@ -649,9 +650,11 @@ class M2Generator(BaseGenerator):
                 self.fit_stage_seconds["repulsion"] = time.perf_counter() - stage_start
                 self.repulsion_fit_result = result
                 if self.reversion != "none":
+                    from embryo4d.eval.cv_inner import load_cv_rules
+
                     stage_start = time.perf_counter()
                     deviation_train = residual_deviation(training, deviation_train, result.params(), recompute_sigma=False)
-                    self.kappa_fit_result = fit_kappa(training, loo)
+                    self.kappa_fit_result = fit_kappa(training, loo, reversion_rules=load_cv_rules()["reversion"])
                     deviation_train = reversion_residual(
                         training, deviation_train, self.kappa_fit_result["kappa_table"], loo, result.params(),
                     )

@@ -17,7 +17,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 
 from embryo4d.baselines.base import TrainTables
 from embryo4d.eval.anonymize import FIXED_IDENTITY_DIVISIONS
-from embryo4d.models.anchor import AnchorSource, centered_anchor
+from embryo4d.models.anchor import AnchorSource, CVDataStop, centered_anchor
 from embryo4d.models.features import (
     GROUPS,
     POS_SCALE_UM,
@@ -369,7 +369,7 @@ class DivisionOperator:
             valid_idx = np.flatnonzero(anchor_set.supervised)
             n_samples = len(valid_idx)
             if n_samples == 0:
-                raise ValueError("no supervised division samples")
+                raise CVDataStop("no supervised division samples")
         torch.use_deterministic_algorithms(True)
         torch.manual_seed(seed)
         rng = np.random.default_rng(seed)

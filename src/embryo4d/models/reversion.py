@@ -60,7 +60,9 @@ def deviation_triples(
     return rows
 
 
-def iv_beta(rows: Sequence[dict], dd_next: np.ndarray | None = None) -> dict:
+def iv_beta(
+    rows: Sequence[dict], dd_next: np.ndarray | None = None, *, min_strength: float, min_samples: int,
+) -> dict:
     """Estimate the no-intercept slope using the previous deviation as the instrument."""
     prev = np.asarray([row["d_prev"] for row in rows], dtype=np.float64).reshape(-1, 3)
     curr = np.asarray([row["d_curr"] for row in rows], dtype=np.float64).reshape(-1, 3)
@@ -79,10 +81,10 @@ def iv_beta(rows: Sequence[dict], dd_next: np.ndarray | None = None) -> dict:
     n = len(rows)
     valid = np.isfinite(beta) and np.isfinite(strength)
     return {"beta": beta if valid else float("nan"), "strength": strength,
-            "n": n, "weak": bool(not valid or strength < 0.3 or n < 200)}
+            "n": n, "weak": bool(not valid or strength < min_strength or n < min_samples)}
 
 
-def fit_kappa(training: TrainingSet, loo_sources: Mapping[str, AnchorSource]) -> dict:
+def fit_kappa(training: TrainingSet, loo_sources: Mapping[str, AnchorSource], *, reversion_rules: Mapping) -> dict:
     """Fit nonnegative piecewise-linear drift strengths using leave-one-out anchor deviations."""
     frames: dict[str, list[FrameState]] = {}
     for state in training.frames:
@@ -94,7 +96,8 @@ def fit_kappa(training: TrainingSet, loo_sources: Mapping[str, AnchorSource]) ->
     for node, window in zip(KAPPA_NODES, WINDOWS, strict=True):
         lo, hi = window
         label = f"{lo:g}-{hi:g}"
-        estimate = iv_beta(groups[window])
+        estimate = iv_beta(groups[window], min_strength=reversion_rules["min_strength"],
+                           min_samples=reversion_rules["min_samples"])
         beta = estimate["beta"]
         estimates[label] = estimate
         kappa_table[node] = max(0.0, -beta) if np.isfinite(beta) else 0.0

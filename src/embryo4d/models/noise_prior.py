@@ -23,18 +23,10 @@ class NoisePriorStop(RuntimeError):
     """The bond prior could not be calibrated or factored."""
 
 
-def bond_graph(
-    pos_full: np.ndarray, moving_idx: np.ndarray, supervised: np.ndarray | None = None,
-) -> _BondGraph:
-    """Return edges, normalized lengths, and unit directions in moving-cell order.
-
-    If supplied, the boolean supervision mask selects the moving rows that
-    participate in calibration. Indices are local to the selected rows.
-    """
+def bond_graph(pos_full: np.ndarray, moving_idx: np.ndarray) -> _BondGraph:
+    """Return edges, normalized lengths, and unit directions in moving-cell order."""
     pos = np.asarray(pos_full, dtype=np.float64)
     moving = np.asarray(moving_idx, dtype=np.int64)
-    if supervised is not None:
-        moving = moving[supervised]
     if len(moving) <= 1:
         return np.empty((0, 2), dtype=np.int64), np.empty(0), np.empty((0, 3))
 
@@ -142,43 +134,50 @@ def fit_lambda(
     if not np.all(np.isfinite(sigma_z)):
         raise NoisePriorStop("non-finite bond-noise scale")
     rows_by_frame = _migration_rows_by_frame(training)
-    states, residuals, movers, graphs, band_masks, contact_graphs = [], [], [], [], [], []
-    zero_variance = False
+    states, residuals, supervised_movers, contact_graphs = [], [], [], []
+    movers, graphs, band_masks = [], [], []
+    n_zero_variance_frames = 0
     for frame_idx, moving in moving_by_frame.items():
         state = training.frames[frame_idx]
         if not t_window[0] <= state.t_min <= t_window[1]:
             continue
-        rows = [rows_by_frame[frame_idx][int(cell)] for cell in moving]
+        rows = np.array([rows_by_frame[frame_idx][int(cell)] for cell in moving], dtype=np.int64)
         supervised = deviation.supervised[rows]
-        active = moving[supervised]
-        if len(active) <= 1:
+        supervised_idx = np.flatnonzero(supervised)
+        if len(supervised_idx) <= 1:
             continue
-        residual = deviation.delta_d[np.asarray(rows)[supervised]]
+        residual = deviation.delta_d[rows[supervised_idx]]
         if not np.all(np.isfinite(state.pos)) or not np.all(np.isfinite(residual)):
             raise NoisePriorStop("non-finite position or residual in bond-noise calibration")
-        graph = bond_graph(state.pos, moving, supervised=supervised)
+        graph = bond_graph(state.pos, moving)
         pairs, s, u = graph
-        contact = (s >= CONTACT_BAND[0]) & (s < CONTACT_BAND[1])
+        supervised_pairs = supervised[pairs].all(axis=1)
+        contact = supervised_pairs & (s >= CONTACT_BAND[0]) & (s < CONTACT_BAND[1])
         if not np.any(contact):
             continue
         variance = float(residual.var(axis=0).mean())
         if not np.isfinite(variance):
             raise NoisePriorStop("non-finite residual variance in bond-noise calibration")
         if variance == 0.0:
-            zero_variance = True
+            n_zero_variance_frames += 1
             continue
         states.append(state)
         residuals.append(residual)
-        movers.append(active)
+        supervised_movers.append(moving[supervised_idx])
+        # The target residuals use compact indices so their variance is over supervised movers.
+        residual_pairs = np.searchsorted(supervised_idx, pairs[contact])
+        contact_graphs.append((residual_pairs, s[contact], u[contact]))
+        movers.append(moving)
         graphs.append(graph)
         band_masks.append(contact)
-        contact_graphs.append((pairs[contact], s[contact], u[contact]))
     if not states:
-        if zero_variance:
-            raise NoisePriorStop("zero residual variance in bond-noise calibration")
+        if n_zero_variance_frames:
+            raise NoisePriorStop(
+                f"zero residual variance in bond-noise calibration (skipped {n_zero_variance_frames})"
+            )
         raise NoisePriorStop("no effective contact pairs in bond-noise calibration")
 
-    target = eta_fingerprint(states, residuals, movers, whiten=False, graphs=contact_graphs)
+    target = eta_fingerprint(states, residuals, supervised_movers, whiten=False, graphs=contact_graphs)
     rho = float(target["ratio"])
     if not np.all(np.isfinite([target["eta_par"], target["eta_perp"], rho])):
         raise NoisePriorStop("non-finite residual fingerprint in bond-noise calibration")
@@ -202,4 +201,7 @@ def fit_lambda(
             raise NoisePriorStop(f"non-finite analytic ratio at lambda={lam}")
 
     best = min(curve, key=lambda lam: (abs(curve[lam] - rho), lam))
-    return {"lambda": best, "rho_target": rho, "curve": curve, "n_frames": len(states), "n_pairs": n_pairs}
+    return {
+        "lambda": best, "rho_target": rho, "curve": curve, "n_frames": len(states), "n_pairs": n_pairs,
+        "n_zero_variance_frames": n_zero_variance_frames,
+    }

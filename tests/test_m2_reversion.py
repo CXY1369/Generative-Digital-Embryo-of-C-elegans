@@ -32,8 +32,11 @@ def _training(frames, migration=None):
 
 
 def test_rv01_lagged_iv_corrects_the_measurement_error_bias() -> None:
+    from embryo4d.eval.cv_inner import load_cv_rules
     from embryo4d.models.reversion import iv_beta
 
+    rules = load_cv_rules()["reversion"]
+    limits = {key: rules[key] for key in ("min_strength", "min_samples")}
     rng = np.random.default_rng(20261202)
     state = np.empty((2000, 3, 3))
     state[:, 0] = rng.normal(size=(2000, 3))
@@ -42,14 +45,14 @@ def test_rv01_lagged_iv_corrects_the_measurement_error_bias() -> None:
         state[:, k] = 0.8 * state[:, k - 1] + innovations[:, k - 1]
     observed = state + rng.normal(scale=0.5, size=state.shape)
     rows = [{"d_prev": prev, "d_curr": curr, "d_next": next_} for prev, curr, next_ in observed]
-    result = iv_beta(rows)
+    result = iv_beta(rows, **limits)
     assert -0.23 <= result["beta"] <= -0.17
     assert result["strength"] > 0.3
     assert result["n"] == 2000 and not result["weak"]
     ols = np.sum((observed[:, 2] - observed[:, 1]) * observed[:, 1]) / np.sum(observed[:, 1] ** 2)
     assert ols < -0.3
-    assert iv_beta(rows, dd_next=0.5 * observed[:, 1])["beta"] == pytest.approx(0.5)
-    weak = iv_beta([{"d_prev": np.zeros(3), "d_curr": np.ones(3), "d_next": np.ones(3)}])
+    assert iv_beta(rows, dd_next=0.5 * observed[:, 1], **limits)["beta"] == pytest.approx(0.5)
+    weak = iv_beta([{"d_prev": np.zeros(3), "d_curr": np.ones(3), "d_next": np.ones(3)}], **limits)
     assert np.isnan(weak["beta"]) and weak["weak"]
 
 
@@ -103,8 +106,10 @@ def test_rv02_triples_align_keys_membership_layers_and_windows() -> None:
 
 
 def test_rv03_kappa_fit_interpolates_at_window_midpoints_and_clips() -> None:
+    from embryo4d.eval.cv_inner import load_cv_rules
     from embryo4d.models.reversion import fit_kappa, reversion_displacement
 
+    rules = load_cv_rules()["reversion"]
     keys = ("ABa", "ABp")
     frames = []
     anchors = {}
@@ -114,12 +119,12 @@ def test_rv03_kappa_fit_interpolates_at_window_midpoints_and_clips() -> None:
             frame = 5 * j + dt
             frames.append(_state(frame, time + dt - 1, keys, scale * pos))
             anchors[frame] = np.zeros((2, 3))
-    result = fit_kappa(_training(frames), {"syn": SyntheticAnchor(anchors, keys)})
+    result = fit_kappa(_training(frames), {"syn": SyntheticAnchor(anchors, keys)}, reversion_rules=rules)
     expected = {10.: 0.2, 30.: 0.05, 70.: 0., 140.: 0.01}
     assert result["kappa_table"] == pytest.approx(expected)
     assert result["weak_windows"] == ["0-20", "20-40", "40-100", "100-180"]
     assert [result["beta"][label]["n"] for label in result["weak_windows"]] == [2, 2, 2, 2]
-    empty = fit_kappa(_training(frames[:3]), {"syn": SyntheticAnchor(anchors, keys)})
+    empty = fit_kappa(_training(frames[:3]), {"syn": SyntheticAnchor(anchors, keys)}, reversion_rules=rules)
     assert empty["beta"]["20-40"]["n"] == 0 and np.isnan(empty["beta"]["20-40"]["beta"])
     assert empty["kappa_table"][30.] == 0.0
     for t, kappa in ((5., 0.2), (20., 0.125), (170., 0.01)):
@@ -127,6 +132,17 @@ def test_rv03_kappa_fit_interpolates_at_window_midpoints_and_clips() -> None:
         np.testing.assert_allclose(got, [[0., 0., 0.], -kappa * pos[1]], rtol=0, atol=1e-12)
     got = reversion_displacement(pos, np.zeros((2, 3)), 20., np.array([0, 1]), result["kappa_table"], 0.5)
     np.testing.assert_allclose(got, -0.25 * pos / np.sqrt(14), rtol=0, atol=1e-12)
+
+
+def test_r4_iv_weak_flag_uses_supplied_strength_and_sample_limits():
+    from embryo4d.models.reversion import iv_beta
+
+    rows = [{"d_prev": [1., 0., 0.], "d_curr": [4., 3., 0.], "d_next": [3., 3., 0.]}] * 2
+    assert iv_beta(rows, min_strength=0.79, min_samples=2) == {
+        "beta": -0.25, "strength": pytest.approx(0.8), "n": 2, "weak": False,
+    }
+    assert iv_beta(rows, min_strength=0.81, min_samples=2)["weak"]
+    assert iv_beta(rows, min_strength=0.79, min_samples=3)["weak"]
 
 
 @pytest.mark.parametrize("previous_det", [False, True])

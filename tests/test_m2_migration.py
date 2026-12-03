@@ -1362,8 +1362,7 @@ def test_DE06_dynamic_sampling_uses_float32_edges_and_float64_flow(monkeypatch):
     losses = op.fit(train, 0., epochs=1, seed=30, deviation=deviation)
     assert len(losses) == 1 and np.isfinite(losses[0])
     frame = train.frames[0]
-    first = collate_frames([encode_frame(frame, "C2", train.envelope_axes)])
-    second = collate_frames([encode_frame(frame, "C2", train.envelope_axes, pos=frame.pos + [10., -20., 30.])])
+    tf = collate_frames([encode_frame(frame, "C2", train.envelope_axes)])
     offsets = np.zeros_like(frame.pos)
     offsets[moving] = np.tile([0.1, 0.2, -0.3], (len(moving), 1))
     original = op.net.forward
@@ -1376,9 +1375,19 @@ def test_DE06_dynamic_sampling_uses_float32_edges_and_float64_flow(monkeypatch):
 
     monkeypatch.setattr(op.net, "forward", record)
     opt = {"anchor_cen": deviation.anchor_cen[0], "base_disp": offsets}
-    a = op._sample_torch(first, moving, torch.Generator().manual_seed(1), **opt)
-    b = op._sample_torch(second, moving, torch.Generator().manual_seed(1), **opt)
-    assert a.dtype == b.dtype == torch.float64
+    samples = op._sample_torch(tf, moving, torch.Generator().manual_seed(1), **opt)
+    assert samples.dtype == torch.float64
     assert all(pos.dtype == torch.float32 for pos in edge_inputs)
     assert not torch.equal(edge_inputs[0], edge_inputs[-1])
-    torch.testing.assert_close(a, b, rtol=0.0, atol=1e-6)
+
+    edge_pos = edge_inputs[0]
+    translated = edge_pos + torch.tensor([10., -20., 30.])
+    deformed = edge_pos.clone()
+    deformed[0] += torch.tensor([12., -14., 18.])
+    extra = torch.zeros((len(tf.x_rel), op.net.extra_dim), dtype=torch.float32)
+    with torch.no_grad():
+        reference = op.net(tf, extra, edge_pos=edge_pos)
+        shifted = op.net(tf, extra, edge_pos=translated)
+        changed = op.net(tf, extra, edge_pos=deformed)
+    torch.testing.assert_close(reference, shifted, rtol=0.0, atol=1e-6)
+    assert not torch.allclose(reference, changed, rtol=0.0, atol=1e-6)

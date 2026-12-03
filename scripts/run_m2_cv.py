@@ -31,20 +31,19 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
-import yaml
 
 import embryo4d.eval.harness_m2 as harness
 from embryo4d.baselines.base import prepare_train_tables
 from embryo4d.eval.constants import make_sample_seeds
 from embryo4d.eval.cv_inner import (
-    CV_HOLDOUT, CV_I0, CV_SEED, REQUIRED, STREAM, ArmMetrics, DivisionScreenMetrics,
+    CV_HOLDOUT, CV_I0, CV_RULES_PATH, CV_SEED, REQUIRED, STREAM, ArmMetrics, DivisionScreenMetrics,
     NetFingerprint, choose_network, cv_seed, cv_unit, cv_units, division_closed_loop_pass,
-    division_screen_winner, entry_validation_pass, reversion_trigger, reversion_winner,
+    division_screen_winner, entry_validation_pass, load_cv_rules, reversion_trigger, reversion_winner,
     validate_cv_report, validate_cv_units,
 )
 from embryo4d.eval.harness_m2 import GeneratorSpec, evaluate, load_harness_data, m1_baseline_specs
 from embryo4d.manifest import get_git_info, sha256_file
-from embryo4d.models.anchor import loo_causal_anchors
+from embryo4d.models.anchor import CVDataStop, loo_causal_anchors
 from embryo4d.models.features import build_training_set
 from embryo4d.models.generator import M2Generator
 from embryo4d.models.noise_prior import NoisePriorStop
@@ -58,7 +57,7 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNS = ROOT / "runs/run_m2_cv"
-RULES = ROOT / "configs/m2/cv_rules_v107.yaml"
+RULES = CV_RULES_PATH
 DIVISION_REFERENCE = ROOT / "runs/run_m2_probe_v2/weights_20261127_230000/div_C2_c50.json"
 MIGRATION_EPOCHS = 20
 WORKER_COUNT = 4
@@ -87,11 +86,7 @@ assert all(not {"c", "base_c"}.intersection(recipe) for recipe in ARMS.values())
 INITIAL_MIGRATION = ("C_t0", "N0", "N1", "N2")
 INITIAL_DIVISION = ("C_t0", "D1", "D2")
 FOLD_TEST_ARMS = (*INITIAL_MIGRATION, "D1", "D2", "T1")
-SCIENCE_ERRORS = (RepulsionStop, NoisePriorStop, FloatingPointError)
-
-
-class CVDataStop(ValueError):
-    """A registered scientific stop caused by missing supervision."""
+SCIENCE_ERRORS = (RepulsionStop, NoisePriorStop, FloatingPointError, CVDataStop)
 
 
 class CVStop(RuntimeError):
@@ -110,13 +105,8 @@ class ArmScienceStop(RuntimeError):
 
 
 def _scientific(exc: Exception) -> bool:
-    return isinstance(exc, (*SCIENCE_ERRORS, CVDataStop)) or (
+    return isinstance(exc, SCIENCE_ERRORS) or (
         isinstance(exc, np.linalg.LinAlgError) and "positive definite" in str(exc).lower()
-    ) or (
-        isinstance(exc, ValueError) and str(exc).startswith((
-            "time windows without supervised migration frames", "no supervised division samples",
-            "frame-weighted migration batch has no supervised rows", "migration training set is empty",
-        ))
     )
 
 
@@ -296,7 +286,7 @@ def _prepare_fold(config, s, output_dir, weights_dir, commit, epochs_mig, epochs
     start = time.perf_counter()
     kappa_file = output_dir / f"kappa_s{s}.json"
     if kappa_payload is None:
-        kappa_payload = fit_kappa(training, loo)
+        kappa_payload = fit_kappa(training, loo, reversion_rules=load_cv_rules(RULES)["reversion"])
     _write(kappa_file, kappa_payload)
     kappa_seconds = time.perf_counter() - start
     if not previous:
@@ -624,7 +614,7 @@ def _evaluate_fold(fold, recipes, weights):
             "audit": audit, "failed": failed}
 
 
-def _diagnose_fold(fold, recipes, weights, kinds, embryo_limit=None, division_limit=None):
+def _diagnose_fold(fold, recipes, weights, kinds, rules, embryo_limit=None, division_limit=None):
     from embryo4d.eval.cv_diagnostics import fold_diagnostics
 
     data = _worker_data(fold.config)
@@ -645,7 +635,7 @@ def _diagnose_fold(fold, recipes, weights, kinds, embryo_limit=None, division_li
         try:
             diagnostic = fold_diagnostics(
                 data, fold.unit, gens, diagnostics_seed=cv_seed(fold.unit["cv_fold"], "diagnostics"),
-                kinds=kinds, embryo_limit=embryo_limit,
+                kinds=kinds, rules=rules, embryo_limit=embryo_limit,
                 **({"division_limit": division_limit} if division_limit is not None else {}),
             )
             break
@@ -869,7 +859,7 @@ class _CVRun:
         eligible = {arm: self.recipes[arm] for arm in arms if self.arm_states[arm] != "failed"}
         with self.journal.phase(stage) as phase:
             tasks = {
-                s: (fold, eligible, {arm: self._arm_weights(fold, arm) for arm in eligible}, kinds)
+                s: (fold, eligible, {arm: self._arm_weights(fold, arm) for arm in eligible}, kinds, self.rules)
                 for s, fold in self.folds.items()
             }
             phase["tasks"] = []
@@ -929,7 +919,7 @@ class _CVRun:
             if not passed:
                 division = None
 
-        trigger_input = _beta_table(control_iv)
+        trigger_input = _beta_table(control_iv, self.rules)
         control, l0 = self.result("C_t0"), self.result("L0")
         trigger = self.decide("reversion_trigger", {"beta_table": trigger_input, "C_t0": control, "L0": l0},
                               reversion_trigger(trigger_input, control["metrics"], l0["metrics"], self.rules))
@@ -1031,9 +1021,9 @@ def _iv_row(data, fold, arm, window):
     return {"beta_true": item["beta_true"], "beta_model": item["beta_by_arm"][arm]}
 
 
-def _beta_table(data):
+def _beta_table(data, rules):
     return {window: {s: _iv_row(data, s, "C_t0", window) for s in data}
-            for window in ((0, 20), (20, 40))}
+            for window in map(tuple, rules["reversion"]["trigger_windows"])}
 
 
 def _beta_gap(window, parent, parent_diagnostics, child_diagnostics):
@@ -1054,7 +1044,7 @@ def _execute_cv(args, journal):
     tracked = subprocess.check_output(["git", "show", f"HEAD:{RULES.relative_to(ROOT)}"], cwd=ROOT)
     if rules_sha != hashlib.sha256(tracked).hexdigest():
         raise CVStop("rules_not_frozen", "the CV rules differ from the file at HEAD")
-    rules = yaml.safe_load(RULES.read_text(encoding="utf-8"))
+    rules = load_cv_rules(RULES)
     data = _cv_data(args.config)
     journal.record["inputs"] = _file_roles(data) + [_file(RULES), _file(args.division_reference)]
     epochs_div = _registered_division_epochs(args.division_reference)
@@ -1111,18 +1101,31 @@ def _timed_component(fold, arm, kind):
 def _timing_cv_evaluations(fold, weights):
     original = harness._build_context
     hot_context = None
+    sample = _EvaluatedGenerator.sample
+    sample_seconds = 0.0
 
     def context(data, units, frame, specs, split_kind):
         nonlocal hot_context
         if hot_context is None:
             hot_context = original(data, units, frame, specs, split_kind)
-        return hot_context
+        return {**hot_context, "specs": specs}
 
-    with patch.object(harness, "_build_context", context):
+    def timed_sample(gen, *args, **kwargs):
+        nonlocal sample_seconds
+        started = time.perf_counter()
+        result = sample(gen, *args, **kwargs)
+        sample_seconds += time.perf_counter() - started
+        return result
+
+    with (patch.object(harness, "_build_context", context),
+          patch.object(_EvaluatedGenerator, "sample", timed_sample)):
         results = []
-        for temperature in ("cold", "hot"):
-            result, measured = _profile(_evaluate_fold, fold, {"C_t0": C_T0}, {"C_t0": weights})
-            results.append({"cache": temperature, **measured, "audit": result["audit"]})
+        for temperature in ("cold", "hot", "hot_references"):
+            sample_seconds = 0.0
+            recipes = {} if temperature == "hot_references" else {"C_t0": C_T0}
+            result, measured = _profile(_evaluate_fold, fold, recipes, {"C_t0": weights})
+            results.append({"cache": temperature, **measured, "m2_sample_seconds": sample_seconds,
+                            "audit": result["audit"]})
     return results
 
 
@@ -1179,12 +1182,38 @@ def _timing_sample(fold, arm, weights):
             "lambda": gen.migration_op.noise_lambda, "frame_timing": parts}
 
 
-def _timed_diagnostics(fold, weights, kind):
-    return _diagnose_fold(
-        fold, {"C_t0": C_T0}, {"C_t0": weights}, (kind,),
-        embryo_limit=1 if kind == "multistep" else None,
-        division_limit=1 if kind == "division" else None,
-    )
+def _timed_diagnostics(fold, arm, weights, kinds, rules):
+    from embryo4d.eval import cv_diagnostics
+
+    parts = dict.fromkeys(("fit_seconds", "diagnostic_seconds"), 0.0)
+
+    def timed(part, fn):
+        def measure(*args, **kwargs):
+            start = time.perf_counter()
+            result = fn(*args, **kwargs)
+            parts[part] += time.perf_counter() - start
+            return result
+        return measure
+
+    metric = {("fingerprints",): "_fingerprints", ("iv", "curvature"): "_iv_and_curvature",
+              ("division",): "division_screen", ("multistep",): "multistep"}[kinds]
+    with (patch.object(_EvaluatedGenerator, "fit", timed("fit_seconds", _EvaluatedGenerator.fit)),
+          patch.object(cv_diagnostics, metric, timed("diagnostic_seconds", getattr(cv_diagnostics, metric)))):
+        result = _diagnose_fold(
+            fold, {arm: ARMS[arm]}, {arm: weights}, kinds, rules,
+            embryo_limit=1 if "multistep" in kinds else None,
+            division_limit=1 if "division" in kinds else None,
+        )
+    if result["failed"]:
+        raise CVStop("timing_scientific_stop", f"{arm} diagnostics: {result['failed'][arm]}")
+    return {**result, **parts}
+
+
+def _network_costs(measured):
+    """Project combinations by adding each enabled feature's measured overhead."""
+    control = measured["C_t0"]
+    bond, dynamic, pi = (max(0.0, measured[arm] - control) for arm in ("N1", "N2", "N0"))
+    return {**measured, "N3": control + bond + dynamic, "N3+Pi": control + bond + dynamic + pi}
 
 
 def _extrapolation(measurement, folds, heldout, throughput):
@@ -1199,39 +1228,83 @@ def _extrapolation(measurement, folds, heldout, throughput):
     train_div = division["wall_seconds"] + (
         folds[1].epochs_div - len(division["result"]["epoch_seconds"])
     ) * float(np.mean(division["result"]["epoch_seconds"]))
-    eval_runs = measurement["evaluation"]["result"]
-    cold, hot = (next(item["wall_seconds"] for item in eval_runs if item["cache"] == level)
-                 for level in ("cold", "hot"))
-    sample_rollouts = measurement["sample_rollouts"]["result"]
-    rates = {item["arm"]: item["sample_wall_seconds"] / item["samples"] for item in sample_rollouts}
-    typical_b2 = hot + max(0.0, cold - hot)
     n_folds = len(CV_HOLDOUT)
-    total_heldout = sum(map(len, CV_HOLDOUT.values()))
-    rollout = {arm: rate * M * total_heldout / n_folds for arm, rate in rates.items()}
-    base_diagnostic = measurement["fingerprints"]["wall_seconds"]
+    mean_heldout = sum(map(len, CV_HOLDOUT.values())) / n_folds
+    scale = mean_heldout / heldout
+
+    benchmark = {arm: measurement["fingerprints" if arm == "C_t0" else f"fingerprints_{arm}"]
+                 for arm in INITIAL_MIGRATION}
+    fit = _network_costs({arm: item["result"]["fit_seconds"] for arm, item in benchmark.items()})
+    fingerprints = _network_costs({arm: item["result"]["diagnostic_seconds"] for arm, item in benchmark.items()})
+    iv_curvature = measurement["iv_curvature"]
+    multistep = measurement["multistep_one_embryo"]
     screen_measurement = measurement["division_screen_one_step"]
-    screen_audit = screen_measurement["result"]["audit"]
-    screen_seconds = screen_audit["division_screen_seconds"]
-    division_screen = (screen_measurement["wall_seconds"] - screen_seconds
-                       + 3 * screen_seconds * screen_audit["available_division_count"])
-    multistep = total_heldout / n_folds * measurement["multistep_one_embryo"]["wall_seconds"]
-    division_screen *= total_heldout / (n_folds * heldout)
-    calibration = measurement["calibration"]["wall_seconds"]
+    diagnostic_setup = max(
+        item["wall_seconds"] - item["result"]["fit_seconds"] - item["result"]["diagnostic_seconds"]
+        for item in (*benchmark.values(), iv_curvature, multistep, screen_measurement)
+    )
+    screen_events = screen_measurement["result"]["audit"]["available_division_count"]
+    division_screen = diagnostic_setup + len(INITIAL_DIVISION) * (
+        fit["C_t0"] + screen_measurement["result"]["diagnostic_seconds"] * screen_events * scale
+    )
+
+    eval_runs = {item["cache"]: item for item in measurement["evaluation"]["result"]}
+    cold, hot, references = (eval_runs[name]["wall_seconds"] for name in ("cold", "hot", "hot_references"))
+    control_rollout = eval_runs["hot"]["m2_sample_seconds"]
+    sample_rollouts = [*measurement["sample_rollouts"]["result"], measurement["sample_N0"]["result"]]
+    rollout_rates = {arm: np.mean([item["sample_wall_seconds"] / item["samples"]
+                                  for item in sample_rollouts if item["arm"] == arm]) for arm in ("N0", "N1", "N2")}
+    rollout = _network_costs({"C_t0": control_rollout, **{arm: rate * M * heldout for arm, rate in rollout_rates.items()}})
+    reference_and_setup = references + max(0.0, cold - hot)
+    control_fit_and_scoring = max(0.0, hot - references - control_rollout)
+
+    def scoring(*arms):
+        # The harness fits and scores its references once, regardless of the arm count.
+        return scale * (reference_and_setup + sum(
+            control_fit_and_scoring + max(0.0, fit[arm] - fit["C_t0"]) + rollout[arm] for arm in arms
+        ))
+
+    def diagnostics(*arms, fingerprint=False, iv_or_curvature=False, multiple_steps=False):
+        # Combined IV + curvature is an upper proxy for one IV-only or curvature-only pass.
+        # Use the trajectory costs to allow for more expensive network and projection steps.
+        step_seconds = (iv_curvature["result"]["diagnostic_seconds"] * scale * iv_or_curvature
+                        + multistep["result"]["diagnostic_seconds"] * mean_heldout * multiple_steps)
+        return diagnostic_setup + sum(
+            fit[arm] + fingerprints[arm] * fingerprint
+            + step_seconds * max(1.0, rollout[arm] / control_rollout) for arm in arms
+        )
+
     base = {
-        "calibration": n_folds * calibration,
+        "calibration": n_folds * measurement["calibration"]["wall_seconds"],
         "train_12_migration": n_folds * sum(train.values()),
         "train_9_division": n_folds * 3 * train_div,
-        "evaluate_R_L0_C_t0_N0_N1_N2": n_folds * (2 * typical_b2 + sum(rollout.values())),
-        "diagnostics": n_folds * (4 * base_diagnostic + division_screen + 4 * multistep + 2 * base_diagnostic),
+        "evaluate_R_L0_C_t0_N0_N1_N2": n_folds * scoring(*INITIAL_MIGRATION),
+        "initial_diagnostics": n_folds * diagnostics(
+            *INITIAL_MIGRATION, fingerprint=True, iv_or_curvature=True, multiple_steps=True,
+        ),
+        "control_iv": n_folds * diagnostics("C_t0", iv_or_curvature=True),
+        "division_screen": n_folds * division_screen,
     }
-    n3_train = max(train["N1"], train["N2"]) + max(0.0, train["N2"] - train["C_t0"])
-    n3_eval = max(rollout.values()) + typical_b2
+    network_train = _network_costs(train)
+    max_network = "N3+Pi"
     optional = {
-        "division_closed_loop": n_folds * (typical_b2 + base_diagnostic),
-        "reversion_T1_T2": n_folds * (2 * train["C_t0"] + 2 * typical_b2 + 4 * base_diagnostic),
-        "network_N3_and_coexistence": n_folds * (2 * n3_train + train["N0"] + 2 * n3_eval + 2 * base_diagnostic),
-        "entry_division_and_reversion": n_folds * (n3_train + 2 * n3_eval + 4 * base_diagnostic),
-        "final_chain_diagnostics": n_folds * 3 * (multistep + base_diagnostic),
+        "division_closed_loop": n_folds * (scoring("C_t0") + diagnostics("C_t0", fingerprint=True)),
+        "reversion_T1_T2": n_folds * (
+            2 * train["C_t0"] + scoring("C_t0", "C_t0")
+            + diagnostics("C_t0", "C_t0", fingerprint=True, iv_or_curvature=True)
+        ),
+        "network_N3_and_coexistence": n_folds * sum(
+            network_train[arm] + scoring(arm) + diagnostics(arm, fingerprint=True) for arm in ("N3", max_network)
+        ),
+        "entry_division_and_reversion": n_folds * (
+            network_train[max_network] + 2 * scoring(max_network)
+            + diagnostics(max_network, fingerprint=True)  # entry division
+            + diagnostics(max_network, fingerprint=True, iv_or_curvature=True)  # entry reversion child
+            + diagnostics(max_network, iv_or_curvature=True)  # entry reversion parent
+        ),
+        "final_chain_diagnostics": n_folds * diagnostics(
+            max_network, max_network, max_network, iv_or_curvature=True, multiple_steps=True,
+        ),
     }
     fold_throughput = min(n_folds, throughput)
     train_categories = {"train_12_migration", "train_9_division"}
@@ -1242,8 +1315,11 @@ def _extrapolation(measurement, folds, heldout, throughput):
     return {
         "formula": {
             "training": "measured 1-epoch (or 5-epoch) task wall + remaining epochs × measured mean epoch seconds",
-            "scoring": "two C_t0-equivalent harness runs per fold plus 16 × 13 held-out embryos × measured N1 and N2 sample rates",
-            "division_screen": "(measured preparation + three arms × eligible H_1 events × measured one-event sampling and scoring) × 13 / 4",
+            "scoring": "one measured reference evaluation and cold-cache markup per scoring stage; add each arm's fit and scoring proxy and M × held-out embryos × measured per-sample rollout time",
+            "diagnostics": "one preparation per stage plus each arm's measured fit and applicable fingerprint, IV/curvature, and multistep costs",
+            "iv_and_curvature": "one combined C_t0 benchmark on all H_1 embryos as an upper proxy per separate IV or curvature pass, scaled by held-out count and per-arm rollout cost; control IV, T1/T2 IV, entry child and parent IV, and initial and final curvature all counted",
+            "division_screen": "one preparation plus each division arm's fit and eligible event count × measured single-event cost, scaled to the mean fold size",
+            "network_costs": "C_t0 cost plus nonnegative overhead for each enabled feature measured on N0, N1, or N2; T and D costs use their corresponding network proxy",
             "throughput": "serial sample-task wall divided by parallel sample-task wall, capped at --workers",
             "total": "sum of staged task-seconds divided by measured throughput, capped at three for fold-wise stages",
         },
@@ -1256,6 +1332,7 @@ def _extrapolation(measurement, folds, heldout, throughput):
 
 def _execute_timing(args, journal):
     data = _cv_data(args.config)
+    rules = load_cv_rules(RULES)
     journal.record["inputs"] = _file_roles(data) + [_file(RULES), _file(args.division_reference)]
     git = journal.record["git"]
     journal.record["seeds"] = {1: {name: cv_seed(1, name) for name in STREAM}}
@@ -1288,12 +1365,18 @@ def _execute_timing(args, journal):
     division = work("train_division", _timed_component, scoring, "C_t0", "div")
     baseline = {"mig": migration["C_t0"], "div": division}
     work("evaluation", _timing_cv_evaluations, scoring, baseline)
-    work("fingerprints", _timed_diagnostics, scoring, baseline, "fingerprints")
+    work("fingerprints", _timed_diagnostics, scoring, "C_t0", baseline, ("fingerprints",), rules)
+    work("iv_curvature", _timed_diagnostics, scoring, "C_t0", baseline, ("iv", "curvature"), rules)
     migration["N0"] = work("train_N0", _timed_component, short, "N0", "mig")
 
+    short_scoring = replace(short, epochs_div=5)
+    network_weights = {arm: {"mig": migration[arm], "div": division} for arm in ("N0", "N1", "N2")}
+    for arm, weights in network_weights.items():
+        work(f"fingerprints_{arm}", _timed_diagnostics, short_scoring, arm, weights, ("fingerprints",), rules)
+    work("sample_N0", _timing_sample, short_scoring, "N0", network_weights["N0"])
+
     repeated_arms = [("N1", "N2")[i % 2] for i in range(max(2, args.workers))]
-    tasks = {i: (replace(short, epochs_div=5), arm, {"mig": migration[arm], "div": division})
-             for i, arm in enumerate(repeated_arms)}
+    tasks = {i: (short_scoring, arm, network_weights[arm]) for i, arm in enumerate(repeated_arms)}
     with journal.phase("sample_rollouts") as phase:
         start = time.perf_counter()
         serial = _parallel(_timing_sample, tasks, 1)
@@ -1310,8 +1393,8 @@ def _execute_timing(args, journal):
         measurement["sample_rollouts"] = {"result": [item[0] for item in serial.values()], **{
             key: phase[key] for key in ("serial_wall_seconds", "parallel_wall_seconds", "worker_speedup")
         }}
-    work("division_screen_one_step", _timed_diagnostics, scoring, baseline, "division")
-    work("multistep_one_embryo", _timed_diagnostics, scoring, baseline, "multistep")
+    work("division_screen_one_step", _timed_diagnostics, scoring, "C_t0", baseline, ("division",), rules)
+    work("multistep_one_embryo", _timed_diagnostics, scoring, "C_t0", baseline, ("multistep",), rules)
 
     estimated = _extrapolation(measurement, {1: fold}, len(fold.unit["eval_embryos"]),
                                measurement["sample_rollouts"]["worker_speedup"])
@@ -1477,7 +1560,8 @@ def _execute_preview(args, journal):
             gen.fit(tables, registration, "B2", CENTERED)
             gens[arm] = gen
         diagnostics = fold_diagnostics(data, unit, gens, diagnostics_seed=cv_seed(0, "diagnostics"),
-                                       kinds=("fingerprints", "iv", "multistep", "curvature"))
+                                       kinds=("fingerprints", "iv", "multistep", "curvature"),
+                                       rules=load_cv_rules(RULES))
         phase["audit"] = diagnostics["audit"]
     journal.output("preview_summary.json", {
         "chain": chain, "unit": unit, "thresholds": _file(args.threshold), "gates": gates,

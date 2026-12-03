@@ -1337,6 +1337,142 @@ def test_m2_generator_GN04_weight_metadata_and_legacy_extras(cv_generator_bundle
         load_weights()
 
 
+@pytest.mark.parametrize("operator", ["division", "migration"])
+def test_m2_generator_GN04_stage_b_weight_metadata(cv_generator_bundle, tmp_path, operator):
+    from embryo4d.models import generator
+
+    embryos, tables, registration = cv_generator_bundle
+    controls = {"expected_train_embryos": embryos, "t0_birth": "median_beff_v1"}
+    if operator == "migration":
+        # Populate the four weighting windows and leave a consecutive late pair for N1 calibration.
+        times = DT_MIN * np.array([0, 1, 15, 30, 72, 73])
+        tables = dataclasses.replace(tables, trajectories=tables.trajectories.assign(
+            t_min=times[tables.trajectories["frame"].to_numpy()],
+        ))
+        training = build_training_set(tables, registration["train_envelopes"])
+        loo = loo_causal_anchors(tables, controls["t0_birth"])
+        repulsion = _fake_repulsion_fit(generator.fit_inputs(training, loo, tables.events))
+        cache = tmp_path / "repulsion_fit.json"
+        cache.write_text(json.dumps(repulsion.to_json()), encoding="utf-8")
+        controls["repulsion_fit"] = str(cache)
+        switches = {
+            "pi": "short_range_exclusion_v1", "noise_prior": "bond_precision_v1",
+            "edge_geometry": "dynamic_proposal_v1", "reversion": "kappa_piecewise_v1",
+            "loss_weighting": "time_window_equal_v1",
+        }
+        keys = {"pi", "noise_prior", "edge_geometry", "reversion", "loss_weighting_table"}
+    else:
+        switches = {"division_base": "anchor_midpoint_sep_prior_v1"}
+        keys = {"division_base", "head", "dropped"}
+
+    bundle = embryos, tables, registration
+    path = tmp_path / f"{operator}.pt"
+    metadata_path = path.with_suffix(".json")
+
+    def fit(*, weighted, stage_b):
+        options = controls | (switches if stage_b else {})
+        if weighted:
+            options[f"{operator}_weights"] = str(path)
+        gen = _repulsion_gen(bundle, 56, **options)
+        gen.fit(tables, registration, "B2", "centered", fit_operators=frozenset({operator}))
+        return gen
+
+    def save(stage_b):
+        gen = fit(weighted=False, stage_b=stage_b)
+        op = getattr(gen, f"{operator}_op")
+        torch.save(op.net.state_dict(), path)
+        if operator == "division":
+            return gen._expected_weight_metadata(embryos)
+        return gen._expected_migration_metadata(embryos, op.sigma_z, gen.repulsion_fit_result)
+
+    active = save(stage_b=True)
+    assert not keys - active.keys()
+    if operator == "division":
+        changed = {"division_base": "mother_pos", "head": "vmf", "dropped": active["dropped"] + 1}
+    else:
+        changed = {
+            "pi": active["pi"] | {"r_table": {"mid_t_min": [0., 200.], "d_um": [5., 5.]}},
+            "noise_prior": active["noise_prior"] | {"lambda": active["noise_prior"]["lambda"] + 1},
+            "edge_geometry": "static",
+            "reversion": active["reversion"] | {"form": "none"},
+            "loss_weighting_table": active["loss_weighting_table"] | {"weights": [0., 0., 0., 0.]},
+        }
+
+    metadata_path.write_text(json.dumps(active), encoding="utf-8")
+    fit(weighted=True, stage_b=True)
+    for key, value in changed.items():
+        missing = active.copy()
+        del missing[key]
+        for corrupted in (missing, active | {key: value}):
+            metadata_path.write_text(json.dumps(corrupted), encoding="utf-8")
+            with pytest.raises(ValueError, match=f"{operator} weight metadata mismatch for {key}"):
+                fit(weighted=True, stage_b=True)
+
+    default = save(stage_b=False)
+    assert not keys & default.keys()
+    metadata_path.write_text(json.dumps(default), encoding="utf-8")
+    fit(weighted=True, stage_b=False)
+    for key in changed:
+        metadata_path.write_text(json.dumps(default | {key: active[key]}), encoding="utf-8")
+        with pytest.raises(ValueError, match=f"{operator} weight metadata mismatch for {key}: unexpected key"):
+            fit(weighted=True, stage_b=False)
+
+
+@pytest.mark.parametrize(("division_base", "head"), [
+    pytest.param("anchor_midpoint_v1", "vmf", id="D1"),
+    pytest.param("anchor_midpoint_sep_prior_v1", "sep_gauss", id="D2"),
+])
+def test_m2_generator_T1_division_head_round_trip(cv_generator_bundle, monkeypatch, tmp_path, division_base, head):
+    from embryo4d.models import division
+
+    embryos, tables, registration = cv_generator_bundle
+    options = {
+        "expected_train_embryos": embryos, "t0_birth": "median_beff_v1", "cv_seed_base": 20262202,
+        "division_base": division_base,
+    }
+    batches = []
+    make_batch = division.make_division_batch
+
+    def record_batch(train, sample_idx, *args, **kwargs):
+        batch = make_batch(train, sample_idx, *args, **kwargs)
+        batches.append((train, np.sort(sample_idx), batch[2]))
+        return batch
+
+    monkeypatch.setattr(division, "make_division_batch", record_batch)
+    fit_operators = frozenset({"division"})
+    trained = _repulsion_gen(cv_generator_bundle, 56, **options)
+    trained.fit(tables, registration, "B2", "centered", fit_operators=fit_operators)
+    assert len(trained.division_loss_curve) == 1 and np.isfinite(trained.division_loss_curve[0])
+    assert trained.division_op.net.head == head
+    assert batches
+    for train, rows, delta in batches:
+        frame_ids, mother_ids = train.division.frame_idx[rows], train.division.mother_idx[rows]
+        mother = np.stack([train.frames[f].pos[i] for f, i in zip(frame_ids, mother_ids, strict=True)])
+        shift = trained.division_anchor_set.base_shift[rows]
+        assert np.max(np.abs(shift)) > 1e-3
+        midpoint = 0.5 * (
+            torch.as_tensor(train.division.d_first[rows], dtype=torch.float32)
+            + torch.as_tensor(train.division.d_second[rows], dtype=torch.float32)
+        )
+        expected = midpoint - torch.as_tensor(mother + shift, dtype=torch.float32)
+        torch.testing.assert_close(delta, expected, rtol=0, atol=0)
+
+    path = tmp_path / "division.pt"
+    torch.save(trained.division_op.net.state_dict(), path)
+    path.with_suffix(".json").write_text(json.dumps(trained._expected_weight_metadata(embryos)), encoding="utf-8")
+    loaded = _repulsion_gen(cv_generator_bundle, 56, division_weights=str(path), **options)
+    loaded.fit(tables, registration, "B2", "centered", fit_operators=fit_operators)
+    assert loaded.division_op.net.head == head
+    state = train.frames[frame_ids[0]]
+    event = tables.events.loc[tables.events["embryo"] == state.embryo].iloc[0]
+    divisions = [DivisionRecord(event.t_div_min, event.mother, (event.daughter_1, event.daughter_2))]
+    trained_sample = trained.sample_divisions_from_state(state, divisions, seed=371)
+    loaded_sample = loaded.sample_divisions_from_state(state, divisions, seed=371)
+    for before, after in zip(trained_sample, loaded_sample, strict=True):
+        assert np.isfinite(before).all()
+        np.testing.assert_array_equal(before.view(np.uint64), after.view(np.uint64))
+
+
 def test_GN06_trace_preserves_output_rng_and_copies_pi_geometry(repulsion_bundle):
     from embryo4d.models.exclusion import ExclusionParams
 

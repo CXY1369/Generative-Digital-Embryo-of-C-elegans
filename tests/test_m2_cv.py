@@ -588,6 +588,18 @@ def test_ru03_guardrails_required_fields_and_unique_keys(cv_rules):
             decision.guardrails(rows, ctrls, cv_rules)
 
 
+@pytest.mark.parametrize("bad_side", ["arm", "control"])
+@pytest.mark.parametrize(("field", "bad_value"), [("ratio", np.nan), ("eta_perp", np.inf)])
+def test_ru03_guardrails_reject_nonfinite_fingerprints(cv_rules, bad_side, field, bad_value):
+    arm, control = _rule_metrics("N1"), _rule_metrics("C_t0")
+    fp = {"arm": _rule_fingerprints("N1"), "control": _rule_fingerprints("C_t0")}
+    assert decision.guardrails(arm, control, cv_rules, fp_arm=fp["arm"], fp_ctrl=fp["control"])["pass"]
+    fp[bad_side][1] = replace(fp[bad_side][1], **{field: bad_value})
+    verdict = decision.guardrails(arm, control, cv_rules, fp_arm=fp["arm"], fp_ctrl=fp["control"])
+    assert not verdict["pass"]
+    assert {name for name, passed in verdict["checks"].items() if not passed} == {field}
+
+
 @pytest.mark.parametrize(("name", "overlap", "ratio", "perp", "expected"), [
     ("N0", 0.068, 0.3, 0.4, "strong"),
     ("N1", 0.068, 0.56, 0.4, "strong"),
@@ -752,6 +764,25 @@ def test_ru09_reversion_winner_uses_absolute_p3_tie_and_guardrails(cv_rules):
     assert decision.reversion_winner(results, slopes, cv_rules)["winner"] == "T1"
 
 
+@pytest.mark.parametrize(("child_beta", "distance", "expected"), [
+    ((-0.4, -0.4, -0.4), 0.30, False),
+    ((-0.14, -0.14, -0.14), 0.04, True),
+    ((-0.22, 0.02, -0.10), 0.08, False),
+])
+def test_ru09_reversion_gap_uses_per_fold_magnitude(cv_rules, child_beta, distance, expected):
+    child = _rule_metrics("T1", p3_10_40=0.08)
+    parent = _rule_metrics("C_t0")
+    folds = (1, 2, 3)
+    beta_gap = {"window": (0, 20), "beta_true": dict.fromkeys(folds, -0.1),
+                "beta_parent": dict.fromkeys(folds, 0.0), "beta_child": dict(zip(folds, child_beta, strict=True))}
+    verdict = decision.entry_validation_pass(child, parent, "reversion", cv_rules, beta=beta_gap)
+    assert verdict["pass"] is expected
+    assert verdict["details"]["beta_gap_child"] == pytest.approx(distance)
+    results = {"C_t0": {"metrics": parent}, "T1": {"metrics": child}}
+    slopes = {**beta_gap, "beta_child": {"T1": beta_gap["beta_child"]}}
+    assert decision.reversion_winner(results, slopes, cv_rules)["winner"] == ("T1" if expected else None)
+
+
 def _diagnostic_state(pos, frame=0, t_min=0.0, embryo="E"):
     from embryo4d.models.features import CellAttrs, FrameState
 
@@ -851,8 +882,9 @@ def test_DG03_multistep_matches_truth_by_embryo_and_original_frame_number():
         assert actual[h]["t_min"] == pytest.approx(start.t_min + h * DT_MIN)
 
 
-def test_DG04_curvature_free_iv_recovers_synthetic_local_reversion():
+def test_DG04_curvature_free_iv_recovers_synthetic_local_reversion(cv_rules):
     from embryo4d.eval.cv_diagnostics import curvature_free_beta
+    from embryo4d.models.reversion import iv_beta
 
     rng = np.random.default_rng(20261202)
     n_frames, n_cells = 1200, 8
@@ -861,9 +893,8 @@ def test_DG04_curvature_free_iv_recovers_synthetic_local_reversion():
     latent = np.zeros_like(innovation)
     for k in range(1, n_frames):
         latent[k] = 0.9 * latent[k - 1] + innovation[k]
-    trend = np.arange(n_frames)[:, None, None] * rng.normal(scale=0.03, size=(1, n_cells, 3))
-    observed = trend + latent + rng.normal(scale=0.2, size=latent.shape)
-    residual = observed - trend
+    shared_walk = np.cumsum(rng.normal(scale=0.3, size=(n_frames, 1, 3)), axis=0)
+    residual = shared_walk + latent + rng.normal(scale=0.2, size=latent.shape)
     rows = [
         {
             "embryo": "syn", "frame": k, "key": key, "d_prev": residual[k - 1, i],
@@ -875,7 +906,9 @@ def test_DG04_curvature_free_iv_recovers_synthetic_local_reversion():
         ("syn", k): {key: tuple(other for other in keys if other != key)[:6] for key in keys}
         for k in range(1, n_frames - 1)
     }
-    actual = curvature_free_beta(rows, neighbors)
+    limits = {name: cv_rules["reversion"][name] for name in ("min_strength", "min_samples")}
+    assert iv_beta(rows, **limits)["beta"] > -0.03
+    actual = curvature_free_beta(rows, neighbors, **limits)
     assert actual["beta"] == pytest.approx(-0.1, abs=0.02)
     assert actual["n"] == (n_frames - 2) * n_cells and not actual["weak"]
 
@@ -915,7 +948,7 @@ def test_DG05_division_screen_detects_order_and_joint_midpoint_errors():
     assert len(exact.calls) == 17 and exact.calls == reversed_.calls == shifted.calls
 
 
-def test_DG03_fold_diagnostics_score_holdout_and_calibrate_on_training_only():
+def test_DG03_fold_diagnostics_score_holdout_and_calibrate_on_training_only(cv_rules):
     from embryo4d.eval.cv_diagnostics import fold_diagnostics
     from embryo4d.models.features import DT_MIN, apply_lineage_step
 
@@ -966,9 +999,12 @@ def test_DG03_fold_diagnostics_score_holdout_and_calibrate_on_training_only():
 
     expected_seeds = np.random.default_rng(312 + 100).integers(0, 2**31, size=4).tolist()
     unit = {"train_embryos": ["J"], "eval_embryos": ["H"], "cv_fold": 3}
+    rules = {**cv_rules,
+             "division": {**cv_rules["division"], "early_window": [0, 2], "screen_window": [2, 40]},
+             "reversion": {**cv_rules["reversion"], "min_samples": 1, "min_strength": 0.01}}
     result = fold_diagnostics(
         data, unit, {"C_t0": ContractGenerator()}, diagnostics_seed=312,
-        kinds=("multistep", "division", "iv", "curvature"), division_limit=1,
+        kinds=("multistep", "division", "iv", "curvature"), rules=rules, division_limit=1,
     )
     audit = result["audit"]
     assert audit["training_embryos"] == ["J"] and audit["eval_embryos"] == ["H"]
@@ -978,9 +1014,22 @@ def test_DG03_fold_diagnostics_score_holdout_and_calibrate_on_training_only():
     for thresholds in audit["nearest_neighbor_cutoffs"].values():
         assert thresholds["p01"] == pytest.approx(2 * np.sqrt(3))
     assert result["division"]["C_t0"][0]["n_divisions"] == 1
+    assert result["division"]["C_t0"][0]["window"] == "0-2"
     assert result["division"]["C_t0"][0]["fold"] == 3
     assert result["multistep"]["C_t0"]["H"][1]["truth_missing"]
     assert result["iv"]["0-20"]["all"]["beta_by_arm"]["C_t0"]["beta"] == pytest.approx(-0.1)
+    assert not result["iv"]["0-20"]["all"]["beta_by_arm"]["C_t0"]["weak"]
+
+
+def test_r4_driver_beta_table_uses_registered_trigger_windows(cv_rules, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from scripts import run_m2_cv as driver
+
+    rules = {**cv_rules, "reversion": {**cv_rules["reversion"], "trigger_windows": [[20, 40]]}}
+    truth, model = _rule_iv(-0.10), _rule_iv(-0.02)
+    scores = {"all": {"beta_true": truth, "beta_by_arm": {"C_t0": model}}}
+    diagnostics = {3: {"iv": {"0-20": scores, "20-40": scores}}}
+    assert driver._beta_table(diagnostics, rules) == {(20, 40): {3: {"beta_true": truth, "beta_model": model}}}
 
 
 def test_CV12_driver_reuses_cache_and_invalidates_changed_fit_inputs(tmp_path, monkeypatch):
@@ -1005,19 +1054,13 @@ def test_CV12_driver_reuses_cache_and_invalidates_changed_fit_inputs(tmp_path, m
     unit = driver.cv_unit(1)
     fold = driver.FoldInputs(None, unit, tmp_path, tmp_path / "cache", "head", 1, 1, "train-sha",
                              {}, {"path": "repulsion.json", "sha256": "repulsion-sha"}, None, {})
-    cache = fold.weights_dir / "cv/s1"
-    cache.mkdir(parents=True)
-    request = driver._weight_request(fold, "mig", driver.ARMS["C_t0"])
-    partial = cache / f".mig_{driver._hash(request)}.index.json.tmp"
-    partial.write_bytes(b"truncated")
-
     first = driver._train_component(fold, "C_t0", driver.ARMS["C_t0"], "mig")
     repeat = driver._train_component(fold, "C_t0", driver.ARMS["C_t0"], "mig")
     division_arm = driver._train_component(fold, "D2", driver.ARMS["D2"], "mig")
     assert not first["reused"] and repeat["reused"] and division_arm["reused"]
     assert first["key"] == repeat["key"] == division_arm["key"]
     assert first["sha256"] == repeat["sha256"] == division_arm["sha256"]
-    assert len(calls) == 1 and partial.read_bytes() == b"truncated"
+    assert len(calls) == 1
 
     changes = (
         replace(fold, unit={**unit, "cv_fold": 2}),
@@ -1032,6 +1075,53 @@ def test_CV12_driver_reuses_cache_and_invalidates_changed_fit_inputs(tmp_path, m
         assert result["key"] not in keys
         keys.add(result["key"])
     assert len(calls) == 5
+
+
+@pytest.mark.parametrize("component", ["seed", "recipe", "commit", "repulsion_fit_sha256", "kappa_sha256"])
+def test_CV12_driver_isolates_each_recipe_and_provenance_key(tmp_path, monkeypatch, component):
+    import torch
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from scripts import run_m2_cv as driver
+
+    unit = driver.cv_unit(1)
+    fold = driver.FoldInputs(None, unit, tmp_path, tmp_path / "cache", "head", 1, 1, "table-sha", {},
+                             {"path": "repulsion.json", "sha256": "repulsion-sha"},
+                             {"path": "kappa.json", "sha256": "kappa-sha"}, {})
+    recipe = driver.ARMS["T1"]
+    first_request = driver._weight_request(fold, "mig", recipe)
+    changed_fold, changed_recipe = fold, recipe
+    if component == "seed":
+        monkeypatch.setattr(driver, "cv_seed", lambda *_: 123)
+    elif component == "recipe":
+        changed_recipe = recipe | driver.DYNAMIC
+    elif component == "commit":
+        changed_fold = replace(fold, commit="another-head")
+    elif component == "repulsion_fit_sha256":
+        changed_fold = replace(fold, repulsion={**fold.repulsion, "sha256": "changed-repulsion"})
+    elif component == "kappa_sha256":
+        changed_fold = replace(fold, kappa={**fold.kappa, "sha256": "changed-kappa"})
+    changed_request = driver._weight_request(changed_fold, "mig", changed_recipe)
+    assert {key for key in first_request.keys() | changed_request.keys()
+            if first_request.get(key) != changed_request.get(key)} == {component}
+    assert driver._weight_key(first_request, {}) != driver._weight_key(changed_request, {})
+
+    calls = []
+
+    def train(_fold, _arm, kind, request, cache_dir, _cancel_file, *, data):
+        calls.append(request)
+        metadata = {field: request[field] for field in ("seed", "train_embryos", "epochs")}
+        return driver._save_weight(cache_dir, kind, request, metadata, {"weight": torch.ones(3)}, [0.1], {})
+
+    monkeypatch.setattr(driver, "_fit_component", train)
+    # Publish the first artifact before resolving the changed component, including the seed case.
+    driver._save_weight(fold.weights_dir / "cv/s1", "mig", first_request,
+                        {field: first_request[field] for field in ("seed", "train_embryos", "epochs")},
+                        {"weight": torch.ones(3)}, [0.1], {})
+    new = driver._train_component(changed_fold, "T1", changed_recipe, "mig")
+    assert not new["reused"] and calls == [changed_request]
+    same = driver._train_component(changed_fold, "T1", changed_recipe, "mig")
+    assert same["reused"] and same["key"] == new["key"] and calls == [changed_request]
 
 
 def test_RU09_driver_reparents_reversion_after_division_entry_fails(cv_rules, monkeypatch):

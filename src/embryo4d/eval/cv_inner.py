@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import isfinite, nan
+from pathlib import Path
 from statistics import mean
 from typing import TYPE_CHECKING, Sequence
 
@@ -24,6 +25,14 @@ CV_HOLDOUT = {
     3: ("Sample05", "Sample09", "Sample10", "Sample13", "Sample14"),
 }
 STREAM = {"migration_train": 1, "division_train": 2, "sampling": 3, "diagnostics": 4, "bootstrap": 5}
+CV_RULES_PATH = Path(__file__).resolve().parents[3] / "configs/m2/cv_rules_v107.yaml"
+
+
+def load_cv_rules(path: Path = CV_RULES_PATH) -> dict:
+    import yaml
+
+    with path.open(encoding="utf-8") as stream:
+        return yaml.safe_load(stream)
 
 
 def cv_seed(s: int, stream: str) -> int:
@@ -444,9 +453,8 @@ def division_closed_loop_pass(arm, ctrl, rules, *, fp_arm=None, fp_ctrl=None) ->
     return entry_validation_pass(arm, ctrl, "division", rules, fp_arm=fp_arm, fp_ctrl=fp_ctrl)["pass"]
 
 
-def _strong_iv(row, thresholds):
-    return (not row["weak"] and isfinite(row["beta"]) and isfinite(row["strength"])
-            and row["strength"] >= thresholds["min_strength"] and row["n"] >= thresholds["min_samples"])
+def _strong_iv(row):
+    return not row["weak"] and isfinite(row["beta"]) and isfinite(row["strength"])
 
 
 def reversion_trigger(beta_table, p3_ct0, p3_l0, rules) -> dict:
@@ -460,7 +468,7 @@ def reversion_trigger(beta_table, p3_ct0, p3_l0, rules) -> dict:
         folds = {}
         for fold, row in sorted(beta_table.get(bounds, {}).items()):
             truth, model = row["beta_true"], row["beta_model"]
-            strong = _strong_iv(truth, thresholds) and _strong_iv(model, thresholds)
+            strong = _strong_iv(truth) and _strong_iv(model)
             gap = model["beta"] - truth["beta"]
             qualifies = strong and truth["beta"] < 0 and gap > thresholds["trigger_gap"]
             folds[fold] = {"strong_instrument": strong, "beta_true": truth["beta"], "gap": gap,
@@ -482,7 +490,7 @@ def _reversion_gap(beta, thresholds):
     true, parent, child = (beta[key] for key in ("beta_true", "beta_parent", "beta_child"))
     _matching_keys(parent, true)
     folds = _matching_keys(child, true)
-    gap = _comparison([(fold, child[fold] - true[fold], parent[fold] - true[fold]) for fold in folds])
+    gap = _comparison([(fold, abs(child[fold] - true[fold]), parent[fold] - true[fold]) for fold in folds])
     return gap, gap.complete and gap.ctrl_mean > 0 and gap.arm_mean <= gap.relative_limit(-thresholds["gap_reduction"])
 
 

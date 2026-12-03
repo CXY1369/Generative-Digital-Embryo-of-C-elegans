@@ -18,6 +18,10 @@ from embryo4d.models.features import FrameState, TrainingSet
 T0_BIRTH_RULES = ("zero", "median_beff_v1")
 
 
+class CVDataStop(ValueError):
+    """A registered scientific stop caused by missing supervision."""
+
+
 def _effective_birth(
     birth_t: float, div_t: float, cell: str, founder: str, generation: int, l0: L0Generator,
 ) -> tuple[float, float, str]:

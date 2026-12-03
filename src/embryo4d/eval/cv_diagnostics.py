@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from time import perf_counter
 
 import numpy as np
@@ -242,7 +242,7 @@ def _moved_mothers(traj, traces, test_inputs):
     return result
 
 
-def curvature_free_beta(rows, neighbors, *, dd_next=None) -> dict:
+def curvature_free_beta(rows, neighbors, *, min_strength, min_samples, dd_next=None) -> dict:
     """Subtract the current-frame neighbors' deviations before lagged IV."""
     grouped = defaultdict(dict)
     columns = ("d_prev", "d_curr", "d_next")
@@ -260,7 +260,7 @@ def curvature_free_beta(rows, neighbors, *, dd_next=None) -> dict:
             if len(nearby) and all(j in values for j in nearby):
                 centered = values_i - np.mean([values[j] for j in nearby], axis=0)
                 local.append(dict(zip(columns, centered, strict=True)))
-    return iv_beta(local)
+    return iv_beta(local, min_strength=min_strength, min_samples=min_samples)
 
 
 @dataclass(frozen=True)
@@ -338,6 +338,7 @@ def division_screen(gen_by_arm, truth_divisions, windows, n_samples=16, seed=202
     embryos = sorted({embryo for embryo, _ in grouped} if embryos is None else embryos)
     rng = np.random.default_rng(seed)
     seeds_by_frame = {frame: rng.integers(0, 2**31, size=n_samples) for frame in sorted(grouped)}
+    last_end = max((hi for _, hi in windows), default=None)
     results = {}
     for arm, gen in gen_by_arm.items():
         by_embryo = defaultdict(list)
@@ -369,7 +370,7 @@ def division_screen(gen_by_arm, truth_divisions, windows, n_samples=16, seed=202
         for embryo in embryos:
             all_rows = by_embryo[embryo]
             for lo, hi in windows:
-                in_window = [(t0, row) for t, t0, row in all_rows if lo <= t < hi or t == hi == 200.0]
+                in_window = [(t0, row) for t, t0, row in all_rows if lo <= t < hi or t == hi == last_end]
                 rows.append({
                     "arm": arm, "embryo": embryo, "fold": fold, "window": f"{lo:g}-{hi:g}",
                     **_summarize_divisions([row for _, row in in_window]),
@@ -427,7 +428,7 @@ def _truth_by_frame(data, embryos):
     return by_embryo, test_inputs, events_next
 
 
-def _required_truth_divisions(data, train_embryos, truth_lookup, events_next, cutoffs):
+def _required_truth_divisions(data, train_embryos, truth_lookup, events_next, cutoffs, end_min):
     events = data.events_df
     train = events.loc[events["embryo"].isin(train_embryos) & (events["t_div_min"] > 0.0)]
     first = train[["d1_birth_ap", "d1_birth_lr", "d1_birth_dv"]].to_numpy(dtype=np.float64)
@@ -443,7 +444,7 @@ def _required_truth_divisions(data, train_embryos, truth_lookup, events_next, cu
             continue
         next_idx = {cell: i for i, cell in enumerate(next_.attrs.keys)}
         for index, event in enumerate(divisions):
-            if any(cell not in next_idx for cell in event.daughter_keys) or event.t_min > 200.0:
+            if any(cell not in next_idx for cell in event.daughter_keys) or event.t_min > end_min:
                 continue
             daughter_idx = np.array([next_idx[cell] for cell in event.daughter_keys])
             others = np.ones(len(next_.pos), dtype=bool)
@@ -612,7 +613,7 @@ def _fingerprints(gens, lookup, inputs, events_next, diagnostics_seed, truth_dev
     return result
 
 
-def _iv_and_curvature(gens, frames, lookup, test_inputs, events_next, anchor, seed, want_iv, want_curvature):
+def _iv_and_curvature(gens, frames, lookup, test_inputs, events_next, anchor, seed, want_iv, want_curvature, rules):
     rows = deviation_triples(frames, lambda embryo: anchor)
     by_key = defaultdict(dict)
     neighbors = {}
@@ -640,26 +641,29 @@ def _iv_and_curvature(gens, frames, lookup, test_inputs, events_next, anchor, se
             by_key[(row["embryo"], row["frame"])][arm][row["key"]][component] for row in subset
         ]).reshape(-1, 3)
 
+    limits = {name: rules[name] for name in ("min_strength", "min_samples")}
+    estimate = partial(iv_beta, **limits)
     if want_iv:
         for lo, hi in WINDOWS:
             in_window = [row for row in rows if row["window"] == (lo, hi)]
             layers = {}
             for layer in ("all", "t0", "newborn", "other"):
                 subset = in_window if layer == "all" else [row for row in in_window if row["layer"] == layer]
-                model = {arm: iv_beta(subset, select_model(subset, arm, 0)) for arm in gens}
-                layers[layer] = {"beta_true": iv_beta(subset), "beta_model": model.get("C_t0"), "beta_by_arm": model}
+                model = {arm: estimate(subset, select_model(subset, arm, 0)) for arm in gens}
+                layers[layer] = {"beta_true": estimate(subset), "beta_model": model.get("C_t0"), "beta_by_arm": model}
             iv[f"{lo:g}-{hi:g}"] = layers
     if want_curvature:
+        curvature_estimate = partial(curvature_free_beta, **limits)
         for lo, hi in ((0, 40), (40, 100), (100, 180)):
             entries = [row for row in rows if lo <= row["t_min"] < hi or row["t_min"] == hi == 180]
             local[f"{lo}-{hi}"] = {
-                "truth": curvature_free_beta(entries, neighbors),
-                **{arm: curvature_free_beta(entries, neighbors, dd_next=select_model(entries, arm, 1)) for arm in gens},
+                "truth": curvature_estimate(entries, neighbors),
+                **{arm: curvature_estimate(entries, neighbors, dd_next=select_model(entries, arm, 1)) for arm in gens},
             }
     return iv, local
 
 
-def fold_diagnostics(data, unit, gens, *, diagnostics_seed, kinds, embryo_limit=None, division_limit=None) -> dict:
+def fold_diagnostics(data, unit, gens, *, diagnostics_seed, kinds, rules, embryo_limit=None, division_limit=None) -> dict:
     """Score only the unit's held-out truths using training-only anchors and distance cutoffs."""
     train_embryos = tuple(sorted(unit["train_embryos"]))
     embryos = sorted(unit["eval_embryos"])
@@ -679,14 +683,17 @@ def fold_diagnostics(data, unit, gens, *, diagnostics_seed, kinds, embryo_limit=
     if need_cutoffs:
         audit["nearest_neighbor_cutoffs"] = cutoffs
     if "division" in kinds:
-        cases = _required_truth_divisions(data, train_embryos, lookup, events_next, cutoffs)
+        early, screen, late = (tuple(rules["division"][f"{name}_window"]) for name in ("early", "screen", "late"))
+        # Keep the descriptive window between the two decision windows.
+        windows = (early, screen, (screen[1], late[0]), late) if screen[1] < late[0] else (early, screen, late)
+        cases = _required_truth_divisions(data, train_embryos, lookup, events_next, cutoffs, late[1])
         audit["available_division_count"] = len(cases)
         if division_limit is not None:
             cases = cases[:division_limit]
         audit["n_division_events"] = len(cases)
         start = perf_counter()
         stage["division"] = division_screen(
-            gens, cases, ((0, 10), (10, 40), (40, 100), (100, 200)),
+            gens, cases, windows,
             seed=diagnostics_seed, fold=unit.get("cv_fold", 0), embryos=embryos,
         )
         audit["division_screen_seconds"] = perf_counter() - start
@@ -727,5 +734,6 @@ def fold_diagnostics(data, unit, gens, *, diagnostics_seed, kinds, embryo_limit=
         if kinds & {"iv", "curvature"}:
             stage["iv"], stage["curvature"] = _iv_and_curvature(
                 gens, frames, lookup, inputs, events_next, source, diagnostics_seed, "iv" in kinds, "curvature" in kinds,
+                rules["reversion"],
             )
     return {**stage, "audit": audit}
