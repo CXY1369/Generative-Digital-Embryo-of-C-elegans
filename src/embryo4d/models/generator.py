@@ -37,7 +37,7 @@ from embryo4d.models.features import (
     t0_attrs_b1,
     t0_attrs_b2,
 )
-from embryo4d.models.migration import MigrationNet, MigrationOperator
+from embryo4d.models.migration import TIME_WINDOW_WEIGHTING, MigrationNet, MigrationOperator, time_window_weights
 from embryo4d.models.repulsion import (
     ALPHA_BOOT_SEED,
     ALPHA_N_BOOT,
@@ -517,6 +517,10 @@ class M2Generator(BaseGenerator):
             if self.pi_params is None:
                 raise ValueError("pi metadata requires the fitted exclusion parameters")
             metadata["pi"] = self.pi_params.metadata()
+        if self.loss_weighting == TIME_WINDOW_WEIGHTING:
+            if self.migration_op is None or self.migration_op.loss_weighting_table is None:
+                raise ValueError("time-window metadata requires the fitted frame weights")
+            metadata["loss_weighting_table"] = self.migration_op.loss_weighting_table
         return metadata
 
     @staticmethod
@@ -542,7 +546,7 @@ class M2Generator(BaseGenerator):
         fit_start = time.perf_counter()
         self.repulsion_fit_result = None
         train_embryos, envelopes = self._validate_fit(train_tables, registration, mode, frame)
-        stage_b_switches = [switch for switch in self._stage_b_switches() if switch != "pi"]
+        stage_b_switches = [switch for switch in self._stage_b_switches() if switch not in {"pi", "loss_weighting"}]
         if stage_b_switches:
             raise ValueError(f"model switches require Stage B implementation: {', '.join(stage_b_switches)}")
         self.l2 = None
@@ -640,6 +644,10 @@ class M2Generator(BaseGenerator):
                 if not weight_path.is_file() or not metadata_path.is_file():
                     raise ValueError(f"migration_weights requires .pt and matching metadata: {weight_path}")
                 metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                if self.loss_weighting == TIME_WINDOW_WEIGHTING:
+                    self.migration_op.frame_weight, self.migration_op.loss_weighting_table = time_window_weights(
+                        training, deviation_train,
+                    )
                 expected = self._expected_migration_metadata(
                     train_embryos, training.sigma_z if deviation_train is None else deviation_train.sigma_z,
                     self.repulsion_fit_result,

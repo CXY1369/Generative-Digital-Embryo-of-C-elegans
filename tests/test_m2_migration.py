@@ -1080,3 +1080,85 @@ def test_m2_migration_MF4_fit_uses_the_selected_weighting(monkeypatch) -> None:
         MigrationOperator("C2", hidden=8, deviation_input=True).fit(
             train, 0., 1, seed=56, deviation=unsupervised, loss_weighting="frame",
         )
+
+
+def _t2_training():
+    train = _train("C2", n_frames=21)
+    times = [0.0, 19.0, 20.0, 22.0, 39.0, 40.0, 41.0, 55.0, 70.0, 99.0, *range(100, 110), 110.0]
+    return dataclasses.replace(
+        train, frames=tuple(dataclasses.replace(frame, t_min=t_min) for frame, t_min in zip(train.frames, times, strict=True)),
+    )
+
+
+def test_TW01_time_window_weights_are_static_and_equal_by_window():
+    from embryo4d.models.migration import time_window_weights
+
+    train = _t2_training()
+    weights, table = time_window_weights(train)
+    assert weights.dtype == np.float32
+    np.testing.assert_array_equal(
+        weights,
+        np.array([2.5] * 2 + [5 / 3] * 3 + [1.0] * 5 + [0.5] * 10 + [0.0], dtype=np.float32),
+    )
+    assert table["n_frames"] == [2, 3, 5, 10]
+    for rows in (slice(0, 2), slice(2, 5), slice(5, 10), slice(10, 20)):
+        assert np.sum(weights[rows]) == pytest.approx(5.0)
+    supervised = ~np.isin(train.migration.frame_idx, [2, 3, 4])
+    with pytest.raises(ValueError, match="20.*40"):
+        time_window_weights(train, _deviation_for(train, supervised))
+
+
+def test_TW02_time_weights_of_one_match_frame_loss_exactly():
+    from embryo4d.models.migration import _migration_loss
+
+    v = torch.tensor([[1., 2., 3.], [0., 3., 0.], [2., 0., 0.], [0., 0., 4.]])
+    q = torch.full_like(v, 2.)
+    frames = torch.tensor([0, 2, 2, 2])
+    zero = torch.zeros_like(v)
+    usual = _migration_loss(v, q, zero, frames, "frame")
+    updated = _migration_loss(v, q, zero, frames, "time_window_equal_v1", frame_weight=torch.ones(2))
+    assert torch.equal(usual, updated)
+    for mode in ("frame", "time_window_equal_v1"):
+        with pytest.raises(ValueError, match="supervised"):
+            _migration_loss(v[:0], q[:0], zero[:0], frames[:0], mode)
+
+
+def test_TW03_time_weighted_loss_uses_sorted_frames_and_batch_size(monkeypatch):
+    from embryo4d.models import migration
+
+    q = torch.zeros((4, 3))
+    v = torch.tensor([[1., 1., 1.], [2., 2., 2.], [3., 3., 3.], [4., 4., 4.]])
+    frames = torch.tensor([0, 1, 1, 2])
+    w = torch.tensor([2., 3., 5.])
+    loss = migration._migration_loss(v, q, q, frames, "time_window_equal_v1", frame_weight=w)
+    assert loss.item() == pytest.approx((2. * 1. + 3. * (4. + 9.) / 2. + 5. * 16.) / 3.)
+    tail = migration._migration_loss(v[:1], q[:1], q[:1], frames[:1], "time_window_equal_v1", frame_weight=w[:1])
+    assert tail.item() == 2.0
+
+    train = _t2_training()
+    supervised = train.migration.frame_idx != 11
+    deviation = _deviation_for(train, supervised)
+    expected = np.array([2.375] * 2 + [4.75 / 3] * 3 + [0.95] * 5 + [4.75 / 9] * 10 + [0.0], dtype=np.float32)
+    expected[11] = 0.0
+    batches = []
+    used = []
+    make_batch, compute_loss = migration.make_migration_batch, migration._migration_loss
+
+    def record_batch(train, batch, *args, **kwargs):
+        packed = make_batch(train, batch, *args, **kwargs)
+        batches.append((batch.copy(), torch.unique(packed[6]).numpy()))
+        return packed
+
+    def record_loss(*args, **kwargs):
+        used.append(kwargs["frame_weight"].detach().numpy().copy())
+        return compute_loss(*args, **kwargs)
+
+    monkeypatch.setattr(migration, "make_migration_batch", record_batch)
+    monkeypatch.setattr(migration, "_migration_loss", record_loss)
+    op = MigrationOperator("C2", hidden=8, deviation_input=True)
+    loss = op.fit(train, 0.0, epochs=1, seed=8, deviation=deviation, loss_weighting="time_window_equal_v1")
+    assert len(loss) == 1 and np.isfinite(loss[0])
+    assert len(batches[-1][0]) < len(batches[0][0])
+    assert any(not np.array_equal(batch, np.sort(batch)) for batch, _ in batches)
+    for (batch, local), weight in zip(batches, used, strict=True):
+        np.testing.assert_array_equal(weight, expected[np.sort(batch)][local])

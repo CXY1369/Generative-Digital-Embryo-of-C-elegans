@@ -34,6 +34,7 @@ MIGRATION_BATCH_SIZE = 4096
 C_MIGRATION_BATCH_FRAMES = 8
 EULER_STEPS = 8
 MIGRATION_TARGETS = frozenset({"clean", "noisy_current"})
+TIME_WINDOW_WEIGHTING = "time_window_equal_v1"
 
 
 def _validate_target_mode(target_mode: str) -> str:
@@ -327,22 +328,46 @@ def _assert_is_moving_consistent(train: TrainingSet, tables: TrainTables | None 
             )
 
 
+def time_window_weights(train: TrainingSet, deviation: DeviationSet | None = None) -> tuple[np.ndarray, dict]:
+    """Give each of four time windows the same aggregate supervised-frame weight."""
+    rows = train.migration.frame_idx
+    frame_ids = np.unique(rows if deviation is None else rows[deviation.supervised])
+    starts = (0.0, 20.0, 40.0, 100.0)
+    bins = np.searchsorted(starts[1:], [train.frames[int(i)].t_min for i in frame_ids], side="right")
+    counts = np.bincount(bins, minlength=len(starts))
+    if np.any(counts == 0):
+        labels = ("[0, 20)", "[20, 40)", "[40, 100)", "[100, inf)")
+        empty = [label for label, count in zip(labels, counts, strict=True) if count == 0]
+        raise ValueError(f"time windows without supervised migration frames: {', '.join(empty)}")
+    window_weight = (len(frame_ids) / len(starts)) / counts
+    weights = np.zeros(len(train.frames), dtype=np.float32)
+    weights[frame_ids] = window_weight[bins]
+    return weights, {"window_starts_min": list(starts), "n_frames": counts.tolist(), "weights": window_weight.tolist()}
+
+
 def _migration_loss(
     velocity: torch.Tensor,
     delta: torch.Tensor,
     z: torch.Tensor,
     row_frame: torch.Tensor | None,
     weighting: str,
+    *,
+    frame_weight: torch.Tensor | None = None,
 ) -> torch.Tensor:
     sq = (velocity - (delta - z)) ** 2
     if weighting == "row":
         return sq.mean()
-    if weighting == "frame":
+    if weighting in {"frame", TIME_WINDOW_WEIGHTING}:
         if row_frame is None or len(row_frame) == 0:
             raise ValueError("frame-weighted migration batch has no supervised rows")
         per_row = sq.mean(dim=1)
         frames = torch.unique(row_frame)
-        return torch.stack([per_row[row_frame == frame].mean() for frame in frames]).mean()
+        per_frame = torch.stack([per_row[row_frame == frame].mean() for frame in frames])
+        if weighting == TIME_WINDOW_WEIGHTING:
+            if frame_weight is None or frame_weight.shape != per_frame.shape:
+                raise ValueError("time-window weights must align with supervised batch frames")
+            return (per_frame * frame_weight).mean()
+        return per_frame.mean()
     raise ValueError(f"unsupported loss_weighting: {weighting!r}")
 
 
@@ -363,6 +388,8 @@ class MigrationOperator:
         self.epoch_seconds: list[float] = []
         self.exclusion: ExclusionParams | None = None
         self.sisters_by_frame: Mapping[int, np.ndarray] | None = None
+        self.frame_weight: np.ndarray | None = None
+        self.loss_weighting_table: dict | None = None
 
     def fit(
         self,
@@ -380,10 +407,12 @@ class MigrationOperator:
         loss_weighting: str = "row",
     ) -> list[float]:
         target_mode = _validate_target_mode(target_mode)
-        if loss_weighting not in {"row", "frame"}:
+        if loss_weighting not in {"row", "frame", TIME_WINDOW_WEIGHTING}:
             raise ValueError(f"unsupported loss_weighting: {loss_weighting!r}")
         if loss_weighting == "frame" and not GROUPS[self.group].graph:
             raise ValueError("loss_weighting='frame' requires a graph group")
+        if loss_weighting == TIME_WINDOW_WEIGHTING and not GROUPS[self.group].graph:
+            raise ValueError(f"loss_weighting={TIME_WINDOW_WEIGHTING!r} requires a graph group")
         if train.mode != GROUPS[self.group].mode:
             raise ValueError(f"group {self.group} requires mode {GROUPS[self.group].mode}, got {train.mode}")
         if len(train.migration.delta) == 0:
@@ -393,6 +422,9 @@ class MigrationOperator:
         if not self.deviation_input and deviation is not None:
             raise ValueError("position input does not accept a DeviationSet")
         _assert_is_moving_consistent(train, validation_tables)
+        self.frame_weight, self.loss_weighting_table = (
+            time_window_weights(train, deviation) if loss_weighting == TIME_WINDOW_WEIGHTING else (None, None)
+        )
         torch.use_deterministic_algorithms(True)
         torch.manual_seed(seed)
         rng = np.random.default_rng(seed)
@@ -423,7 +455,7 @@ class MigrationOperator:
             total = 0.0
             count = 0
             for batch in batches:
-                if loss_weighting == "frame":
+                if loss_weighting != "row":
                     tf, extra, moving_rows, delta, tau, z, row_frame = make_migration_batch(
                         train, batch, self.group, sigma_aug_um, rng, target_mode=target_mode,
                         deviation=deviation, return_row_frame=True, **batch_options,
@@ -437,7 +469,12 @@ class MigrationOperator:
                 del tau
                 raw = self.net(tf, extra)[moving_rows]
                 velocity = raw * _sigma_tensor(self.sigma_z)
-                loss = _migration_loss(velocity, delta, z, row_frame, loss_weighting)
+                if self.frame_weight is None:
+                    loss = _migration_loss(velocity, delta, z, row_frame, loss_weighting)
+                else:
+                    weights = torch.as_tensor(self.frame_weight[np.sort(batch)], dtype=torch.float32)
+                    w_batch = weights[torch.unique(row_frame)]
+                    loss = _migration_loss(velocity, delta, z, row_frame, loss_weighting, frame_weight=w_batch)
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
