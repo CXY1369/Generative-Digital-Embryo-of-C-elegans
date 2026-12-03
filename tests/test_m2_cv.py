@@ -454,7 +454,9 @@ def test_cv11_production_fold_fits_ignore_poisoned_holdout_and_forbidden_files(t
                 stat.symlink_to(cfg.dataset_g_dir / embryo / stat.name)
                 if embryo == holdout and poison:
                     payload = json.loads((real_envelopes / envelope.name).read_text())
-                    payload["semi_axes_um"] = [10 * value for value in payload["semi_axes_um"]]
+                    t0 = payload["t0"]
+                    t0["semi_axes_um"] = [10 * value for value in t0["semi_axes_um"]]
+                    t0["mean_semi_axis_um"] *= 10
                     envelope.write_text(json.dumps(payload), encoding="utf-8")
                 else:
                     envelope.symlink_to(real_envelopes / envelope.name)
