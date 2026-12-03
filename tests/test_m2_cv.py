@@ -685,3 +685,234 @@ def test_DG02_eta_uses_per_axis_variance_and_whitens_only_displacement():
     distorted = eta_fingerprint(states, [part * [1., 1., 3.] for part in dd], moving, whiten=True)
     assert distorted["n_pairs"] == white["n_pairs"]
     assert distorted["ratio"] == pytest.approx(white["ratio"], abs=0.02)
+
+
+def _diagnostic_state(pos, frame=0, t_min=0.0, embryo="E"):
+    from embryo4d.models.features import CellAttrs, FrameState
+
+    values = np.asarray(pos, dtype=np.float64)
+    n = len(values)
+    attrs = CellAttrs(tuple(f"cell{i}" for i in range(n)), np.ones(n, dtype=int), np.zeros(n), np.zeros(n, dtype=bool))
+    return FrameState(embryo, frame, t_min, attrs, values)
+
+
+def _isotropic_diagnostic_fixture():
+    rng = np.random.default_rng(20261202)
+    states = [_diagnostic_state(rng.normal(size=(50, 3)), frame) for frame in range(400)]
+    displacements = list(rng.normal(size=(400, 50, 3)))
+    return states, displacements, [np.arange(50)] * 400
+
+
+def test_DG01_eta_separates_radial_transverse_and_isotropic_noise():
+    from embryo4d.eval.cv_diagnostics import eta_fingerprint
+
+    state = _diagnostic_state([[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0]])
+    radial = np.array([[1.0, 0, 0], [-1.0, 0, 0]])
+    tangent = np.array([[0.0, 1.0, 0], [0.0, -1.0, 0]])
+    moving = [np.array([0, 1])] * 2
+    rs = eta_fingerprint([state, state], [radial, -radial], moving)
+    ts = eta_fingerprint([state, state], [tangent, -tangent], moving)
+    assert rs["eta_par"] > 0.0 and rs["eta_perp"] == 0.0
+    assert ts["eta_perp"] > 0.0 and ts["eta_par"] == 0.0
+
+    states, dd, moving = _isotropic_diagnostic_fixture()
+    iso = eta_fingerprint(states, dd, moving)
+    assert iso["n_states"] == 400
+    assert iso["n_pairs"] > 1000
+    assert iso["eta_par"] == pytest.approx(1.0, abs=0.05)
+    assert iso["eta_perp"] == pytest.approx(1.0, abs=0.05)
+
+
+def test_DG02_eta_uses_per_axis_variance_and_whitens_only_displacement():
+    from embryo4d.eval.cv_diagnostics import eta_fingerprint
+
+    state = _diagnostic_state([[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0]])
+    dd = [np.array([[1., 2., 3.], [-1., -2., -3.]]), np.array([[-2., 1., 0.], [2., -1., 0.]])]
+    result = eta_fingerprint([state, state], dd, [np.array([0, 1])] * 2)
+    # Var(-2, 4) = 9 and mean(v_f) = (14/3 + 5/3) / 2.
+    assert result["eta_par"] == pytest.approx(27.0 / 19.0)
+    assert result["eta_perp"] == pytest.approx(42.0 / 19.0)
+
+    states, dd, moving = _isotropic_diagnostic_fixture()
+    shifted = eta_fingerprint(states, [part + [10., -10., 0.] for part in dd], moving)
+    assert shifted["eta_par"] == pytest.approx(1.0, abs=0.05)
+    assert shifted["eta_perp"] == pytest.approx(1.0, abs=0.05)
+    white = eta_fingerprint(states, dd, moving, whiten=True)
+    distorted = eta_fingerprint(states, [part * [1., 1., 3.] for part in dd], moving, whiten=True)
+    assert distorted["n_pairs"] == white["n_pairs"]
+    assert distorted["ratio"] == pytest.approx(white["ratio"], abs=0.02)
+
+
+def test_DG03_multistep_matches_truth_by_embryo_and_original_frame_number():
+    from dataclasses import replace
+
+    from embryo4d.eval.cv_diagnostics import multistep
+    from embryo4d.models.features import DT_MIN
+
+    start = _diagnostic_state([[-1, 0, 0], [1, 0, 0]], frame=80, t_min=60 * DT_MIN)
+    actual_h3 = replace(start, frame=83, t_min=63 * DT_MIN, pos=2 * start.pos)
+    perm = [1, 0]
+    shuffled_h3 = replace(
+        actual_h3, pos=actual_h3.pos[perm],
+        attrs=replace(
+            start.attrs, keys=tuple(start.attrs.keys[i] for i in perm),
+            generation=start.attrs.generation[perm], birth_t_min=start.attrs.birth_t_min[perm],
+            is_t0=start.attrs.is_t0[perm],
+        ),
+    )
+    unrelated = replace(start, embryo="other", frame=81)
+    later = replace(start, frame=85, t_min=65 * DT_MIN, pos=4 * start.pos)
+    seen = []
+
+    class FixedRollout:
+        def rollout_from(self, state, inputs, n_steps, seed, sampling_mode=None):
+            seen.append((n_steps, seed, sampling_mode))
+            return [
+                replace(state, frame=60 + h, t_min=(60 + h) * DT_MIN, pos=(1 + h) * start.pos)
+                for h in range(n_steps + 1)
+            ]
+
+    horizons = (0, 1, 3, 5)
+    thresholds = {"p01": 1.0, "p10": 3.0}
+    actual = multistep(FixedRollout(), [start, unrelated, actual_h3, later], start, horizons, (17, 18), thresholds)
+    shuffled = multistep(FixedRollout(), [start, unrelated, shuffled_h3, later], start, horizons, (17, 18), thresholds)
+    assert seen == [(5, 17, "full"), (5, 18, "full"), (5, 17, "all_mean")] * 2
+    assert actual[1]["truth_missing"] and actual[1]["truth"] is None
+    assert actual[0]["truth"] == actual[0]["samples"][0] == actual[0]["deterministic"]
+    assert actual[3]["truth"]["all"]["nn_mean"] == pytest.approx(4.0)
+    assert actual[5]["truth"]["all"]["nn_mean"] == pytest.approx(8.0)
+    assert actual == shuffled
+    for h in horizons:
+        assert actual[h]["t_min"] == pytest.approx(start.t_min + h * DT_MIN)
+
+
+def test_DG04_curvature_free_iv_recovers_synthetic_local_reversion():
+    from embryo4d.eval.cv_diagnostics import curvature_free_beta
+
+    rng = np.random.default_rng(20261202)
+    n_frames, n_cells = 1200, 8
+    keys = [f"cell-{i}" for i in range(n_cells)]
+    innovation = rng.normal(scale=0.3, size=(n_frames, n_cells, 3))
+    latent = np.zeros_like(innovation)
+    for k in range(1, n_frames):
+        latent[k] = 0.9 * latent[k - 1] + innovation[k]
+    trend = np.arange(n_frames)[:, None, None] * rng.normal(scale=0.03, size=(1, n_cells, 3))
+    observed = trend + latent + rng.normal(scale=0.2, size=latent.shape)
+    residual = observed - trend
+    rows = [
+        {
+            "embryo": "syn", "frame": k, "key": key, "d_prev": residual[k - 1, i],
+            "d_curr": residual[k, i], "d_next": residual[k + 1, i],
+        }
+        for k in range(1, n_frames - 1) for i, key in enumerate(keys)
+    ]
+    neighbors = {
+        ("syn", k): {key: tuple(other for other in keys if other != key)[:6] for key in keys}
+        for k in range(1, n_frames - 1)
+    }
+    actual = curvature_free_beta(rows, neighbors)
+    assert actual["beta"] == pytest.approx(-0.1, abs=0.02)
+    assert actual["n"] == (n_frames - 2) * n_cells and not actual["weak"]
+
+
+def test_DG05_division_screen_detects_order_and_joint_midpoint_errors():
+    from embryo4d.eval.cv_diagnostics import TruthDivision, division_screen
+    from embryo4d.models.features import DivisionRecord
+
+    state = _diagnostic_state([[-3, 0, 0], [3, 0, 0], [0, 0, 0]], frame=12, t_min=11.12)
+    truth = np.array([[-1, 0, 0], [1, 0, 0]], dtype=np.float64)
+    case = TruthDivision(
+        state=state, divisions=(DivisionRecord(11.5, "cell2", ("d1", "d2")),),
+        daughter_idx=0, observed=truth, other=state.pos[:2],
+        cutoffs={"p01": 0.5, "p10": 1.0, "sister_p05": 0.8},
+    )
+
+    class FixedDivision:
+        def __init__(self, positions):
+            self.positions = positions
+            self.calls = []
+
+        def sample_divisions_from_state(self, state, divisions, seed, *, mean=False, disappear=()):
+            self.calls.append((len(divisions), seed, mean))
+            return self.positions[:1], self.positions[1:]
+
+    exact, reversed_, shifted = (FixedDivision(pos) for pos in (truth, truth[::-1], truth + [0, 1, 0]))
+    result = division_screen(
+        {"exact": exact, "swapped": reversed_, "offset": shifted}, [case], ((10.0, 40.0),), seed=123,
+    )
+    exact_row = result["exact"][0]
+    assert exact_row["midpoint_error"] == exact_row["separation_error"] == exact_row["energy_score"] == 0.0
+    assert exact_row["spacing_lower_tail"] == 0.0
+    assert result["swapped"][0]["separation_error"] == pytest.approx(4.0)
+    assert result["swapped"][0]["direction_error_deg"] == pytest.approx(180.0)
+    assert result["offset"][0]["midpoint_error"] == pytest.approx(1.0)
+    assert result["offset"][0]["mean_midpoint_error"] == pytest.approx(1.0)
+    assert len(exact.calls) == 17 and exact.calls == reversed_.calls == shifted.calls
+
+
+def test_DG03_fold_diagnostics_score_holdout_and_calibrate_on_training_only():
+    from embryo4d.eval.cv_diagnostics import fold_diagnostics
+    from embryo4d.models.features import DT_MIN, apply_lineage_step
+
+    data = _small_data(["J", "H", "unused"], {"J": 2.0, "H": 1.0, "unused": 0.01})
+    data.traj_df["t_min"] = (data.traj_df["frame"] - 1) * DT_MIN
+    data.cells_df.loc[data.cells_df["birth_frame"] == 2, "birth_t_min"] = DT_MIN / 2
+    data.events_df.loc[:, "t_div_min"] = DT_MIN / 2
+    positions = data.traj_df.set_index(["embryo", "frame", "cell"])
+    for i, event in data.events_df.iterrows():
+        for prefix, frame, cell in (
+            ("mother_end", 1, "ABa"), ("d1_birth", 2, "ABal"), ("d2_birth", 2, "ABar"),
+        ):
+            columns = [f"{prefix}_{axis}" for axis in ("ap", "lr", "dv")]
+            data.events_df.loc[i, columns] = positions.loc[
+                (event["embryo"], frame, cell), ["ap", "lr", "dv"],
+            ].to_numpy(dtype=np.float64)
+
+    class ZeroAnchor:
+        def raw(self, state):
+            assert state.embryo == "H"
+            return np.zeros_like(state.pos), np.ones(len(state.pos), dtype=bool)
+
+    class ContractGenerator:
+        anchor = ZeroAnchor()
+        sampling_mode = "full"
+
+        def _make_rngs(self, seed):
+            return np.random.default_rng(seed)
+
+        def _step(self, state, divisions, disappear, rng, test_inputs, trace):
+            assert state.embryo == test_inputs.embryo == "H"
+            attrs, kept = apply_lineage_step(state.attrs, divisions, disappear)
+            dd = -0.1 * state.pos[kept]
+            pos = np.concatenate((state.pos[kept] + dd, np.zeros((len(divisions) * 2, 3))))
+            pos -= pos.mean(axis=0)
+            trace.update(kept_idx=kept, kept_new_idx=np.arange(len(kept)), delta_a=np.zeros_like(dd),
+                         dd_flow=dd, dd_det=np.zeros_like(dd), z=np.zeros_like(dd),
+                         pos_pre_pi=pos, pos_post_pi=pos, edge_miss=np.nan)
+            return replace(state, frame=state.frame + 1, t_min=state.t_min + DT_MIN, attrs=attrs, pos=pos)
+
+        def rollout_from(self, state, inputs, n_steps, seed, sampling_mode):
+            assert state.embryo == inputs.embryo == "H"
+            return [replace(state, frame=h, t_min=state.t_min + h * DT_MIN) for h in range(n_steps + 1)]
+
+        def sample_divisions_from_state(self, state, divisions, seed, *, mean=False, disappear=()):
+            assert state.embryo == "H" and len(divisions) == 1
+            return np.array([[0., 0., 0.]]), np.array([[1., 0., 0.]])
+
+    expected_seeds = np.random.default_rng(312 + 100).integers(0, 2**31, size=4).tolist()
+    unit = {"train_embryos": ["J"], "eval_embryos": ["H"], "cv_fold": 3}
+    result = fold_diagnostics(
+        data, unit, {"C_t0": ContractGenerator()}, diagnostics_seed=312,
+        kinds=("multistep", "division", "iv", "curvature"), division_limit=1,
+    )
+    audit = result["audit"]
+    assert audit["training_embryos"] == ["J"] and audit["eval_embryos"] == ["H"]
+    assert audit["multistep_seeds"] == expected_seeds
+    assert audit["available_division_count"] == audit["n_division_events"] == 1
+    # The closest pair in every J reference frame is 2 * sqrt(3) apart.
+    for thresholds in audit["nearest_neighbor_cutoffs"].values():
+        assert thresholds["p01"] == pytest.approx(2 * np.sqrt(3))
+    assert result["division"]["C_t0"][0]["n_divisions"] == 1
+    assert result["division"]["C_t0"][0]["fold"] == 3
+    assert result["multistep"]["C_t0"]["H"][1]["truth_missing"]
+    assert result["iv"]["0-20"]["all"]["beta_by_arm"]["C_t0"]["beta"] == pytest.approx(-0.1)
