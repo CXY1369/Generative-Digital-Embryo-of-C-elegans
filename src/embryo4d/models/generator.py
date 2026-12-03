@@ -22,7 +22,7 @@ from embryo4d.eval.anonymize import (
     CausalEvent,
 )
 from embryo4d.eval.harness_m2 import build_inner_split
-from embryo4d.models.division import DivisionOperator
+from embryo4d.models.division import DivisionAnchorSet, DivisionNet, DivisionOperator, build_division_anchor_set
 from embryo4d.models.anchor import T0_BIRTH_RULES, CausalAnchor, build_deviation_set, centered_anchor, loo_causal_anchors
 from embryo4d.models.features import (
     DT_MIN,
@@ -313,6 +313,7 @@ class M2Generator(BaseGenerator):
         self.noise_prior_fit: dict | None = None
         self.l2: L2Generator | None = None
         self.division_op: DivisionOperator | None = None
+        self.division_anchor_set: DivisionAnchorSet | None = None
         self.migration_plug: _L2VelocityMigration | None = None
         self.migration_op: MigrationOperator | None = None
         self.division_loss_curve: list[float] = []
@@ -388,6 +389,8 @@ class M2Generator(BaseGenerator):
                 raise ValueError("anchor_deviation requires migration_target='clean'")
         if self.division not in {"m2", "l2"}:
             raise ValueError(f"unsupported division: {self.division!r}")
+        if self.division_base != "mother_pos" and self.division != "m2":
+            raise ValueError("anchor-based division requires division='m2'")
         if expected_mode == "B1" and (self.division != "m2" or self.migration != "m2"):
             raise ValueError("B1-mode groups require division='m2' and migration='m2'")
         if expected_mode == "B2" and self.division == "m2" and self.group not in {"B2", "C2"}:
@@ -455,7 +458,15 @@ class M2Generator(BaseGenerator):
         }
         if self.cv_seed_base is not None:
             metadata["cv_seed_base"] = self.cv_seed_base
+        if self.division_base != "mother_pos":
+            if self.division_anchor_set is None:
+                raise ValueError("division_base metadata requires the fitted division anchors")
+            metadata.update(division_base=self.division_base, head=self._division_head(),
+                            dropped=self.division_anchor_set.dropped)
         return metadata
+
+    def _division_head(self) -> str:
+        return "sep_gauss" if self.division_base == "anchor_midpoint_sep_prior_v1" else "vmf"
 
     def _seed(self, config: int) -> int:
         return 20261130 + 10000 * GROUPS[self.group].generator_idx + 100 * self.fold_id + int(config)
@@ -563,8 +574,7 @@ class M2Generator(BaseGenerator):
         fit_start = time.perf_counter()
         self.repulsion_fit_result = None
         train_embryos, envelopes = self._validate_fit(train_tables, registration, mode, frame)
-        stage_b_switches = [switch for switch in self._stage_b_switches()
-                            if switch not in {"pi", "noise_prior", "edge_geometry", "loss_weighting"}]
+        stage_b_switches = [switch for switch in self._stage_b_switches() if switch == "reversion"]
         if stage_b_switches:
             raise ValueError(f"model switches require Stage B implementation: {', '.join(stage_b_switches)}")
         self.l2 = None
@@ -572,6 +582,7 @@ class M2Generator(BaseGenerator):
         self.anchor = None
         self.pi_params = None
         self.noise_prior_fit = None
+        self.division_anchor_set = None
         if self.division == "l2" or self.migration == "l2_velocity":
             self.l2 = L2Generator()
             self.l2.fit(train_tables, registration, mode, frame)
@@ -618,6 +629,10 @@ class M2Generator(BaseGenerator):
             self.division_op = None
         else:
             self.division_op = DivisionOperator(self.group, hidden=self.hidden)
+            division_options = {}
+            if self.division_base != "mother_pos":
+                self.division_anchor_set = build_division_anchor_set(training, train_tables, loo)
+                division_options.update(anchor_set=self.division_anchor_set, head=self._division_head())
             if self.division_weights is not None:
                 weight_path = Path(self.division_weights)
                 metadata_path = self._weight_metadata_path(weight_path)
@@ -632,9 +647,8 @@ class M2Generator(BaseGenerator):
                     if metadata.get(key) != value:
                         raise ValueError(f"division weight metadata mismatch for {key}: {metadata.get(key)!r} != {value!r}")
                 state_dict = torch.load(weight_path, map_location="cpu")
-                from embryo4d.models.division import DivisionNet
-
-                self.division_op.net = DivisionNet(self.group, hidden=self.hidden)
+                model_options = {"head": self._division_head()} if division_options else {}
+                self.division_op.net = DivisionNet(self.group, hidden=self.hidden, **model_options)
                 self.division_op.net.load_state_dict(state_dict)
                 self.division_op.net.eval()
             else:
@@ -643,6 +657,7 @@ class M2Generator(BaseGenerator):
                     sigma_aug_um=self.sigma_aug_um,
                     epochs=self.epochs_div,
                     seed=seed,
+                    **division_options,
                 )
 
         if self.migration == "m2":
@@ -767,10 +782,15 @@ class M2Generator(BaseGenerator):
         envelope_axes: np.ndarray,
         generator: torch.Generator,
         features=None,
+        *,
+        base_shift: np.ndarray | None = None,
+        sep_prior: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         assert self.division_op is not None
         mothers = np.asarray([frame.attrs.keys.index(record.mother_key) for record in divisions], dtype=np.int64)
         mother_pos = frame.pos[mothers]
+        if base_shift is not None:
+            mother_pos = mother_pos + base_shift
         if features is None:
             features = encode_frame(frame, self.group, envelope_axes, pos=frame.pos)
         mean = self.sampling_mode == "all_mean"
@@ -783,16 +803,11 @@ class M2Generator(BaseGenerator):
                 [record.mother_key in FIXED_IDENTITY_DIVISIONS for record in divisions],
                 dtype=bool,
             )
+        options = {"fixed_identity": fixed_identity} if fixed_identity is not None else {}
+        if sep_prior is not None:
+            options["sep_prior"] = sep_prior
         if not mean and delta_mask is None:
-            if fixed_identity is None:
-                return self.division_op.sample(features, mothers, mother_pos, generator)
-            return self.division_op.sample(
-                features,
-                mothers,
-                mother_pos,
-                generator,
-                fixed_identity=fixed_identity,
-            )
+            return self.division_op.sample(features, mothers, mother_pos, generator, **options)
         return self.division_op.sample(
             features,
             mothers,
@@ -800,8 +815,44 @@ class M2Generator(BaseGenerator):
             generator,
             mean=mean,
             delta_noise_mask=delta_mask,
-            **({"fixed_identity": fixed_identity} if fixed_identity is not None else {}),
+            **options,
         )
+
+    def _next_anchor(self, frame: FrameState, new_attrs, t_next: float) -> np.ndarray:
+        next_state = FrameState(
+            frame.embryo, frame.frame + 1, t_next, new_attrs,
+            np.zeros((len(new_attrs.keys), 3), dtype=np.float64),
+        )
+        return centered_anchor(self.anchor, next_state)[0]
+
+    def _division_anchor_options(self, frame, divisions, anchor_k, anchor_k1, n_kept):
+        mothers = [frame.attrs.keys.index(record.mother_key) for record in divisions]
+        a_mother = anchor_k[mothers]
+        a_first = anchor_k1[n_kept::2]
+        a_second = anchor_k1[n_kept + 1::2]
+        options = {"base_shift": 0.5 * ((a_first - a_mother) + (a_second - a_mother))}
+        if self.division_base == "anchor_midpoint_sep_prior_v1":
+            options["sep_prior"] = a_second - a_first
+        return options
+
+    def sample_divisions_from_state(
+        self, state: FrameState, divisions: list[DivisionRecord], seed: int, *,
+        mean: bool = False, disappear: Sequence[str] = (),
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Score only the causal division placement, before centering or projection."""
+        options = {}
+        if self.division_base != "mother_pos":
+            new_attrs, kept_idx = apply_lineage_step(state.attrs, divisions, list(disappear))
+            anchor_k = centered_anchor(self.anchor, state)[0]
+            anchor_k1 = self._next_anchor(state, new_attrs, state.t_min + DT_MIN)
+            options = self._division_anchor_options(state, divisions, anchor_k, anchor_k1, len(kept_idx))
+        original_mode = self.sampling_mode
+        try:
+            if mean:
+                self.sampling_mode = "all_mean"
+            return self._sample_m2_divisions(state, divisions, self.envelope_axes, self._make_rngs(seed).torch_rng, **options)
+        finally:
+            self.sampling_mode = original_mode
 
     def _sample_l2_divisions(
         self,
@@ -869,10 +920,17 @@ class M2Generator(BaseGenerator):
         features = None
         if divisions or len(frame.attrs.keys) > len(disappear):
             features = encode_frame(frame, self.group, self.envelope_axes, pos=frame.pos)
+        anchored_division = bool(divisions) and self.division_base != "mother_pos"
+        anchor_k1 = None
+        division_options = {}
+        if anchored_division:
+            new_attrs, kept_idx = apply_lineage_step(frame.attrs, divisions, disappear)
+            anchor_k1 = self._next_anchor(frame, new_attrs, (frame.frame + 1) * DT_MIN)
+            division_options = self._division_anchor_options(frame, divisions, anchor_k, anchor_k1, len(kept_idx))
         if divisions:
             if self.division == "m2":
                 first, second = self._sample_m2_divisions(
-                    frame, divisions, self.envelope_axes, rngs.torch_rng, features=features
+                    frame, divisions, self.envelope_axes, rngs.torch_rng, features=features, **division_options,
                 )
             else:
                 if test_inputs is None:
@@ -884,7 +942,8 @@ class M2Generator(BaseGenerator):
             first = np.empty((0, 3), dtype=np.float64)
             second = np.empty((0, 3), dtype=np.float64)
 
-        new_attrs, kept_idx = apply_lineage_step(frame.attrs, divisions, disappear)
+        if not anchored_division:
+            new_attrs, kept_idx = apply_lineage_step(frame.attrs, divisions, disappear)
         kept_pos = frame.pos[kept_idx]
         if trace is not None:
             trace.update(
@@ -908,15 +967,9 @@ class M2Generator(BaseGenerator):
                 z_scale = 0.0 if self.sampling_mode in {"migration_mean", "all_mean"} else 1.0
                 if self.migration_input == "anchor_deviation":
                     t_next = (frame.frame + 1) * DT_MIN
-                    next_anchor_state = FrameState(
-                        frame.embryo,
-                        frame.frame + 1,
-                        t_next,
-                        new_attrs,
-                        np.zeros((len(new_attrs.keys), 3), dtype=np.float64),
-                    )
                     assert anchor_k is not None
-                    anchor_k1, _ = centered_anchor(self.anchor, next_anchor_state)
+                    if anchor_k1 is None:
+                        anchor_k1 = self._next_anchor(frame, new_attrs, t_next)
                     anchor_delta = anchor_k1[:len(kept_idx)] - anchor_k[kept_idx]
                     rep = None
                     base_disp = None

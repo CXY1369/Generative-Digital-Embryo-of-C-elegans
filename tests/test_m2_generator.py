@@ -1400,3 +1400,47 @@ def test_GN07_rollout_uses_grid_and_a_fresh_event_cursor_and_restores_mode(repul
     with pytest.raises(RuntimeError, match="rollout interrupted"):
         gen.rollout_from(start, inputs, 1, seed, sampling_mode="all_mean")
     assert gen.sampling_mode == "full"
+
+
+def test_DV06_anchor_at_next_frame_precedes_division_and_preserves_daughter_order():
+    old_keys = ("ABa", "ABp", "EMS")
+    new_keys = ("EMS", "ABal", "ABar", "ABpl", "ABpr")
+    attrs = CellAttrs(old_keys, np.array([2, 2, 2]), np.zeros(3), np.ones(3, dtype=bool))
+    pos = np.asarray([[-3., 0., 0.], [1., 0., 0.], [2., 0., 0.]])
+    state = FrameState("E", 0, 0., attrs, pos)
+    a_0 = np.asarray([[-2., 0., 0.], [0., 0., 0.], [2., 0., 0.]])
+    a_1 = np.asarray([[0., 0., 0.], [2., -1., 0.], [-2., -1., 0.], [1., 1., 2.], [-1., 1., -2.]])
+    divisions = [
+        DivisionRecord(0.5, "ABa", ("ABal", "ABar")), DivisionRecord(0.5, "ABp", ("ABpl", "ABpr")),
+    ]
+    calls = []
+
+    class Source:
+        def raw(self, frame):
+            calls.append(("anchor", frame.frame, tuple(frame.attrs.keys)))
+            xyz = a_0 if frame.frame == 0 else a_1
+            return xyz, np.ones(len(xyz), dtype=bool)
+
+    class Division:
+        def sample(self, features, mothers, mother_pos, rng, *, sep_prior=None):
+            assert calls[-1] == ("anchor", 1, new_keys)
+            calls.append(("division", mothers.tolist()))
+            np.testing.assert_array_equal(mother_pos, [[-1., -1., 0.], [1., 1., 0.]])
+            np.testing.assert_array_equal(sep_prior, [[-4., 0., 0.], [-2., 0., -4.]])
+            return mother_pos - 0.5 * sep_prior, mother_pos + 0.5 * sep_prior
+
+    class Migration:
+        def sample(self, features, kept, rng, **kwargs):
+            return np.zeros((len(kept), 3))
+
+    gen = M2Generator(
+        "C2", "m2", "m2", 0, 57, [], migration_input="anchor_deviation",
+        division_base="anchor_midpoint_sep_prior_v1",
+    )
+    gen.anchor, gen.division_op, gen.migration_op = Source(), Division(), Migration()
+    result = gen._step(state, divisions, [], gen._make_rngs(13))
+    assert calls == [("anchor", 0, old_keys), ("anchor", 1, new_keys), ("division", [0, 1])]
+    assert result.attrs.keys == new_keys
+    expected = np.asarray([[0., 0., 0.], [1., -1., 0.], [-3., -1., 0.], [2., 1., 2.], [0., 1., -2.]])
+    expected -= expected.mean(axis=0)
+    np.testing.assert_array_equal(result.pos, expected)

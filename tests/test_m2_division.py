@@ -509,3 +509,282 @@ def test_m2_division_13_nll_curve_is_negative_mean_log_prob() -> None:
         params = op.net(tf, mother_rows)
         expected = float(-division_log_prob(params, delta, log_s, u, symmetric=False).mean())
     assert observed["total"] == pytest.approx(expected, rel=0.0, abs=1e-7)
+
+
+def _anchor_division_fixture():
+    import pandas as pd
+
+    from embryo4d.baselines.base import TrainTables
+    from embryo4d.models.anchor import SyntheticAnchor
+
+    before_keys = ("ABa", "ABp")
+    after_keys = ("ABar", "ABpl", "ABal", "ABpr")
+    before_pos = np.array([[-2., 0., 0.], [2., 0., 0.]])
+    after_pos = np.array([[-4., 0., 0.], [-1., 0., 0.], [2., 0., 0.], [3., 0., 0.]])
+    before = FrameState("syn", 9, 10., CellAttrs(before_keys, np.full(2, 2), np.full(2, np.nan), np.ones(2, bool)), before_pos)
+    after = FrameState("syn", 10, 11.39, CellAttrs(after_keys, np.full(4, 3), np.full(4, 11.39), np.zeros(4, bool)), after_pos)
+    base, _, _ = _synthetic_train("B2", 2)
+    train = dataclasses.replace(
+        base, frames=(before, after),
+        division=DivisionSamples(np.zeros(2, dtype=np.int64), np.arange(2), after_pos[[2, 1]], after_pos[[0, 3]]),
+    )
+    # Event order differs from sample order. ABal precedes ABar by identity and follows it by position.
+    events = pd.DataFrame({
+        "embryo": ["syn", "syn"], "mother_end_frame": [9, 9], "mother": ["ABp", "ABa"],
+        "daughter_1": ["ABpl", "ABal"], "daughter_2": ["ABpr", "ABar"],
+    })
+    tables = TrainTables(pd.DataFrame(), pd.DataFrame(), events, {"syn": 10})
+
+    class PartialSyntheticAnchor(SyntheticAnchor):
+        def raw(self, state):
+            values, in_table = super().raw(state)
+            return values, in_table & (np.asarray(state.attrs.keys) != "ABpr")
+
+    anchors = {
+        9: np.array([[5., 9., 0.], [7., 9., 0.], [0., 0., 0.], [0., 0., 0.], [0., 0., 0.], [0., 0., 0.]]),
+        10: np.array([[0., 0., 0.], [0., 0., 0.], [-3., 1., 0.], [1., 7., 2.], [5., 1., 0.], [9., 3., 2.]]),
+    }
+    return train, tables, {"syn": PartialSyntheticAnchor(anchors, before_keys + after_keys)}
+
+
+def test_dv01_division_anchor_set_matches_centered_anchors() -> None:
+    from embryo4d.models.division import build_division_anchor_set
+
+    result = build_division_anchor_set(*_anchor_division_fixture())
+    np.testing.assert_array_equal(result.base_shift, [[-1., -2., -1.], [1., 2., 1.]])
+    np.testing.assert_array_equal(result.sep_prior, [[-8., 0., 0.], [8., -4., 0.]])
+    np.testing.assert_array_equal(result.supervised, [True, False])
+    assert result.dropped == 1
+
+
+def test_dv02_anchor_midpoint_targets_are_clean_under_augmentation() -> None:
+    from embryo4d.models.division import DivisionAnchorSet
+
+    train = _multi_division_train()
+    selected = np.array([4, 0, 1])
+    base_shift = np.arange(18, dtype=np.float64).reshape(6, 3) / 2
+    anchors = DivisionAnchorSet(base_shift, np.zeros((6, 3)), np.ones(6, bool), 0)
+    batch = [
+        make_division_batch(train, selected, "A", sigma, np.random.default_rng(12), anchor_set=anchors)
+        for sigma in (0.0, 50.0)
+    ]
+    ordered = np.sort(selected)
+    mother = np.array([train.frames[train.division.frame_idx[i]].pos[train.division.mother_idx[i]] for i in ordered])
+    middle = 0.5 * (train.division.d_first[ordered] + train.division.d_second[ordered])
+    want = middle - (mother + base_shift[ordered])
+    np.testing.assert_allclose(batch[0][2].numpy(), want, rtol=0, atol=1e-6)
+    for clean, augmented in zip(batch[0][2:], batch[1][2:], strict=True):
+        assert torch.equal(clean, augmented)
+    assert not torch.equal(batch[0][0].x_rel, batch[1][0].x_rel)
+
+
+def test_dv03_sep_gauss_zero_residual_decodes_shifted_anchors(monkeypatch) -> None:
+    from embryo4d.models.division import SepGaussParams
+    from embryo4d.models.networks import collate_frames
+
+    train, _, _ = _synthetic_train("B2", 1)
+    state = train.frames[0]
+    op = DivisionOperator("B2")
+    op.net = DivisionNet("B2", head="sep_gauss")
+
+    def zero_residual(tf):
+        raw = torch.zeros((len(tf.x_rel), 12))
+        raw[:, 3:6] = -100.0
+        raw[:, 9:12] = -100.0
+        return raw
+
+    monkeypatch.setattr(op.net.backbone, "forward", zero_residual)
+    mother_idx = np.array([0, 3])
+    shifted_mother = state.pos[mother_idx] + [[0., 1., 2.], [3., 0., 1.]]
+    prior = np.array([[2., 0., 0.], [0., 4., -2.]])
+    feats = encode_frame(state, "B2", train.envelope_axes)
+    generator = torch.Generator().manual_seed(4)
+    with torch.no_grad():
+        params = op.net(collate_frames([feats], rows=[mother_idx]), torch.arange(2))
+    assert isinstance(params, SepGaussParams)
+    assert torch.equal(params.delta_logvar, torch.full((2, 3), -12.0))
+    assert torch.equal(params.sep_logvar, torch.full((2, 3), -12.0))
+    first, second = op.sample(feats, mother_idx, shifted_mother, generator, mean=True, sep_prior=prior)
+    np.testing.assert_array_equal(first, shifted_mother - 0.5 * prior)
+    np.testing.assert_array_equal(second, shifted_mother + 0.5 * prior)
+    with pytest.raises(ValueError, match="sep_prior"):
+        op.sample(feats, mother_idx, shifted_mother, generator)
+    reference_rng = torch.Generator().manual_seed(4)
+    expected_mid = shifted_mother + math.exp(-6.0) * torch.randn((2, 3), dtype=torch.float64, generator=reference_rng).numpy()
+    expected_sep = prior + math.exp(-6.0) * torch.randn((2, 3), dtype=torch.float64, generator=reference_rng).numpy()
+    assert torch.equal(generator.get_state(), reference_rng.get_state())
+    first, second = op.sample(feats, mother_idx, shifted_mother, torch.Generator().manual_seed(4), sep_prior=prior)
+    np.testing.assert_allclose(first, expected_mid - 0.5 * expected_sep, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(second, expected_mid + 0.5 * expected_sep, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize(("group", "saved"), [("A", False), ("C2", False), ("B2", True), ("C2", True)])
+def test_dv04_vmf_keeps_legacy_weights_batches_samples_and_rng(group, saved) -> None:
+    from embryo4d.models.networks import Backbone, collate_frames
+
+    train, _, _ = _synthetic_train(group, 4, seed=11)
+    torch.manual_seed(42)
+    old = Backbone(group, 12)
+    old_init_rng = torch.random.get_rng_state()
+    torch.manual_seed(42)
+    net = DivisionNet(group, head="vmf")
+    assert torch.equal(torch.random.get_rng_state(), old_init_rng)
+    for key, value in old.state_dict().items():
+        assert torch.equal(net.state_dict()[f"backbone.{key}"], value)
+    if saved:
+        weights = Path(__file__).resolve().parents[1] / "runs/run_m2_probe_v2/weights_20261127_230000"
+        saved_state = torch.load(weights / f"div_{group}_c50.pt", map_location="cpu", weights_only=True)
+        old.load_state_dict({key.removeprefix("backbone."): value for key, value in saved_state.items()})
+        net.load_state_dict(saved_state)
+
+    graph = GROUPS[group].graph
+    indices = np.array([3, 0, 2])
+    ordered = np.sort(indices)
+    augmentation = 0.75
+    old_rng = np.random.default_rng(41)
+    new_rng = np.random.default_rng(41)
+    expected_features = []
+    for index in ordered:
+        state = train.frames[index]
+        noisy = state.pos + old_rng.normal(0.0, augmentation, size=state.pos.shape)
+        expected_features.append(encode_frame(state, group, train.envelope_axes, pos=noisy))
+    tf = collate_frames(expected_features, rows=None if graph else [np.array([0])] * len(ordered))
+    rows = torch.arange(len(ordered)) * (len(train.frames[0].pos) if graph else 1)
+    mother = torch.as_tensor(np.array([train.frames[i].pos[0] for i in ordered]), dtype=torch.float32)
+    first = torch.as_tensor(train.division.d_first[ordered], dtype=torch.float32)
+    second = torch.as_tensor(train.division.d_second[ordered], dtype=torch.float32)
+    vector = second - first
+    length = vector.norm(dim=-1)
+    batch = make_division_batch(train, indices, group, augmentation, new_rng)
+    for field in dataclasses.fields(tf):
+        want, got = getattr(tf, field.name), getattr(batch[0], field.name)
+        assert got is None if want is None else torch.equal(got, want)
+    for got, want in zip(batch[1:], (rows, 0.5 * (first + second) - mother, torch.log(length), vector / length[:, None]), strict=True):
+        assert torch.equal(got, want)
+    assert old_rng.bit_generator.state == new_rng.bit_generator.state
+
+    state = train.frames[0]
+    feats = encode_frame(state, group, train.envelope_axes)
+    mother_idx = np.array([3, 0])
+    mother_pos = state.pos[mother_idx]
+    tf = collate_frames([feats], rows=None if graph else [mother_idx])
+    rows = torch.as_tensor(mother_idx) if graph else torch.arange(len(mother_idx))
+    with torch.no_grad():
+        raw = old(tf)[rows]
+    delta_mu = raw[:, :3].double()
+    delta_logvar = raw[:, 3:6].clamp(-12., 6.).double()
+    logs_mu = raw[:, 6].double()
+    logs_logvar = raw[:, 7].clamp(-12., 6.).double()
+    direction_raw = raw[:, 8:11]
+    mu = (direction_raw / direction_raw.norm(dim=-1, keepdim=True).clamp(min=1e-12)).double()
+    kappa = (torch.nn.functional.softplus(raw[:, 11]) + 1e-3).double()
+    before = torch.Generator().manual_seed(43)
+    after = torch.Generator().manual_seed(43)
+    delta_noise = torch.randn((2, 3), dtype=torch.float64, generator=before)
+    logs_noise = torch.randn(2, dtype=torch.float64, generator=before)
+    direction = sample_vmf(mu, kappa, before)
+    if GROUPS[group].symmetric:
+        direction[torch.rand(2, dtype=torch.float64, generator=before) < 0.5] *= -1
+    delta = delta_mu + torch.exp(0.5 * delta_logvar) * delta_noise
+    separation = torch.exp(logs_mu + torch.exp(0.5 * logs_logvar) * logs_noise)[:, None] * direction
+    op = DivisionOperator(group)
+    op.net = net
+    got_first, got_second = op.sample(feats, mother_idx, mother_pos, after)
+    np.testing.assert_array_equal(got_first, (torch.as_tensor(mother_pos) + delta - 0.5 * separation).numpy())
+    np.testing.assert_array_equal(got_second, (torch.as_tensor(mother_pos) + delta + 0.5 * separation).numpy())
+    assert torch.equal(before.get_state(), after.get_state())
+
+
+def test_dv05_supervision_filters_before_division_batching(monkeypatch) -> None:
+    from embryo4d.models import division
+
+    train, tables, sources = _anchor_division_fixture()
+    anchors = division.build_division_anchor_set(train, tables, sources)
+    assert anchors.supervised.tolist() == [True, False]
+    real_batches = division.division_batches
+    seen = []
+
+    def record_batches(*args, **kwargs):
+        batches = real_batches(*args, **kwargs)
+        seen.extend(batches)
+        return batches
+
+    monkeypatch.setattr(division, "division_batches", record_batches)
+    op = DivisionOperator("B2", hidden=8)
+    op.fit(train, 0.0, 1, seed=5, batch_size=1, anchor_set=anchors)
+    assert len(seen) == math.ceil(anchors.supervised.sum() / 1)
+    np.testing.assert_array_equal(np.concatenate(seen), [0])
+    assert anchors.dropped == 1
+    empty = dataclasses.replace(anchors, supervised=np.zeros(2, bool), dropped=2)
+    with pytest.raises(ValueError, match="no supervised division"):
+        op.fit(train, 0.0, 1, seed=5, batch_size=1, anchor_set=empty)
+
+
+def test_dv06b_ordered_daughters_are_resolved_by_event_identity() -> None:
+    import pandas as pd
+
+    from embryo4d.models.division import build_division_anchor_set
+
+    train, tables, sources = _anchor_division_fixture()
+    base = build_division_anchor_set(train, tables, sources)
+    assert train.frames[1].attrs.keys.index("ABal") > train.frames[1].attrs.keys.index("ABar")
+    np.testing.assert_array_equal(base.sep_prior, [[-8., 0., 0.], [8., -4., 0.]])
+    missing = dataclasses.replace(tables, events=tables.events.iloc[:1])
+    with pytest.raises(ValueError, match="event"):
+        build_division_anchor_set(train, missing, sources)
+    duplicate = dataclasses.replace(tables, events=pd.concat([tables.events, tables.events.iloc[1:]]))
+    with pytest.raises(ValueError, match="event"):
+        build_division_anchor_set(train, duplicate, sources)
+    unknown = tables.events.copy()
+    unknown.loc[1, "daughter_1"] = "missing"
+    with pytest.raises(ValueError, match="daughter"):
+        build_division_anchor_set(train, dataclasses.replace(tables, events=unknown), sources)
+    swapped = dataclasses.replace(train.division, d_first=train.division.d_second, d_second=train.division.d_first)
+    with pytest.raises(ValueError, match="position"):
+        build_division_anchor_set(dataclasses.replace(train, division=swapped), tables, sources)
+
+
+def test_dv07_sep_gauss_fit_learns_constant_ordered_separation_residual(monkeypatch) -> None:
+    from embryo4d.models import division
+
+    count = 256
+    base, _, _ = _synthetic_train("B2", 1)
+    original = base.frames[0]
+    frames = tuple(dataclasses.replace(original, frame=i) for i in range(count))
+    midpoints = np.repeat(original.pos[[0]], count, axis=0)
+    angle = np.linspace(0, 2 * np.pi, count, endpoint=False)
+    prior = np.column_stack((2.0 * np.cos(angle), 3.0 * np.sin(angle), np.ones(count)))
+    residual = np.array([1., 0., 0.])
+    true_sep = prior + residual
+    train = dataclasses.replace(base, frames=frames, division=DivisionSamples(
+        np.arange(count), np.zeros(count, dtype=np.int64), midpoints - 0.5 * true_sep, midpoints + 0.5 * true_sep,
+    ))
+    anchors = division.DivisionAnchorSet(np.zeros((count, 3)), prior, np.ones(count, bool), 0)
+    real_batch = division.make_division_batch
+    seen = []
+
+    def record_batch(train, sample_idx, *args, **kwargs):
+        batch = real_batch(train, sample_idx, *args, **kwargs)
+        ordered = np.sort(sample_idx)
+        seen.append((ordered, batch[-1].detach().numpy().copy()))
+        return batch
+
+    monkeypatch.setattr(division, "make_division_batch", record_batch)
+    op = DivisionOperator("B2", hidden=32)
+    losses = op.fit(train, 0.0, 20, seed=71, batch_size=32, anchor_set=anchors, head="sep_gauss")
+    assert len(losses) == 20 and np.isfinite(losses).all()
+    assert len(seen) == 20 * count // 32
+    for selected, actual in seen:
+        expected = (train.division.d_second[selected] - train.division.d_first[selected]) - prior[selected]
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-6)
+    tf, rows, *_ = real_batch(train, np.arange(count), "B2", 0.0, np.random.default_rng(5), anchor_set=anchors, head="sep_gauss")
+    with torch.no_grad():
+        params = op.net(tf, rows)
+    assert np.linalg.norm(params.sep_mu.numpy().mean(axis=0) - residual) < 0.2
+    feats = encode_frame(original, "B2", train.envelope_axes)
+    first, second = op.sample(
+        feats, train.division.mother_idx, midpoints, torch.Generator().manual_seed(12), mean=True, sep_prior=prior,
+    )
+    actual_sep = second - first
+    np.testing.assert_allclose(actual_sep, prior + params.sep_mu.numpy(), rtol=0, atol=1e-7)
+    assert np.linalg.norm(actual_sep - true_sep, axis=1).mean() < 0.3
