@@ -1444,3 +1444,117 @@ def test_DV06_anchor_at_next_frame_precedes_division_and_preserves_daughter_orde
     expected = np.asarray([[0., 0., 0.], [1., -1., 0.], [-3., -1., 0.], [2., 1., 2.], [0., 1., -2.]])
     expected -= expected.mean(axis=0)
     np.testing.assert_array_equal(result.pos, expected)
+
+
+def _hand_deterministic_terms(pos, center_anchor, moving, kappa, r0, alpha):
+    force = np.zeros_like(pos)
+    # The test fixture has fewer than seven cells, so its full kNN(6) graph is complete.
+    for i in range(len(pos)):
+        for j in range(i + 1, len(pos)):
+            dx = pos[i] - pos[j]
+            r = np.linalg.norm(dx)
+            if 1e-6 < r < r0:
+                contribution = (1. - r / r0) ** 2 * dx / r
+                force[i] += contribution
+                force[j] -= contribution
+    rep = alpha * force[moving]
+    rev = -kappa * (pos[moving] - pos.mean(axis=0) - center_anchor[moving])
+    for term in (rep, rev):
+        size = np.linalg.norm(term, axis=1)
+        over = size > r0 / 2.0
+        term[over] *= (r0 / 2.0 / size[over])[:, None]
+    return rep, rev
+
+
+def test_RV05_DE07_real_fit_calibrates_n1_after_t1_and_adds_base_once(repulsion_bundle, monkeypatch, tmp_path):
+    from embryo4d.models import generator, migration
+    from embryo4d.models.anchor import build_deviation_set
+
+    all_embryos, original_tables, reg = repulsion_bundle
+    times = np.array([0, 1, 72, 73, 74, 75], dtype=float) * DT_MIN
+    traj = original_tables.trajectories.copy()
+    traj["t_min"] = times[traj["frame"].to_numpy()]
+    axes = ["ap", "lr", "dv"]
+    template = np.column_stack((np.arange(5.) - 2., np.zeros((5, 2))))
+    shift = np.array([[-0.11, 0.14, 0.05], [0.08, 0.21, -0.15], [0.24, -0.13, 0.08],
+                      [0.05, -0.05, 0.09], [-0.26, -0.17, -0.07]])
+    events = original_tables.events.copy()
+    for embryo_no, embryo in enumerate(reg["train_embryos"]):
+        sign = 1. if embryo_no == 0 else -1.
+        for frame_id in range(2, 6):
+            select = (traj["embryo"] == embryo) & (traj["frame"] == frame_id)
+            traj.loc[select, axes] = template + sign * 0.8 ** (frame_id - 2) * shift
+        birth = traj[(traj["embryo"] == embryo) & (traj["frame"] == 2)].set_index("cell")
+        for prefix, daughter in (("d1_birth", "ABa"), ("d2_birth", "ABp")):
+            events.loc[events["embryo"] == embryo, [f"{prefix}_{axis}" for axis in axes]] = birth.loc[daughter, axes].to_numpy()
+    tables = dataclasses.replace(original_tables, trajectories=traj, events=events)
+    bundle = all_embryos, tables, reg
+    training = build_training_set(tables, reg["train_envelopes"])
+    loo = loo_causal_anchors(tables, "median_beff_v1")
+    original = build_deviation_set(training, loo)
+    cached = _fake_repulsion_fit(generator.fit_inputs(training, loo, tables.events))
+    path = tmp_path / "u14.json"
+    path.write_text(json.dumps(cached.to_json()), encoding="utf-8")
+    calibrated = []
+    batches = []
+    fit_lambda, make_batch = generator.fit_lambda, migration.make_migration_batch
+
+    def record_lambda(train, deviation, moving):
+        calibrated.append(deviation)
+        return fit_lambda(train, deviation, moving)
+
+    def record_batch(*args, **kwargs):
+        batches.append(kwargs["deviation"])
+        return make_batch(*args, **kwargs)
+
+    monkeypatch.setattr(generator, "fit_lambda", record_lambda)
+    monkeypatch.setattr(migration, "make_migration_batch", record_batch)
+    gen = _repulsion_gen(
+        bundle, 56, t0_birth="median_beff_v1", repulsion_fit=str(path),
+        edge_geometry="dynamic_proposal_v1", reversion="kappa_piecewise_v1", noise_prior="bond_precision_v1",
+    )
+    _fit_repulsion_gen(gen, bundle)
+    assert len(gen.migration_loss_curve) == 1 and np.isfinite(gen.migration_loss_curve[0])
+    assert len(calibrated) == 1 and batches
+    nodes, values = zip(*sorted(gen.kappa_fit_result["kappa_table"].items()), strict=True)
+    total = np.zeros_like(original.delta_d)
+    t1 = np.zeros_like(total)
+    for frame_id, state in enumerate(training.frames):
+        rows = np.flatnonzero(training.migration.frame_idx == frame_id)
+        if not len(rows):
+            continue
+        moving = training.migration.cell_idx[rows]
+        raw = loo[state.embryo].raw(state)[0]
+        anchor = raw - raw.mean(axis=0)
+        rep, rev = _hand_deterministic_terms(state.pos, anchor, moving, np.interp(state.t_min, nodes, values), 4., cached.alpha)
+        total[rows] = rep + rev
+        t1[rows] = rev
+    assert np.any(np.abs(t1) > 1e-9)
+    for used in [*calibrated, *batches]:
+        np.testing.assert_allclose(used.delta_d, original.delta_d - total, rtol=0., atol=1e-12)
+        np.testing.assert_allclose(used.det_disp, total, rtol=0., atol=1e-12)
+
+    true_state = next(frame for frame in training.frames if frame.frame == 4)
+    state = dataclasses.replace(true_state, frame=74)
+    moving = np.arange(len(state.pos))
+    calls = []
+    sample = gen.migration_op.sample
+
+    def record_sample(*args, **kwargs):
+        calls.append(kwargs["base_disp"].copy())
+        return sample(*args, **kwargs)
+
+    monkeypatch.setattr(gen.migration_op, "sample", record_sample)
+    trace = {}
+    actual = gen._step(state, [], [], gen._make_rngs(13), trace=trace)
+    a0 = gen.anchor.raw(state)[0]
+    n1 = FrameState(state.embryo, 75, 75 * DT_MIN, state.attrs, state.pos)
+    a1 = gen.anchor.raw(n1)[0]
+    anchor_delta = (a1 - a1.mean(axis=0)) - (a0 - a0.mean(axis=0))
+    rep, rev = _hand_deterministic_terms(
+        state.pos, a0 - a0.mean(axis=0), moving, np.interp(state.t_min, nodes, values), 4., cached.alpha,
+    )
+    np.testing.assert_allclose(calls[0], anchor_delta + rep + rev, rtol=0., atol=1e-12)
+    np.testing.assert_allclose(trace["dd_det"], rep + rev, rtol=0., atol=1e-12)
+    raw = state.pos + anchor_delta + trace["dd_flow"] + rep + rev
+    np.testing.assert_allclose(actual.pos, raw - raw.mean(axis=0), rtol=0., atol=1e-12)

@@ -50,11 +50,13 @@ from embryo4d.models.repulsion import (
     _pairs_from_neighbors,
     fit_inputs,
     fit_repulsion,
+    r0_at,
     repulsion_displacement,
     residual_deviation,
     undirected_knn_pairs,
 )
 from embryo4d.models.noise_prior import NOISE_PRIOR_FORM, W_CUT, fit_lambda
+from embryo4d.models.reversion import REVERSION_FORM, WINDOWS, fit_kappa, reversion_displacement, reversion_residual
 
 if TYPE_CHECKING:
     from embryo4d.models.exclusion import ExclusionParams
@@ -311,6 +313,7 @@ class M2Generator(BaseGenerator):
         self.anchor: CausalAnchor | None = None
         self.pi_params: ExclusionParams | None = None
         self.noise_prior_fit: dict | None = None
+        self.kappa_fit_result: dict | None = None
         self.l2: L2Generator | None = None
         self.division_op: DivisionOperator | None = None
         self.division_anchor_set: DivisionAnchorSet | None = None
@@ -545,6 +548,13 @@ class M2Generator(BaseGenerator):
             }
         if self.edge_geometry != "static":
             metadata["edge_geometry"] = self.edge_geometry
+        if self.reversion != "none":
+            if self.kappa_fit_result is None:
+                raise ValueError("reversion metadata requires fitted kappa")
+            metadata["reversion"] = {
+                "form": REVERSION_FORM, "kappa_table": self.kappa_fit_result["kappa_table"],
+                "windows": [list(window) for window in WINDOWS],
+            }
         if self.loss_weighting == TIME_WINDOW_WEIGHTING:
             if self.migration_op is None or self.migration_op.loss_weighting_table is None:
                 raise ValueError("time-window metadata requires the fitted frame weights")
@@ -574,14 +584,12 @@ class M2Generator(BaseGenerator):
         fit_start = time.perf_counter()
         self.repulsion_fit_result = None
         train_embryos, envelopes = self._validate_fit(train_tables, registration, mode, frame)
-        stage_b_switches = [switch for switch in self._stage_b_switches() if switch == "reversion"]
-        if stage_b_switches:
-            raise ValueError(f"model switches require Stage B implementation: {', '.join(stage_b_switches)}")
         self.l2 = None
         self.migration_plug = None
         self.anchor = None
         self.pi_params = None
         self.noise_prior_fit = None
+        self.kappa_fit_result = None
         self.division_anchor_set = None
         if self.division == "l2" or self.migration == "l2_velocity":
             self.l2 = L2Generator()
@@ -619,7 +627,14 @@ class M2Generator(BaseGenerator):
                 if result.stop_reasons:
                     raise RepulsionStop(", ".join(result.stop_reasons))
                 self.repulsion_fit_result = result
-                deviation_train = residual_deviation(training, deviation_train, result.params())
+                if self.reversion != "none":
+                    deviation_train = residual_deviation(training, deviation_train, result.params(), recompute_sigma=False)
+                    self.kappa_fit_result = fit_kappa(training, loo)
+                    deviation_train = reversion_residual(
+                        training, deviation_train, self.kappa_fit_result["kappa_table"], loo, result.params(),
+                    )
+                else:
+                    deviation_train = residual_deviation(training, deviation_train, result.params())
                 if self.pi != "none":
                     from embryo4d.models.exclusion import exclusion_params_from_fit
 
@@ -902,6 +917,20 @@ class M2Generator(BaseGenerator):
             mig_rng = torch.Generator().manual_seed(mig_seed)
         return _SampleRngs(torch_rng, np_rng, mig_rng)
 
+    def _deterministic_displacement(
+        self, frame: FrameState, moving_idx: np.ndarray, anchor: np.ndarray,
+    ) -> np.ndarray | None:
+        if self.repulsion_fit_result is None:
+            return None
+        params = self.repulsion_fit_result.params()
+        displacement, _ = repulsion_displacement(frame.pos, frame.t_min, moving_idx, params)
+        if self.kappa_fit_result is not None:
+            displacement = displacement + reversion_displacement(
+                frame.pos, anchor, frame.t_min, moving_idx, self.kappa_fit_result["kappa_table"],
+                r0_at(params, frame.t_min),
+            )
+        return displacement
+
     def _step(
         self,
         frame: FrameState,
@@ -971,16 +1000,14 @@ class M2Generator(BaseGenerator):
                     if anchor_k1 is None:
                         anchor_k1 = self._next_anchor(frame, new_attrs, t_next)
                     anchor_delta = anchor_k1[:len(kept_idx)] - anchor_k[kept_idx]
-                    rep = None
+                    deterministic = None
                     base_disp = None
                     options = {}
                     if self.edge_geometry != "static":
-                        assert self.repulsion_fit_result is not None
-                        rep, _ = repulsion_displacement(
-                            frame.pos, frame.t_min, kept_idx, self.repulsion_fit_result.params(),
-                        )
-                        base_disp = rep.copy()
-                        base_disp[kept_idx] = anchor_delta + rep[kept_idx]
+                        deterministic = self._deterministic_displacement(frame, kept_idx, anchor_k)
+                        assert deterministic is not None
+                        base_disp = deterministic.copy()
+                        base_disp[kept_idx] = anchor_delta + deterministic[kept_idx]
                         options["base_disp"] = base_disp
                     if self.noise_prior != "none":
                         options["pos_full"] = frame.pos
@@ -1005,14 +1032,12 @@ class M2Generator(BaseGenerator):
                             if len(proposed_edges):
                                 missed = sum(tuple(pair) not in fixed_edges for pair in proposed_edges)
                                 trace["edge_miss"] = missed / len(proposed_edges)
-                    if rep is None and self.repulsion_fit_result is not None:
-                        rep, _ = repulsion_displacement(
-                            frame.pos, frame.t_min, kept_idx, self.repulsion_fit_result.params(),
-                        )
-                    if rep is not None:
-                        dd = dd + rep[kept_idx]
+                    if deterministic is None and self.repulsion_fit_result is not None:
+                        deterministic = self._deterministic_displacement(frame, kept_idx, anchor_k)
+                    if deterministic is not None:
+                        dd = dd + deterministic[kept_idx]
                         if trace is not None:
-                            trace["dd_det"] = rep[kept_idx].copy()
+                            trace["dd_det"] = deterministic[kept_idx].copy()
                     kept_pos = kept_pos + anchor_delta + dd
                 else:
                     dd = self.migration_op.sample(
