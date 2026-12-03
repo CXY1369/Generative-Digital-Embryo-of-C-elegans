@@ -1084,7 +1084,7 @@ def test_m2_generator_GN01_new_model_switches_require_ct0(repulsion_bundle, swit
         )
 
 
-def test_m2_generator_GN01_ct0_whitelist_accepts_chains_and_requires_repulsion(repulsion_bundle):
+def test_m2_generator_GN01_ct0_whitelist_accepts_chains_and_requires_repulsion(repulsion_bundle, monkeypatch, tmp_path):
     _, tables, registration = repulsion_bundle
     ct0 = {"t0_birth": "median_beff_v1"}
     for switches in (
@@ -1098,8 +1098,33 @@ def test_m2_generator_GN01_ct0_whitelist_accepts_chains_and_requires_repulsion(r
         _repulsion_gen(repulsion_bundle, 56, **ct0, pi="short_range_exclusion_v1", repulsion="none")._validate_fit(
             tables, registration, "B2", "centered",
         )
-    with pytest.raises(ValueError, match="Stage B implementation: pi"):
-        _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, 56, **ct0, pi="short_range_exclusion_v1"), repulsion_bundle)
+    from embryo4d.models import exclusion, generator
+
+    # Reuse a checked U14 fixture. The short trajectories cannot fill U14's time bins.
+    training = build_training_set(tables, registration["train_envelopes"])
+    loo = loo_causal_anchors(tables, "median_beff_v1")
+    repulsion = _fake_repulsion_fit(generator.fit_inputs(training, loo, tables.events))
+    cache = tmp_path / "repulsion_fit.json"
+    cache.write_text(json.dumps(repulsion.to_json()), encoding="utf-8")
+
+    project = exclusion.apply_exclusion
+    movements = []
+
+    def record(pos, *args, **kwargs):
+        output, stats = project(pos, *args, **kwargs)
+        movements.append((stats["n_moved_cells"], np.max(np.abs(output - pos))))
+        return output, stats
+
+    monkeypatch.setattr(exclusion, "apply_exclusion", record)
+    gen = _repulsion_gen(
+        repulsion_bundle, 56, **ct0, pi="short_range_exclusion_v1", repulsion_fit=str(cache),
+    )
+    _fit_repulsion_gen(gen, repulsion_bundle)
+    assert len(gen.migration_loss_curve) == len(gen.division_loss_curve) == 1
+    assert any(count > 0 and distance > 1e-9 for count, distance in movements)
+    weights = gen._expected_migration_metadata(registration["train_embryos"], gen.migration_op.sigma_z, repulsion)
+    assert weights["pi"]["r_table"] == {"mid_t_min": [0., 200.], "d_um": [4., 4.]}
+    assert "pi" not in gen._expected_weight_metadata(registration["train_embryos"])
 
 
 @pytest.mark.parametrize(("controls", "migration_seed", "division_seed"), [

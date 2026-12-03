@@ -6,7 +6,7 @@ import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
 import pandas as pd
@@ -49,6 +49,9 @@ from embryo4d.models.repulsion import (
     repulsion_displacement,
     residual_deviation,
 )
+
+if TYPE_CHECKING:
+    from embryo4d.models.exclusion import ExclusionParams
 
 V107_MIG_META_KEYS = {
     "t0_birth", "pi", "noise_prior", "edge_geometry", "reversion",
@@ -300,6 +303,7 @@ class M2Generator(BaseGenerator):
         )
         self.repulsion_fit_result: RepulsionFit | None = None
         self.anchor: CausalAnchor | None = None
+        self.pi_params: ExclusionParams | None = None
         self.l2: L2Generator | None = None
         self.division_op: DivisionOperator | None = None
         self.migration_plug: _L2VelocityMigration | None = None
@@ -509,6 +513,10 @@ class M2Generator(BaseGenerator):
             metadata["seed_config"] = self.seed_config
         if self.cv_seed_base is not None:
             metadata["cv_seed_base"] = self.cv_seed_base
+        if self.pi != "none":
+            if self.pi_params is None:
+                raise ValueError("pi metadata requires the fitted exclusion parameters")
+            metadata["pi"] = self.pi_params.metadata()
         return metadata
 
     @staticmethod
@@ -534,12 +542,13 @@ class M2Generator(BaseGenerator):
         fit_start = time.perf_counter()
         self.repulsion_fit_result = None
         train_embryos, envelopes = self._validate_fit(train_tables, registration, mode, frame)
-        stage_b_switches = self._stage_b_switches()
+        stage_b_switches = [switch for switch in self._stage_b_switches() if switch != "pi"]
         if stage_b_switches:
             raise ValueError(f"model switches require Stage B implementation: {', '.join(stage_b_switches)}")
         self.l2 = None
         self.migration_plug = None
         self.anchor = None
+        self.pi_params = None
         if self.division == "l2" or self.migration == "l2_velocity":
             self.l2 = L2Generator()
             self.l2.fit(train_tables, registration, mode, frame)
@@ -577,6 +586,10 @@ class M2Generator(BaseGenerator):
                     raise RepulsionStop(", ".join(result.stop_reasons))
                 self.repulsion_fit_result = result
                 deviation_train = residual_deviation(training, deviation_train, result.params())
+                if self.pi != "none":
+                    from embryo4d.models.exclusion import exclusion_params_from_fit
+
+                    self.pi_params = exclusion_params_from_fit(result)
         seed = self._division_seed()
         if self.division != "m2":
             self.division_op = None
@@ -616,6 +629,11 @@ class M2Generator(BaseGenerator):
                 deviation_input=self.migration_input == "anchor_deviation",
                 edge_deviation=self.edge_deviation,
             )
+            if self.pi_params is not None:
+                from embryo4d.models.exclusion import sisters_by_train_frame
+
+                self.migration_op.exclusion = self.pi_params
+                self.migration_op.sisters_by_frame = sisters_by_train_frame(training, train_tables)
             if self.migration_weights is not None:
                 weight_path = Path(self.migration_weights)
                 metadata_path = self._weight_metadata_path(weight_path)
@@ -879,6 +897,11 @@ class M2Generator(BaseGenerator):
         raw_pos = np.concatenate([kept_pos, daughter_pos], axis=0)
         pos = raw_pos - raw_pos.mean(axis=0, keepdims=True)
         t_next = (frame.frame + 1) * DT_MIN
+        if self.pi_params is not None:
+            from embryo4d.models.exclusion import apply_exclusion, birth_sister_pairs_sampled
+
+            skip = birth_sister_pairs_sampled(len(kept_idx), len(divisions))
+            pos, _ = apply_exclusion(pos, t_next, self.pi_params, skip)
         return FrameState(frame.embryo, frame.frame + 1, t_next, new_attrs, pos)
 
     def rollout_trajectory(self, test_inputs: B2TestInputs, seed: int) -> list[FrameState]:

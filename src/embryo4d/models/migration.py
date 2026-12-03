@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Callable
+from typing import TYPE_CHECKING, Callable, Mapping
 
 import numpy as np
 import torch
@@ -25,6 +25,9 @@ from embryo4d.models.features import (
     torch_frame_features,
 )
 from embryo4d.models.networks import HIDDEN_DIM, Backbone, TorchFeatures, collate_frames
+
+if TYPE_CHECKING:
+    from embryo4d.models.exclusion import ExclusionParams
 
 
 MIGRATION_BATCH_SIZE = 4096
@@ -118,6 +121,8 @@ def make_migration_batch(
     target_mode: str = "clean",
     deviation: DeviationSet | None = None,
     return_row_frame: bool = False,
+    exclusion: ExclusionParams | None = None,
+    sisters_by_frame: Mapping[int, np.ndarray] | None = None,
 ) -> _MigrationBatch | tuple[*_MigrationBatch, torch.Tensor]:
     """Construct one deterministic migration batch.
 
@@ -131,6 +136,8 @@ def make_migration_batch(
         raise ValueError(f"group {group} requires mode {GROUPS[group].mode}, got {train.mode}")
     if return_row_frame and not GROUPS[group].graph:
         raise ValueError("return_row_frame requires a graph group")
+    if exclusion is not None and not GROUPS[group].graph:
+        raise ValueError("exclusion requires a graph group")
     batch = np.asarray(batch, dtype=np.int64)
     sigma_z = train.sigma_z if deviation is None else deviation.sigma_z
     if GROUPS[group].graph:
@@ -154,6 +161,12 @@ def make_migration_batch(
             else:
                 noise = np.zeros_like(state.pos)
                 pos = state.pos
+            if exclusion is not None:
+                from embryo4d.models.exclusion import apply_exclusion
+
+                pos = pos - pos.mean(axis=0)
+                skip = None if sisters_by_frame is None else sisters_by_frame.get(int(frame_idx))
+                pos, _ = apply_exclusion(pos, state.t_min, exclusion, skip)
             feat = encode_frame(state, group, train.envelope_axes, pos=pos)
             feats.append(feat)
             cells = moving_by_frame.get(int(frame_idx), np.empty(0, dtype=np.int64))
@@ -348,6 +361,8 @@ class MigrationOperator:
         self.net: MigrationNet | None = None
         self.sigma_z = np.zeros(3, dtype=np.float64)
         self.epoch_seconds: list[float] = []
+        self.exclusion: ExclusionParams | None = None
+        self.sisters_by_frame: Mapping[int, np.ndarray] | None = None
 
     def fit(
         self,
@@ -398,6 +413,9 @@ class MigrationOperator:
         self.epoch_seconds = []
         self.net.train()
         frame_candidates = np.unique(train.migration.frame_idx)
+        batch_options = {}
+        if self.exclusion is not None:
+            batch_options.update(exclusion=self.exclusion, sisters_by_frame=self.sisters_by_frame)
         for epoch in range(int(epochs)):
             epoch_start = time.perf_counter()
             perm = rng.permutation(frame_candidates if GROUPS[self.group].graph else len(train.migration.frame_idx))
@@ -408,11 +426,12 @@ class MigrationOperator:
                 if loss_weighting == "frame":
                     tf, extra, moving_rows, delta, tau, z, row_frame = make_migration_batch(
                         train, batch, self.group, sigma_aug_um, rng, target_mode=target_mode,
-                        deviation=deviation, return_row_frame=True,
+                        deviation=deviation, return_row_frame=True, **batch_options,
                     )
                 else:
                     tf, extra, moving_rows, delta, tau, z = make_migration_batch(
-                        train, batch, self.group, sigma_aug_um, rng, target_mode=target_mode, deviation=deviation
+                        train, batch, self.group, sigma_aug_um, rng, target_mode=target_mode,
+                        deviation=deviation, **batch_options,
                     )
                     row_frame = None
                 del tau
