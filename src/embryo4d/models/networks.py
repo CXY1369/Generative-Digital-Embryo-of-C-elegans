@@ -181,6 +181,7 @@ class MessagePassingNet(nn.Module):
 
     def forward(
         self, h0: torch.Tensor, x_rel: torch.Tensor, nbr: torch.Tensor, node_dev: torch.Tensor | None = None,
+        edge_pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.edge_deviation != (node_dev is not None):
             raise ValueError("node_dev must be given iff edge_deviation is True")
@@ -189,7 +190,9 @@ class MessagePassingNet(nn.Module):
         h = self.inp(h0)
         mask = nbr >= 0
         idx = nbr.clamp(min=0)
-        dx, dist, ddev = self.edge_geometry(x_rel, nbr, node_dev)
+        if edge_pos is not None and edge_pos.shape != x_rel.shape:
+            raise ValueError("edge_pos must align with node coordinates")
+        dx, dist, ddev = self.edge_geometry(x_rel if edge_pos is None else edge_pos, nbr, node_dev)
         k_eff = mask.sum(dim=1, keepdim=True).clamp(min=1).to(h.dtype)
         for edge_mlp, node_mlp in zip(self.edge_mlps, self.node_mlps):
             hi = h[:, None, :].expand(-1, idx.shape[1], -1)
@@ -222,7 +225,9 @@ class Backbone(nn.Module):
         else:
             self.net = CellMLP(net_in_dim, out_dim, hidden=hidden)
 
-    def forward(self, tf: TorchFeatures, extra: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self, tf: TorchFeatures, extra: torch.Tensor | None = None, edge_pos: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         h0 = self.encoder(tf)
         if self.extra_dim == 0:
             if extra is not None:
@@ -239,7 +244,11 @@ class Backbone(nn.Module):
             if tf.nbr is None:
                 raise ValueError("graph group requires nbr")
             node_dev = extra[:, -3:] if self.edge_deviation else None
-            return self.net(h0, tf.x_rel, tf.nbr, node_dev)
+            if edge_pos is None:
+                return self.net(h0, tf.x_rel, tf.nbr, node_dev)
+            return self.net(h0, tf.x_rel, tf.nbr, node_dev, edge_pos=edge_pos)
+        if edge_pos is not None:
+            raise ValueError("edge_pos requires a graph group")
         if tf.nbr is not None:
             raise ValueError("non-graph group must not receive nbr")
         return self.net(h0)

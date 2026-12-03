@@ -47,10 +47,12 @@ from embryo4d.models.repulsion import (
     REPULSION_FORM,
     RepulsionFit,
     RepulsionStop,
+    _pairs_from_neighbors,
     fit_inputs,
     fit_repulsion,
     repulsion_displacement,
     residual_deviation,
+    undirected_knn_pairs,
 )
 from embryo4d.models.noise_prior import NOISE_PRIOR_FORM, W_CUT, fit_lambda
 
@@ -530,6 +532,8 @@ class M2Generator(BaseGenerator):
                 "rho_target": self.noise_prior_fit["rho_target"], "lambda_curve": self.noise_prior_fit["curve"],
                 "knn": KNN_K, "w_cut": W_CUT, "graph": "full_frame_filtered",
             }
+        if self.edge_geometry != "static":
+            metadata["edge_geometry"] = self.edge_geometry
         if self.loss_weighting == TIME_WINDOW_WEIGHTING:
             if self.migration_op is None or self.migration_op.loss_weighting_table is None:
                 raise ValueError("time-window metadata requires the fitted frame weights")
@@ -560,7 +564,7 @@ class M2Generator(BaseGenerator):
         self.repulsion_fit_result = None
         train_embryos, envelopes = self._validate_fit(train_tables, registration, mode, frame)
         stage_b_switches = [switch for switch in self._stage_b_switches()
-                            if switch not in {"pi", "noise_prior", "loss_weighting"}]
+                            if switch not in {"pi", "noise_prior", "edge_geometry", "loss_weighting"}]
         if stage_b_switches:
             raise ValueError(f"model switches require Stage B implementation: {', '.join(stage_b_switches)}")
         self.l2 = None
@@ -648,6 +652,7 @@ class M2Generator(BaseGenerator):
                 deviation_input=self.migration_input == "anchor_deviation",
                 edge_deviation=self.edge_deviation,
             )
+            self.migration_op.dynamic_edges = self.edge_geometry != "static"
             if self.noise_prior != "none":
                 assert deviation_train is not None
                 self.noise_prior_fit = fit_lambda(training, deviation_train, _moving_cells_by_frame(training))
@@ -853,6 +858,7 @@ class M2Generator(BaseGenerator):
         disappear: list[str],
         rngs: _SampleRngs,
         test_inputs: B2TestInputs | None = None,
+        trace: dict | None = None,
     ) -> FrameState:
         """Advance one frame, reading all lineage and positions from frame k."""
         anchor_k = None
@@ -880,13 +886,23 @@ class M2Generator(BaseGenerator):
 
         new_attrs, kept_idx = apply_lineage_step(frame.attrs, divisions, disappear)
         kept_pos = frame.pos[kept_idx]
+        if trace is not None:
+            trace.update(
+                kept_idx=kept_idx.copy(), kept_new_idx=np.arange(len(kept_idx)),
+                z=np.zeros_like(kept_pos), delta_a=np.zeros_like(kept_pos),
+                dd_flow=np.zeros_like(kept_pos), dd_det=np.zeros_like(kept_pos),
+                edge_miss=float("nan"), pi_stats=None,
+            )
         if len(kept_idx):
             if self.migration == "l2_velocity":
                 if test_inputs is None:
                     raise ValueError("test_inputs is required for l2_velocity migration")
                 assert self.migration_plug is not None
                 kept_keys = [frame.attrs.keys[int(i)] for i in kept_idx]
-                kept_pos = kept_pos + self.migration_plug.displacement(kept_keys, test_inputs.cell_lifespans)
+                dd = self.migration_plug.displacement(kept_keys, test_inputs.cell_lifespans)
+                kept_pos = kept_pos + dd
+                if trace is not None:
+                    trace["dd_flow"] = dd.copy()
             else:
                 assert self.migration_op is not None and rngs.mig_rng is not None and features is not None
                 z_scale = 0.0 if self.sampling_mode in {"migration_mean", "all_mean"} else 1.0
@@ -901,22 +917,59 @@ class M2Generator(BaseGenerator):
                     )
                     assert anchor_k is not None
                     anchor_k1, _ = centered_anchor(self.anchor, next_anchor_state)
+                    anchor_delta = anchor_k1[:len(kept_idx)] - anchor_k[kept_idx]
+                    rep = None
+                    base_disp = None
+                    options = {}
+                    if self.edge_geometry != "static":
+                        assert self.repulsion_fit_result is not None
+                        rep, _ = repulsion_displacement(
+                            frame.pos, frame.t_min, kept_idx, self.repulsion_fit_result.params(),
+                        )
+                        base_disp = rep.copy()
+                        base_disp[kept_idx] = anchor_delta + rep[kept_idx]
+                        options["base_disp"] = base_disp
+                    if self.noise_prior != "none":
+                        options["pos_full"] = frame.pos
+                    if trace is not None:
+                        options["return_z"] = True
                     dd = self.migration_op.sample(
                         features,
                         kept_idx,
                         rngs.mig_rng,
                         z_scale=z_scale,
                         anchor_cen=anchor_k,
-                        **({"pos_full": frame.pos} if self.noise_prior != "none" else {}),
+                        **options,
                     )
-                    if self.repulsion_fit_result is not None:
+                    if trace is not None:
+                        dd, z = dd
+                        trace.update(z=z.copy(), delta_a=anchor_delta.copy(), dd_flow=dd.copy())
+                        if base_disp is not None:
+                            proposal = features.x_rel + base_disp
+                            proposal[kept_idx] += dd
+                            proposed_edges = undirected_knn_pairs(proposal)
+                            fixed_edges = set(map(tuple, _pairs_from_neighbors(features.nbr)))
+                            if len(proposed_edges):
+                                missed = sum(tuple(pair) not in fixed_edges for pair in proposed_edges)
+                                trace["edge_miss"] = missed / len(proposed_edges)
+                    if rep is None and self.repulsion_fit_result is not None:
                         rep, _ = repulsion_displacement(
                             frame.pos, frame.t_min, kept_idx, self.repulsion_fit_result.params(),
                         )
+                    if rep is not None:
                         dd = dd + rep[kept_idx]
-                    kept_pos = kept_pos + (anchor_k1[:len(kept_idx)] - anchor_k[kept_idx]) + dd
+                        if trace is not None:
+                            trace["dd_det"] = rep[kept_idx].copy()
+                    kept_pos = kept_pos + anchor_delta + dd
                 else:
-                    kept_pos = kept_pos + self.migration_op.sample(features, kept_idx, rngs.mig_rng, z_scale=z_scale)
+                    dd = self.migration_op.sample(
+                        features, kept_idx, rngs.mig_rng, z_scale=z_scale,
+                        **({"return_z": True} if trace is not None else {}),
+                    )
+                    if trace is not None:
+                        dd, z = dd
+                        trace.update(z=z.copy(), dd_flow=dd.copy())
+                    kept_pos = kept_pos + dd
         daughter_pos = (
             np.stack([first, second], axis=1).reshape((-1, 3))
             if divisions
@@ -925,12 +978,49 @@ class M2Generator(BaseGenerator):
         raw_pos = np.concatenate([kept_pos, daughter_pos], axis=0)
         pos = raw_pos - raw_pos.mean(axis=0, keepdims=True)
         t_next = (frame.frame + 1) * DT_MIN
+        if trace is not None:
+            trace["pos_pre_pi"] = pos.copy()
         if self.pi_params is not None:
             from embryo4d.models.exclusion import apply_exclusion, birth_sister_pairs_sampled
 
             skip = birth_sister_pairs_sampled(len(kept_idx), len(divisions))
-            pos, _ = apply_exclusion(pos, t_next, self.pi_params, skip)
+            pos, stats = apply_exclusion(pos, t_next, self.pi_params, skip)
+            if trace is not None:
+                trace["pi_stats"] = stats
+        if trace is not None:
+            trace["pos_post_pi"] = pos.copy()
         return FrameState(frame.embryo, frame.frame + 1, t_next, new_attrs, pos)
+
+    def rollout_from(
+        self, start_state: FrameState, test_inputs: B2TestInputs, n_steps: int, seed: int,
+        sampling_mode: str | None = None,
+    ) -> list[FrameState]:
+        """Start a new rollout at a true frame, using grid indices for generated frames."""
+        grid0 = int(round(start_state.t_min / DT_MIN))
+        start_time = grid0 * DT_MIN
+        if abs(start_state.t_min - start_time) > 1e-6:
+            raise ValueError("rollout_from start time must lie on the DT_MIN grid")
+        if n_steps < 0:
+            raise ValueError("rollout_from requires nonnegative n_steps")
+        frame = FrameState(
+            start_state.embryo, grid0, start_time, start_state.attrs,
+            start_state.pos - start_state.pos.mean(axis=0),
+        )
+        trajectory = [frame]
+        rngs = self._make_rngs(seed)
+        cursor = B2EventCursor(test_inputs)
+        cursor.pop_until(start_time)
+        original_mode = self.sampling_mode
+        try:
+            if sampling_mode is not None:
+                self.sampling_mode = sampling_mode
+            for grid in range(grid0, grid0 + n_steps):
+                divisions, disappear = cursor.pop_until((grid + 1) * DT_MIN)
+                frame = self._step(frame, divisions, disappear, rngs, test_inputs)
+                trajectory.append(frame)
+        finally:
+            self.sampling_mode = original_mode
+        return trajectory
 
     def rollout_trajectory(self, test_inputs: B2TestInputs, seed: int) -> list[FrameState]:
         if self.group not in GROUPS:

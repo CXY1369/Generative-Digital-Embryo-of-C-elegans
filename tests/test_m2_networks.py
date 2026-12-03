@@ -197,3 +197,49 @@ def test_m2_networks_N5_neighbor_output_uses_edge_deviation() -> None:
     node_dev[1, 0] = 1.
     changed = net(h0, x_rel, nbr, node_dev)
     assert not torch.allclose(baseline[0], changed[0])
+
+
+def _de_network_inputs():
+    x = torch.tensor([[0., 0., 0.], [1., 3., 2.], [3., 0., 1.], [-2., 1., 3.],
+                      [0., 2., -1.], [2., -1., 1.], [4., 1., 2.], [0., -2., -1.]])
+    h0 = torch.linspace(-1., 1., 8 * 5).reshape(8, 5)
+    nbr = torch.tensor([[(i + j) % 8 for j in range(1, 7)] for i in range(8)])
+    node_dev = torch.linspace(-0.3, 0.9, 8 * 3).reshape(8, 3)
+    return h0, x, nbr, node_dev
+
+
+def test_DE01_static_edges_match_archived_output():
+    from pathlib import Path
+
+    h0, x, nbr, node_dev = _de_network_inputs()
+    torch.manual_seed(20261202)
+    model = MessagePassingNet(5, 3, hidden=8, edge_deviation=True)
+    golden = torch.load(Path(__file__).parent / "fixtures/m2_de01_df0bccf.pt", weights_only=True)
+    assert torch.equal(model(h0, x, nbr, node_dev, edge_pos=None), golden)
+    assert torch.equal(model(h0, x, nbr, node_dev, edge_pos=x), golden)
+
+
+def test_DE02_dynamic_geometry_leaves_node_positions_and_deviations_unchanged(monkeypatch):
+    h0, x, nbr, node_dev = _de_network_inputs()
+    model = MessagePassingNet(5, 3, hidden=8, edge_deviation=True)
+    original_x = x.clone()
+    proposal = x.clone()
+    proposal[0] += torch.tensor([1., 1., -2.])
+    seen = []
+    geometry = model.edge_geometry
+
+    def record(edge_coord, indices, deviation):
+        calc = geometry(edge_coord, indices, deviation)
+        seen.append((edge_coord.clone(), indices.clone(), deviation.clone(), calc))
+        return calc
+
+    monkeypatch.setattr(model, "edge_geometry", record)
+    model(h0, x, nbr, node_dev)
+    model(h0, x, nbr, node_dev, edge_pos=proposal)
+    assert torch.equal(seen[1][0], proposal)
+    assert torch.equal(seen[0][1], seen[1][1])
+    assert torch.equal(seen[0][2], seen[1][2])
+    assert not torch.equal(seen[0][3][0], seen[1][3][0])
+    assert not torch.equal(seen[0][3][1], seen[1][3][1])
+    assert torch.equal(seen[0][3][2], seen[1][3][2])
+    assert torch.equal(x, original_x)

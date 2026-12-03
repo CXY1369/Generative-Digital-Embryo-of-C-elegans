@@ -1237,3 +1237,148 @@ def test_NB06_batch_and_sampling_use_the_same_bond_noise_without_legacy_draws(mo
     np.testing.assert_array_equal(snapshot[-1][2], eps_sample.numpy())
     with pytest.raises(ValueError, match="pos_full"):
         op._sample_torch(tf, cells, torch.Generator().manual_seed(993))
+
+
+class _EndpointRng:
+    def __init__(self, seed=41):
+        self.rng = np.random.default_rng(seed)
+
+    def uniform(self, *args):
+        return 1.0
+
+    def __getattr__(self, name):
+        return getattr(self.rng, name)
+
+
+def _de_endpoint_training():
+    from embryo4d.baselines.base import prepare_train_tables
+
+    train = _train("C2", n_frames=2)
+    trajectories = pd.DataFrame([
+        ("syn", key, frame.frame, frame.t_min, *point)
+        for frame, offset in zip(train.frames, ([10., -2., 31.], [-3., 9., 11.]), strict=True)
+        for key, point in zip(frame.attrs.keys, frame.pos + offset, strict=True)
+    ], columns=["embryo", "cell", "frame", "t_min", "ap", "lr", "dv"])
+    cells = pd.DataFrame({"embryo": ["syn"] * 8, "cell": train.frames[0].attrs.keys})
+    events = pd.DataFrame({"embryo": pd.Series(dtype=str), "birth_frame": pd.Series(dtype=int)})
+    tables = prepare_train_tables(trajectories, cells, events, ["syn"], "centered", "B2")
+    clean = [
+        table[["ap", "lr", "dv"]].to_numpy()
+        for _, table in tables.trajectories.groupby("frame", sort=True)
+    ]
+    moving = np.arange(6)
+    migration = MigrationSamples(np.zeros(len(moving), dtype=int), moving, clean[1][moving] - clean[0][moving])
+    train = dataclasses.replace(
+        train, frames=tuple(dataclasses.replace(frame, pos=xyz) for frame, xyz in zip(train.frames, clean, strict=True)),
+        migration=migration, sigma_z=migration.delta.std(axis=0),
+    )
+    delta_a = np.arange(len(moving) * 3).reshape(-1, 3) / 40.0
+    det_disp = np.tile([0.06, -0.2, 0.11], (len(moving), 1))
+    supervision = np.array([True] * 5 + [False])
+    deviation = DeviationSet(
+        tuple(np.zeros_like(pos) for pos in clean), migration.delta - delta_a - det_disp,
+        supervision, train.sigma_z, {}, delta_a=delta_a, det_disp=det_disp,
+    )
+    return train, clean, moving, deviation
+
+
+@pytest.mark.parametrize("sigma_aug", [0., 0.5], ids=["DE03-no-augmentation", "DE04-augmentation"])
+def test_DE03_DE04_proposal_at_endpoint_preserves_only_encoder_offset(sigma_aug):
+    train, clean, moving, deviation = _de_endpoint_training()
+    packed = make_migration_batch(
+        train, np.array([0]), "C2", sigma_aug, _EndpointRng(),
+        deviation=deviation, return_row_frame=True, dynamic_edges=True, return_edge_pos=True,
+    )
+    tf, _, supervised_rows, _, tau, _, row_frame, edge_pos = packed
+    assert torch.equal(tau, torch.ones(5))
+    assert torch.equal(row_frame, torch.zeros(5, dtype=torch.long))
+    assert torch.equal(supervised_rows, torch.arange(5))
+    jitter = np.random.default_rng(41).normal(0., sigma_aug, size=clean[0].shape) if sigma_aug else 0.
+    encoder = clean[0] + jitter
+    encoder -= encoder.mean(axis=0)
+    expected = clean[1][moving] + encoder[moving] - clean[0][moving]
+    np.testing.assert_allclose(tf.x_rel.numpy(), encoder, rtol=0., atol=2e-7)
+    np.testing.assert_allclose(edge_pos.numpy()[moving], expected, rtol=0., atol=1e-6)
+    assert edge_pos.dtype == torch.float32
+
+
+def test_DE04b_DE05_proposals_include_pi_offsets_and_all_moving_cells():
+    from embryo4d.models.exclusion import ExclusionParams
+
+    train, clean, moving, deviation = _de_endpoint_training()
+    args = (train, np.array([0]), "C2", 0., _EndpointRng())
+    base = make_migration_batch(*args, deviation=deviation)[0]
+    params = ExclusionParams(np.array([0., 10.]), np.array([5., 5.]))
+    result = make_migration_batch(
+        train, np.array([0]), "C2", 0., _EndpointRng(), deviation=deviation,
+        exclusion=params, dynamic_edges=True, return_edge_pos=True,
+    )
+    tf, _, rows, _, _, _, proposal = result
+    assert not torch.equal(tf.x_rel, base.x_rel)
+    assert np.any(deviation.det_disp != 0.0)
+    assert 5 not in rows
+    expected = tf.x_rel.numpy()[moving] + clean[1][moving] - clean[0][moving]
+    np.testing.assert_allclose(proposal.numpy()[moving], expected, rtol=0.0, atol=1e-6)
+    assert torch.equal(tf.x_rel[6:], proposal[6:])
+    assert not torch.equal(tf.x_rel[5], proposal[5])
+    with pytest.raises(ValueError, match="delta_a"):
+        make_migration_batch(
+            train, np.array([0]), "C2", 0., _EndpointRng(),
+            deviation=dataclasses.replace(deviation, delta_a=None), dynamic_edges=True,
+        )
+
+
+def test_DE02_batch_does_not_modify_encoded_node_positions(monkeypatch):
+    from embryo4d.models import migration
+
+    train, _, _, deviation = _de_endpoint_training()
+    original = migration.encode_frame
+    seen = []
+
+    def snapshot(*args, **kwargs):
+        features = original(*args, **kwargs)
+        seen.append((features, features.x_rel.copy()))
+        return features
+
+    monkeypatch.setattr(migration, "encode_frame", snapshot)
+    packed = make_migration_batch(
+        train, np.array([0]), "C2", 0., _EndpointRng(), deviation=deviation,
+        dynamic_edges=True, return_edge_pos=True,
+    )
+    features, positions = seen[0]
+    np.testing.assert_array_equal(features.x_rel, positions)
+    assert not torch.equal(packed[0].x_rel, packed[-1])
+
+
+def test_DE06_dynamic_sampling_uses_float32_edges_and_float64_flow(monkeypatch):
+    train = _train("C2", n_frames=2)
+    moving = np.arange(len(train.frames[0].pos))
+    deviation = dataclasses.replace(
+        _deviation_for(train), delta_a=np.zeros_like(train.migration.delta),
+        det_disp=np.zeros_like(train.migration.delta),
+    )
+    op = MigrationOperator("C2", hidden=8, deviation_input=True, edge_deviation=True)
+    op.dynamic_edges = True
+    losses = op.fit(train, 0., epochs=1, seed=30, deviation=deviation)
+    assert len(losses) == 1 and np.isfinite(losses[0])
+    frame = train.frames[0]
+    first = collate_frames([encode_frame(frame, "C2", train.envelope_axes)])
+    second = collate_frames([encode_frame(frame, "C2", train.envelope_axes, pos=frame.pos + [10., -20., 30.])])
+    offsets = np.zeros_like(frame.pos)
+    offsets[moving] = np.tile([0.1, 0.2, -0.3], (len(moving), 1))
+    original = op.net.forward
+    edge_inputs = []
+
+    def record(tf, extra, *, edge_pos=None):
+        assert edge_pos.dtype == torch.float32
+        edge_inputs.append(edge_pos.clone())
+        return original(tf, extra, edge_pos=edge_pos)
+
+    monkeypatch.setattr(op.net, "forward", record)
+    opt = {"anchor_cen": deviation.anchor_cen[0], "base_disp": offsets}
+    a = op._sample_torch(first, moving, torch.Generator().manual_seed(1), **opt)
+    b = op._sample_torch(second, moving, torch.Generator().manual_seed(1), **opt)
+    assert a.dtype == b.dtype == torch.float64
+    assert all(pos.dtype == torch.float32 for pos in edge_inputs)
+    assert not torch.equal(edge_inputs[0], edge_inputs[-1])
+    torch.testing.assert_close(a, b, rtol=0.0, atol=1e-6)

@@ -57,8 +57,10 @@ class MigrationNet(nn.Module):
         self.extra_dim = (5 if GROUPS[group].graph else 4) + (3 if self.deviation_input else 0)
         self.backbone = Backbone(group, out_dim=3, hidden=hidden, extra_dim=self.extra_dim, edge_deviation=edge_deviation)
 
-    def forward(self, tf: TorchFeatures, extra: torch.Tensor) -> torch.Tensor:
-        return self.backbone(tf, extra)
+    def forward(
+        self, tf: TorchFeatures, extra: torch.Tensor, edge_pos: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.backbone(tf, extra) if edge_pos is None else self.backbone(tf, extra, edge_pos=edge_pos)
 
 
 def _sigma_tensor(sigma_z: np.ndarray, device: torch.device | None = None) -> torch.Tensor:
@@ -112,6 +114,15 @@ def _make_extra(
 _MigrationBatch = tuple[TorchFeatures, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
 
+def proposal_edge_positions(
+    x_rel: torch.Tensor, moving_idx: np.ndarray, base_disp: torch.Tensor, y: torch.Tensor,
+) -> torch.Tensor:
+    """Displace moving rows by the deterministic base and the current flow bridge."""
+    y_full = torch.zeros_like(base_disp)
+    y_full[moving_idx] = y.to(dtype=base_disp.dtype)
+    return x_rel + (base_disp + y_full).to(dtype=x_rel.dtype)
+
+
 def make_migration_batch(
     train: TrainingSet,
     batch: np.ndarray,
@@ -125,7 +136,9 @@ def make_migration_batch(
     exclusion: ExclusionParams | None = None,
     sisters_by_frame: Mapping[int, np.ndarray] | None = None,
     noise_lambda: float = 0.0,
-) -> _MigrationBatch | tuple[*_MigrationBatch, torch.Tensor]:
+    dynamic_edges: bool = False,
+    return_edge_pos: bool = False,
+) -> _MigrationBatch | tuple[*_MigrationBatch, torch.Tensor] | tuple[*_MigrationBatch, torch.Tensor, torch.Tensor]:
     """Construct one deterministic migration batch.
 
     A/B batches contain migration sample indices; C batches contain frame indices.
@@ -142,6 +155,11 @@ def make_migration_batch(
         raise ValueError("exclusion requires a graph group")
     if noise_lambda != 0.0 and not GROUPS[group].graph:
         raise ValueError("bond noise requires a graph group")
+    if dynamic_edges and (not GROUPS[group].graph or deviation is None
+                          or deviation.delta_a is None or deviation.det_disp is None):
+        raise ValueError("dynamic edges require a graph group and deviation delta_a and det_disp")
+    if return_edge_pos and not dynamic_edges:
+        raise ValueError("return_edge_pos requires dynamic edges")
     batch = np.asarray(batch, dtype=np.int64)
     sigma_z = train.sigma_z if deviation is None else deviation.sigma_z
     if GROUPS[group].graph:
@@ -150,6 +168,7 @@ def make_migration_batch(
         rows_by_frame = _migration_rows_by_frame(train)
         feats: list[FrameFeatures] = []
         extras: list[torch.Tensor] = []
+        edge_positions: list[torch.Tensor] = []
         moving_rows: list[int] = []
         row_frame: list[int] = []
         deltas: list[np.ndarray] = []
@@ -197,7 +216,15 @@ def make_migration_batch(
             z_full[cells] = torch.as_tensor(z_f, dtype=torch.float32)
             delta_full[cells] = torch.as_tensor(delta_f, dtype=torch.float32)
             is_moving[cells] = True
-            extra_f, _ = _make_extra(tau_f_t, z_full, delta_full, sigma_z, is_moving)
+            extra_f, y_tau_full = _make_extra(tau_f_t, z_full, delta_full, sigma_z, is_moving)
+            if dynamic_edges:
+                rows_f = [rows_by_frame[int(frame_idx)][int(cell)] for cell in cells]
+                assert deviation.delta_a is not None and deviation.det_disp is not None
+                base = torch.zeros((len(feat.x_rel), 3), dtype=torch.float64)
+                base[cells] = torch.as_tensor(deviation.delta_a[rows_f] + deviation.det_disp[rows_f])
+                x_copy = torch.from_numpy(feat.x_rel.copy())
+                proposal = proposal_edge_positions(x_copy, cells, base, y_tau_full[cells])
+                edge_positions.append(proposal.to(dtype=torch.float32))
             if deviation is not None:
                 d = (feat.x_rel - deviation.anchor_cen[int(frame_idx)]) / POS_SCALE_UM
                 extra_f = torch.cat([extra_f, torch.as_tensor(d, dtype=torch.float32)], dim=1)
@@ -233,7 +260,9 @@ def make_migration_batch(
             all_z = all_z[selected]
         result = (tf, extra, torch.as_tensor(moving_rows, dtype=torch.int64), all_delta, all_tau, all_z)
         if return_row_frame:
-            return (*result, torch.as_tensor(row_frame, dtype=torch.int64))
+            result = (*result, torch.as_tensor(row_frame, dtype=torch.int64))
+        if return_edge_pos:
+            result = (*result, torch.cat(edge_positions, dim=0))
         return result
 
     ordered = np.lexsort((batch, train.migration.frame_idx[batch]))
@@ -398,6 +427,7 @@ class MigrationOperator:
         self.exclusion: ExclusionParams | None = None
         self.sisters_by_frame: Mapping[int, np.ndarray] | None = None
         self.noise_lambda = 0.0
+        self.dynamic_edges = False
         self.frame_weight: np.ndarray | None = None
         self.loss_weighting_table: dict | None = None
 
@@ -460,6 +490,8 @@ class MigrationOperator:
             batch_options.update(exclusion=self.exclusion, sisters_by_frame=self.sisters_by_frame)
         if self.noise_lambda != 0.0:
             batch_options["noise_lambda"] = self.noise_lambda
+        if self.dynamic_edges:
+            batch_options.update(dynamic_edges=True, return_edge_pos=True)
         for epoch in range(int(epochs)):
             epoch_start = time.perf_counter()
             perm = rng.permutation(frame_candidates if GROUPS[self.group].graph else len(train.migration.frame_idx))
@@ -468,18 +500,21 @@ class MigrationOperator:
             count = 0
             for batch in batches:
                 if loss_weighting != "row":
-                    tf, extra, moving_rows, delta, tau, z, row_frame = make_migration_batch(
+                    packed = make_migration_batch(
                         train, batch, self.group, sigma_aug_um, rng, target_mode=target_mode,
                         deviation=deviation, return_row_frame=True, **batch_options,
                     )
+                    row_frame = packed[6]
                 else:
-                    tf, extra, moving_rows, delta, tau, z = make_migration_batch(
+                    packed = make_migration_batch(
                         train, batch, self.group, sigma_aug_um, rng, target_mode=target_mode,
                         deviation=deviation, **batch_options,
                     )
                     row_frame = None
+                tf, extra, moving_rows, delta, tau, z = packed[:6]
                 del tau
-                raw = self.net(tf, extra)[moving_rows]
+                network_output = self.net(tf, extra, edge_pos=packed[-1]) if self.dynamic_edges else self.net(tf, extra)
+                raw = network_output[moving_rows]
                 velocity = raw * _sigma_tensor(self.sigma_z)
                 if self.frame_weight is None:
                     loss = _migration_loss(velocity, delta, z, row_frame, loss_weighting)
@@ -545,7 +580,9 @@ class MigrationOperator:
         differentiable: bool = False,
         anchor_cen: np.ndarray | torch.Tensor | None = None,
         pos_full: np.ndarray | None = None,
-    ) -> torch.Tensor:
+        base_disp: np.ndarray | None = None,
+        return_z: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if self.net is None:
             raise RuntimeError("fit must be called before sample")
         moving_idx = np.asarray(moving_idx, dtype=np.int64)
@@ -562,16 +599,27 @@ class MigrationOperator:
                 bond_noise(pos_full, moving_idx, self.sigma_z, self.noise_lambda, eps.numpy()), dtype=torch.float64,
             )
         y = float(z_scale) * z
+        if return_z:
+            input_z = y
+        base = None
+        if base_disp is not None:
+            if not GROUPS[self.group].graph or base_disp.shape != (n_cells, 3):
+                raise ValueError("base_disp must align with all nodes of a graph group")
+            base = torch.as_tensor(base_disp, dtype=torch.float64, device=tf.x_rel.device)
         for i in range(EULER_STEPS):
             tau = i / EULER_STEPS
             extra = self._extra_for_state(
                 y, tau, moving_idx, n_cells, tf.x_rel.device,
                 anchor_cen=anchor_cen, x_rel=tf.x_rel,
             )
-            raw = self.net(tf, extra)
+            if base is None:
+                raw = self.net(tf, extra)
+            else:
+                edge_pos = proposal_edge_positions(tf.x_rel, moving_idx, base, y)
+                raw = self.net(tf, extra, edge_pos=edge_pos)
             velocity = raw[moving_idx] * _sigma_tensor(self.sigma_z, raw.device).to(raw.dtype)
             y = y + velocity.to(torch.float64) / EULER_STEPS
-        return y
+        return (y, input_z) if return_z else y
 
     def sample(
         self,
@@ -582,7 +630,9 @@ class MigrationOperator:
         z_scale: float = 1.0,
         anchor_cen: np.ndarray | None = None,
         pos_full: np.ndarray | None = None,
-    ) -> np.ndarray:
+        base_disp: np.ndarray | None = None,
+        return_z: bool = False,
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         if self.net is None:
             raise RuntimeError("fit must be called before sample")
         moving_idx = np.asarray(moving_idx, dtype=np.int64)
@@ -611,6 +661,13 @@ class MigrationOperator:
             )
             sample_anchor = None if anchor_cen is None else anchor_cen[moving_idx]
         self.net.eval()
+        options = {}
+        if self.noise_lambda != 0.0:
+            options["pos_full"] = pos_full
+        if base_disp is not None:
+            options["base_disp"] = base_disp
+        if return_z:
+            options["return_z"] = True
         with torch.no_grad():
             y = self._sample_torch(
                 tf,
@@ -618,8 +675,11 @@ class MigrationOperator:
                 generator,
                 z_scale=z_scale,
                 anchor_cen=sample_anchor,
-                **({"pos_full": pos_full} if self.noise_lambda != 0.0 else {}),
+                **options,
             )
+        if return_z:
+            flow, z = y
+            return flow.detach().cpu().numpy(), z.detach().cpu().numpy()
         return y.detach().cpu().numpy()
 
     @staticmethod

@@ -1335,3 +1335,68 @@ def test_m2_generator_GN04_weight_metadata_and_legacy_extras(cv_generator_bundle
     div_json.write_text(json.dumps(division | {"train_embryos": ["Sample05", "Sample07"]}), encoding="utf-8")
     with pytest.raises(ValueError, match="division weight metadata mismatch for train_embryos"):
         load_weights()
+
+
+def test_GN06_trace_preserves_output_rng_and_copies_pi_geometry(repulsion_bundle):
+    from embryo4d.models.exclusion import ExclusionParams
+
+    gen = _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, 53), repulsion_bundle)
+    training = build_training_set(repulsion_bundle[1], repulsion_bundle[2]["train_envelopes"])
+    state = next(frame for frame in training.frames if frame.frame == 0)
+    seed = 781
+    plain_rng, trace_rng = gen._make_rngs(seed), gen._make_rngs(seed)
+    plain = gen._step(state, [], [], plain_rng)
+    trace = {}
+    captured = gen._step(state, [], [], trace_rng, trace=trace)
+    np.testing.assert_array_equal(plain.pos, captured.pos)
+    assert torch.equal(plain_rng.torch_rng.get_state(), trace_rng.torch_rng.get_state())
+    assert torch.equal(plain_rng.mig_rng.get_state(), trace_rng.mig_rng.get_state())
+    assert plain_rng.np_rng.bit_generator.state == trace_rng.np_rng.bit_generator.state
+    assert set(trace) == {"kept_idx", "kept_new_idx", "z", "delta_a", "dd_flow", "dd_det",
+                          "pos_pre_pi", "pos_post_pi", "pi_stats", "edge_miss"}
+    np.testing.assert_array_equal(trace["pos_pre_pi"], trace["pos_post_pi"])
+    assert trace["z"].shape == state.pos.shape and np.any(trace["z"])
+
+    gen.pi_params = ExclusionParams(np.array([0., 10.]), np.array([5., 5.]))
+    projected_trace = {}
+    projected = gen._step(state, [], [], gen._make_rngs(seed), trace=projected_trace)
+    assert projected_trace["pi_stats"]["n_moved_cells"] > 0
+    np.testing.assert_array_equal(projected_trace["pos_post_pi"], projected.pos)
+    np.testing.assert_array_equal(projected_trace["pos_pre_pi"], plain.pos)
+    assert not np.array_equal(projected_trace["pos_pre_pi"], projected_trace["pos_post_pi"])
+    saved = projected.pos.copy()
+    projected.pos[:] += 100.
+    np.testing.assert_array_equal(projected_trace["pos_post_pi"], saved)
+
+
+def test_GN07_rollout_uses_grid_and_a_fresh_event_cursor_and_restores_mode(repulsion_bundle, monkeypatch):
+    gen = _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, 53), repulsion_bundle)
+    keys = ("ABa", "ABp", "P1")
+    pos = np.array([[5., 2., 0.], [1., 3., 2.], [2., 0., 4.]])
+    attrs = CellAttrs(keys, np.full(3, 2), np.zeros(3), np.ones(3, dtype=bool))
+    start = FrameState("syn", 20, 10 * DT_MIN, attrs, pos)
+    inputs = B2TestInputs(
+        "syn", {}, (),
+        ((10 * DT_MIN, "AB", "ABa", "ABp", "ap"), (11 * DT_MIN, "P1", "EMS", "P2", "ap")),
+        {key: {"end_reason": "recording_end"} for key in (*keys, "AB", "EMS", "P2")},
+    )
+    seed = 945
+    rolled = gen.rollout_from(start, inputs, 1, seed)
+    expected_start = FrameState("syn", 10, 10 * DT_MIN, attrs, pos - pos.mean(axis=0))
+    np.testing.assert_array_equal(rolled[0].pos, expected_start.pos)
+    assert rolled[0].frame == 10 and rolled[0].t_min == 10 * DT_MIN
+    expected = gen._step(
+        expected_start, [DivisionRecord(11 * DT_MIN, "P1", ("EMS", "P2"))], [], gen._make_rngs(seed), inputs,
+    )
+    np.testing.assert_array_equal(rolled[1].pos, expected.pos)
+    assert rolled[1].attrs.keys == ("ABa", "ABp", "EMS", "P2")
+    assert rolled[1].frame == 11 and rolled[1].t_min == 11 * DT_MIN
+
+    def fail_step(*args):
+        assert gen.sampling_mode == "all_mean"
+        raise RuntimeError("rollout interrupted")
+
+    monkeypatch.setattr(gen, "_step", fail_step)
+    with pytest.raises(RuntimeError, match="rollout interrupted"):
+        gen.rollout_from(start, inputs, 1, seed, sampling_mode="all_mean")
+    assert gen.sampling_mode == "full"
