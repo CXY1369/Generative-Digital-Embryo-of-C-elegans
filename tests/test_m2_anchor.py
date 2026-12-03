@@ -285,3 +285,183 @@ def test_m2_anchor_D3_delta_d_supervision_windows_and_errors() -> None:
             missing_cell,
             {"e0": _StubAnchor(bad_table), "e1": source},
         )
+
+
+def _t0_tables(rows):
+    trajectories = []
+    cells = []
+    events = []
+    for embryo, birth, division, late in rows:
+        cells.append((embryo, "ABa", "AB", 1, birth, division, 10, 1, "divided", division - birth))
+        for frame, time, cell in ((0, -1.39, "AB"), (1, 0.0, "ABa"), (2, 1.39, "ABa")):
+            trajectories.append((embryo, cell, frame, time, time, 0.0, 0.0))
+        events.append((embryo, "ABa", 3 if not late else 10, late))
+    return TrainTables(
+        pd.DataFrame(trajectories, columns=["embryo", "cell", "frame", "t_min", "ap", "lr", "dv"]),
+        pd.DataFrame(cells, columns=[
+            "embryo", "cell", "founder", "generation", "birth_t_min", "div_t_min",
+            "end_frame", "birth_frame", "end_reason", "cycle_min",
+        ]),
+        pd.DataFrame(events, columns=["embryo", "mother", "birth_frame", "late_unconfirmed_2f"]),
+        {embryo: 10 for embryo, *_ in rows},
+    )
+
+
+def _phase_l0():
+    l0 = L0Generator(deterministic_mean=True)
+    l0.cell_km = {"ABa": 12.0}
+    l0.cell_mu["ABa"] = np.column_stack((np.arange(11, dtype=float), np.zeros((11, 2))))
+    l0.cell_mu["ABp"] = np.column_stack((np.zeros(11), np.arange(11, dtype=float), np.zeros(11)))
+    for cell in l0.cell_mu:
+        l0.cell_chol[cell] = np.tile(np.eye(3), (11, 1, 1))
+    return l0
+
+
+def test_t01_t0_table_excludes_late_unconfirmed_division():
+    from embryo4d.models.anchor import fit_t0_birth_table
+
+    tables = _t0_tables([
+        ("e1", -10.0, 5.0, False), ("e2", np.nan, 1.0, False), ("e3", np.nan, 1.0, True),
+    ])
+    table, info = fit_t0_birth_table(tables, _phase_l0())
+    assert table == {"ABa": -10.5}
+    assert info["dur_source"] == {"ABa": {"observed": 1, "km": 1}}
+    assert info["n_rows"] == {"ABa": 2}
+    assert info["dropped"] == {"ABa": 1}
+
+
+def test_t02_effective_birth_matches_l0_phase():
+    from embryo4d.models.anchor import _effective_birth
+
+    rng = np.random.default_rng(931)
+    l0 = _phase_l0()
+    for index in range(200):
+        birth = float(rng.uniform(-20.0, -10.0)) if index < 100 else np.nan
+        division = float(rng.uniform(2.0, 10.0))
+        l0.cell_km = {"ABa": 12.0} if index < 100 or rng.integers(2) else {}
+        l0.fg_km = {("AB", 1): 9.0} if rng.integers(2) else {}
+        l0.cell_obs_dur = {"ABa": 7.0} if rng.integers(2) else {}
+        l0.gen_obs_dur = {1: 4.0} if rng.integers(2) else {}
+        effective, duration, _ = _effective_birth(birth, division, "ABa", "AB", 1, l0)
+        if index < 100:
+            assert effective == birth
+        time = effective + 0.3 * duration
+        expected = resolve_phase(
+            time, birth, division, "ABa", "AB", 1,
+            l0.cell_km, l0.fg_km, l0.cell_obs_dur, l0.gen_obs_dur, l0.dt_min,
+        )
+        assert expected == pytest.approx(np.clip((time - effective) / duration, 0.0, 1.0))
+
+    l0 = _phase_l0()
+    assert _effective_birth(-2.0, np.nan, "ABa", "AB", 1, l0) == (-2.0, 12.0, "km")
+    assert _effective_birth(-2.0, -3.0, "ABa", "AB", 1, l0) == (-2.0, 12.0, "km")
+    effective, duration, source = _effective_birth(np.nan, np.nan, "ABa", "AB", 1, l0)
+    assert np.isnan(effective)
+    assert (duration, source) == (12.0, "none")
+
+
+@pytest.mark.parametrize(("sources", "expected"), [
+    ({"cell_km": {"ABa": 12.0}}, (-11.0, 12.0, "km")),
+    ({"fg_km": {("AB", 1): 9.0}}, (-8.0, 9.0, "fg_km")),
+    ({"cell_obs_dur": {"ABa": 7.0}}, (-6.0, 7.0, "cell_obs")),
+    ({"gen_obs_dur": {1: 4.0}}, (-3.0, 4.0, "gen_obs")),
+    ({}, (-29.0, 30.0, "default_30")),
+    ({"cell_km": {"ABa": 0.5}}, (1.0 - 1.39, 1.39, "km")),
+])
+def test_t02_effective_birth_duration_fallback(sources, expected):
+    from embryo4d.models.anchor import _effective_birth
+
+    l0 = L0Generator()
+    for name, table in sources.items():
+        setattr(l0, name, table)
+    assert _effective_birth(np.nan, 1.0, "ABa", "AB", 1, l0) == expected
+
+
+def test_t03_raw_changes_only_t0_phase_and_centering():
+    l0 = _phase_l0()
+    old = CausalAnchor(l0, ("e1",))
+    fixed = CausalAnchor(l0, ("e1",), {"ABa": -6.0, "ABp": -10.0})
+    attrs = CellAttrs(("ABa", "ABp"), np.ones(2, dtype=int), np.array([0.0, 3.0]), np.array([True, False]))
+    state = FrameState("e1", 2, 6.0, attrs, np.zeros((2, 3)))
+    raw_old, _ = old.raw(state)
+    raw_new, _ = fixed.raw(state)
+    assert not np.array_equal(raw_old[0], raw_new[0])
+    np.testing.assert_array_equal(raw_new[1], raw_old[1])
+    np.testing.assert_allclose(
+        centered_anchor(fixed, state)[0][1] - centered_anchor(old, state)[0][1],
+        -(raw_new.mean(axis=0) - raw_old.mean(axis=0)), atol=1e-12,
+    )
+    non_t0 = replace(state, attrs=replace(attrs, is_t0=np.zeros(2, dtype=bool)))
+    np.testing.assert_array_equal(centered_anchor(fixed, non_t0)[0], centered_anchor(old, non_t0)[0])
+
+
+def test_t03_t0_frame_uses_time_instead_of_minimum_frame():
+    from embryo4d.models.anchor import fit_t0_birth_table
+
+    tables = _t0_tables([("e1", -10.0, 5.0, False)])
+    table, info = fit_t0_birth_table(tables, _phase_l0())
+    assert set(table) | set(info["cells_without_record"]) == {"ABa"}
+
+
+def test_t04_t0_leave_one_embryo_out_medians():
+    tables = _t0_tables([("e1", -10.0, 5.0, False), ("e2", -15.0, 5.0, False), ("e3", -21.0, 5.0, False)])
+    tables.events = tables.events.iloc[:0]
+    anchors = loo_causal_anchors(tables, "median_beff_v1")
+    assert {embryo: anchor.t0_birth for embryo, anchor in anchors.items()} == {
+        "e1": {"ABa": -18.0}, "e2": {"ABa": -15.5}, "e3": {"ABa": -12.5},
+    }
+
+
+def test_t06_missing_t0_birth_record_falls_back_to_zero():
+    from embryo4d.models.anchor import fit_t0_birth_table
+
+    tables = _t0_tables([("e1", np.nan, np.nan, False)])
+    l0 = _phase_l0()
+    table, info = fit_t0_birth_table(tables, l0)
+    assert table == {}
+    assert info["dropped"] == {"ABa": 1}
+    assert info["cells_without_record"] == ["ABa"]
+    attrs = CellAttrs(("ABa",), np.array([1]), np.array([np.nan]), np.array([True]))
+    state = FrameState("e1", 1, 6.0, attrs, np.zeros((1, 3)))
+    np.testing.assert_array_equal(CausalAnchor(l0, ("e1",), table, info).raw(state)[0], [[5.0, 0.0, 0.0]])
+
+
+def test_gn03_deviation_keeps_original_targets_and_records_anchor_displacement():
+    train = _deviation_fixture()
+    raw = {i: np.array([[i / 3, i / 7, 1.0], [i / 4, -i / 9, -2.0]]) for i in range(4)}
+    source = _StubAnchor(raw, {2: np.array([True, False])})
+    result = build_deviation_set(train, {"e0": source, "e1": source})
+    centered = {i: pos - pos.mean(axis=0, keepdims=True) for i, pos in raw.items()}
+    anchor_delta = np.stack([
+        centered[train.frames[frame_idx].frame + 1][cell_idx] - centered[train.frames[frame_idx].frame][cell_idx]
+        for frame_idx, cell_idx in zip(train.migration.frame_idx, train.migration.cell_idx, strict=True)
+    ])
+    target = train.migration.delta - anchor_delta
+    supervised = np.array([
+        not (cell_idx == 1 and train.frames[frame_idx].frame in (1, 2))
+        for frame_idx, cell_idx in zip(train.migration.frame_idx, train.migration.cell_idx, strict=True)
+    ])
+    np.testing.assert_array_equal(result.delta_d, target)
+    np.testing.assert_array_equal(result.sigma_z, target[supervised].std(axis=0, ddof=0))
+    np.testing.assert_array_equal(result.delta_a, anchor_delta)
+    np.testing.assert_array_equal(result.det_disp, np.zeros_like(target))
+
+
+def test_gn03_residual_deviation_accumulates_displacement_across_calls():
+    from embryo4d.models.repulsion import RepulsionParams, residual_deviation
+
+    train = _deviation_fixture()
+    train = replace(train, frames=tuple(replace(s, pos=np.array([[-0.5, 0, 0], [0.5, 0, 0]])) for s in train.frames))
+    shape = train.migration.delta.shape
+    delta = train.migration.delta.copy()
+    supervised = np.ones(len(delta), dtype=bool)
+    initial = DeviationSet((), delta, supervised, delta.std(axis=0), {})
+    params = RepulsionParams(1.0, np.array([0.0, 200.0]), np.array([2.0, 2.0]))
+    # A pair at 1 µm with r0=2 µm yields a force of 1/4; the 0.2·r0 cap is inactive.
+    expected = np.tile([[-0.25, 0, 0], [0.25, 0, 0]], (shape[0] // 2, 1))
+    result = residual_deviation(train, initial, params)
+    np.testing.assert_array_equal(result.det_disp, expected)
+    np.testing.assert_array_equal(result.delta_d, delta - expected)
+    twice = residual_deviation(train, result, params)
+    np.testing.assert_array_equal(twice.det_disp, expected + expected)
+    np.testing.assert_array_equal(twice.sigma_z, ((delta - expected) - expected).std(axis=0))

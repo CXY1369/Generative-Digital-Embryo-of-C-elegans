@@ -508,9 +508,12 @@ def fit_repulsion(
 
 def residual_deviation(train: TrainingSet, deviation: DeviationSet, params: RepulsionParams) -> DeviationSet:
     q = deviation.delta_d.copy()
+    det_disp = np.zeros_like(q) if deviation.det_disp is None else deviation.det_disp.copy()
     for frame, moving in _moving_cells_by_frame(train).items():
         state = train.frames[frame]
         disp, _ = repulsion_displacement(state.pos, state.t_min, moving, params)
         rows = np.flatnonzero(train.migration.frame_idx == frame)
-        q[rows] -= disp[train.migration.cell_idx[rows]]
-    return replace(deviation, delta_d=q, sigma_z=np.std(q[deviation.supervised], axis=0, ddof=0))
+        row_disp = disp[train.migration.cell_idx[rows]]
+        q[rows] -= row_disp
+        det_disp[rows] += row_disp
+    return replace(deviation, delta_d=q, sigma_z=np.std(q[deviation.supervised], axis=0, ddof=0), det_disp=det_disp)
