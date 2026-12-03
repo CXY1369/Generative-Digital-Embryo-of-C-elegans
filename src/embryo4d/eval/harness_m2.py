@@ -11,7 +11,7 @@ import json
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import pandas as pd
@@ -50,6 +50,7 @@ from embryo4d.eval.constants import (
     make_sample_seeds,
     select_eval_frames,
 )
+from embryo4d.eval.cv_inner import validate_cv_units
 from embryo4d.eval.matching import B1MatchResult
 from embryo4d.eval.metrics import (
     aggregate_across_stages,
@@ -159,8 +160,10 @@ class HarnessData:
     input_paths: list[Path]
 
 
-def load_harness_data(config_path: str | None = None) -> HarnessData:
-    """Load only the M1 inputs needed by the M2 harness and verify registered R_s."""
+def load_harness_data(
+    config_path: str | None = None, allowed_embryos: Sequence[str] | None = None,
+) -> HarnessData:
+    """Load the M2 inputs, using registered R_s directly for a restricted split."""
     cfg = load_config(config_path)
     derived = cfg.derived_dir
     traj_csv = derived / "trajectories.csv"
@@ -170,12 +173,26 @@ def load_harness_data(config_path: str | None = None) -> HarnessData:
     traj_df = pd.read_csv(traj_csv)
     cells_df = pd.read_csv(cells_csv)
     events_df = pd.read_csv(events_csv)
-    fate_h_map = json.loads(fate_json.read_text(encoding="utf-8"))["cell_to_fate_name"]
+    input_paths: list[Path] = [cfg.config_path, traj_csv, cells_csv, events_csv]
+    if allowed_embryos is None:
+        fate_h_map = json.loads(fate_json.read_text(encoding="utf-8"))["cell_to_fate_name"]
+        input_paths.append(fate_json)
+        embryos_to_open = cfg.embryos
+    else:
+        allowed = set(allowed_embryos)
 
-    input_paths: list[Path] = [cfg.config_path, traj_csv, cells_csv, events_csv, fate_json]
+        def restrict(table: pd.DataFrame) -> pd.DataFrame:
+            return table.loc[table["embryo"].astype(str).isin(allowed)].reset_index(drop=True)
+
+        traj_df, cells_df, events_df = map(restrict, (traj_df, cells_df, events_df))
+        if set(traj_df["embryo"].astype(str)) != allowed or not allowed.issubset(cfg.embryos):
+            raise ValueError("filtered embryos do not match allowed_embryos in trajectories and config")
+        fate_h_map = {}
+        embryos_to_open = [embryo for embryo in cfg.embryos if embryo in allowed]
+
     stat_by_embryo: dict[str, pd.DataFrame] = {}
     envelopes_by_embryo: dict[str, dict[str, Any]] = {}
-    for emb in cfg.embryos:
+    for emb in embryos_to_open:
         stat_path = cfg.dataset_g_dir / emb / f"{emb}_Stat.csv"
         stat_by_embryo[str(emb)] = read_stat_csv(stat_path)
         input_paths.append(stat_path)
@@ -186,22 +203,30 @@ def load_harness_data(config_path: str | None = None) -> HarnessData:
         input_paths.append(env_path)
 
     eval_frames_df = select_eval_frames(traj_df, stages=STAGES_MIN)
-    rs_tables = compute_rs_tables(traj_df, eval_frames_df, stages=STAGES_MIN)
+    if allowed_embryos is None:
+        rs_tables = compute_rs_tables(traj_df, eval_frames_df, stages=STAGES_MIN)
     registration_path = cfg.repo_root / "configs/registration/m1_registration.yaml"
     registered = yaml.safe_load(registration_path.read_text(encoding="utf-8"))
     input_paths.append(registration_path)
-    for key in ("r_s_centered_um", "r_s_fixed_um"):
-        registered_table = registered["stages"][key]
-        if set(registered_table) != set(STAGES_MIN):
-            raise RuntimeError(
-                f"registered {key} stage keys do not equal STAGES_MIN: "
-                f"{sorted(registered_table)} != {sorted(STAGES_MIN)}"
-            )
-        for stage in STAGES_MIN:
-            actual = float(rs_tables[key][int(stage)])
-            expected = float(registered_table[int(stage)])
-            if abs(actual - expected) > 1e-12:
-                raise RuntimeError(f"R_s verification failed for {key}[{stage}]: {actual!r} != {expected!r}")
+    rs_keys = ("r_s_centered_um", "r_s_fixed_um")
+    if allowed_embryos is not None:
+        rs_tables = {
+            key: {int(stage): float(value) for stage, value in registered["stages"][key].items()}
+            for key in rs_keys
+        }
+    else:
+        for key in rs_keys:
+            registered_table = registered["stages"][key]
+            if set(registered_table) != set(STAGES_MIN):
+                raise RuntimeError(
+                    f"registered {key} stage keys do not equal STAGES_MIN: "
+                    f"{sorted(registered_table)} != {sorted(STAGES_MIN)}"
+                )
+            for stage in STAGES_MIN:
+                actual = float(rs_tables[key][int(stage)])
+                expected = float(registered_table[int(stage)])
+                if abs(actual - expected) > 1e-12:
+                    raise RuntimeError(f"R_s verification failed for {key}[{stage}]: {actual!r} != {expected!r}")
 
     return HarnessData(
         embryos=sorted(traj_df["embryo"].astype(str).unique().tolist()),
@@ -227,10 +252,12 @@ def check_guard(
     supplement_path: str | Path = DEFAULT_SUPPLEMENT_PATH,
 ) -> str:
     """Return the allow reason, or raise HarnessGuardError. Never touches data."""
-    if split_kind not in {"inner", "outer"}:
+    if split_kind not in {"inner", "outer", "cv_inner"}:
         raise ValueError(f"invalid split_kind: {split_kind!r}")
     if frame not in {"centered", "fixed"}:
         raise ValueError(f"invalid frame: {frame!r}")
+    if split_kind == "cv_inner" and frame != "centered":
+        raise ValueError("cv_inner requires frame='centered'")
     if not specs:
         raise HarnessGuardError("empty spec list")
     all_m1 = all(class_id(s.cls) in M1_BASELINE_CLASSES for s in specs)
@@ -238,6 +265,8 @@ def check_guard(
         raise HarnessGuardError("fixed frame is only allowed for the M1 regression gate")
     if split_kind == "inner":
         return "inner split: outer test embryos are never scored"
+    if split_kind == "cv_inner":
+        return "cv_inner: I_0 only, held-out H_s never trained on"
     if not confirmatory and all_m1:
         return "outer: all specs are M1 baseline classes"
     if not confirmatory:
@@ -275,7 +304,15 @@ def _build_context(
     ef_by_emb = {e: g.sort_values("stage_min").copy() for e, g in data.eval_frames_df.groupby("embryo", sort=True)}
     last_frames_all = compute_embryo_last_frames(data.traj_df)
     true_stage_pos = _extract_true_stage_positions(data.traj_df, data.eval_frames_df, stages=STAGES_MIN)
-    real_nn_p01 = _compute_real_stage_nn_p01(true_stage_pos, embryos, stages=STAGES_MIN)
+    if split_kind == "cv_inner":
+        overlap_context = {
+            "real_nn_p01_by_unit": {
+                unit["fold_id"]: _compute_real_stage_nn_p01(true_stage_pos, unit["train_embryos"], stages=STAGES_MIN)
+                for unit in units
+            },
+        }
+    else:
+        overlap_context = {"real_nn_p01": _compute_real_stage_nn_p01(true_stage_pos, embryos, stages=STAGES_MIN)}
     p4_thresholds = (CONTACT_THRESHOLD_PRIMARY_UM2, *CONTACT_THRESHOLD_SENSITIVITY_UM2)
     p4_cache = precompute_true_delaunay_for_stages(
         traj_df=data.traj_df,
@@ -309,7 +346,7 @@ def _build_context(
         "events_by_emb": events_by_emb,
         "ef_by_emb": ef_by_emb,
         "true_stage_pos": true_stage_pos,
-        "real_nn_p01": real_nn_p01,
+        **overlap_context,
         "p4_cache": p4_cache,
         "p4_calib_by_unit": p4_calib_by_unit,
         "p4_train_embryos_by_unit": p4_train_embryos_by_unit,
@@ -376,7 +413,6 @@ def _run_unit(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
     events_by_emb: dict[str, pd.DataFrame] = ctx["events_by_emb"]
     ef_by_emb: dict[str, pd.DataFrame] = ctx["ef_by_emb"]
     true_stage_pos: dict[tuple[str, int], dict[str, np.ndarray]] = ctx["true_stage_pos"]
-    real_nn_p01: dict[int, float] = ctx["real_nn_p01"]
     p4_cache: dict[tuple[str, int], dict[str, Any]] = ctx["p4_cache"]
     p4_calib_by_unit: dict[int, dict[str, Any]] = ctx["p4_calib_by_unit"]
     p4_thresholds: tuple[float, ...] = ctx["p4_thresholds"]
@@ -394,6 +430,13 @@ def _run_unit(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
     rs_map = rs_tables["r_s_centered_um"] if frame == "centered" else rs_tables["r_s_fixed_um"]
     fold_id = int(unit["fold_id"])
     train_es = sorted(unit["train_embryos"])
+    real_nn_p01: dict[int, float] = (
+        ctx["real_nn_p01_by_unit"][fold_id] if split_kind == "cv_inner" else ctx["real_nn_p01"]
+    )
+    if "sampling_base" in unit:
+        sampling_base, sampling_fold = unit["sampling_base"], 0
+    else:
+        sampling_base, sampling_fold = used_seeds["sampling_base"], fold_id
 
     # copied from runner.py L520, L523-L525, L549-L551, L555-L561, L569-L571, L576 (frozen 4e190d3)
     train_means_by_s, train_vars_by_s = _compute_train_stage_means_and_vars(
@@ -466,7 +509,7 @@ def _run_unit(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
         for spec in specs:
             m_eff = len(train_es) if spec.M is None else int(spec.M)
             m_by_gen[spec.name] = m_eff
-            seeds = make_sample_seeds(used_seeds["sampling_base"], fold_id, spec.seed_index, m_eff)
+            seeds = make_sample_seeds(sampling_base, sampling_fold, spec.seed_index, m_eff)
             if spec.derived_b1_from is not None:
                 source_df = b2_frames_by_gen[spec.derived_b1_from].copy()
                 source_df["cell_key"] = source_df["cell_key"].map(test_anon_maps[test_e].true_to_anon)
@@ -656,7 +699,7 @@ def _run_unit(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
                 g_obj = fitted[g_name]
                 g_mode = spec.fit_mode
                 g_m = m_by_gen[g_name]
-                g_seeds = make_sample_seeds(used_seeds["sampling_base"], fold_id, spec.seed_index, g_m)
+                g_seeds = make_sample_seeds(sampling_base, sampling_fold, spec.seed_index, g_m)
                 pi_l = [mr.anon_to_true for mr in b1_match_meta["L1"]] if g_name == "L1" else None
                 div_axis_res = _evaluate_single_step_division_axes(
                     generator=g_obj,
@@ -757,6 +800,8 @@ def _run_unit(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
                     "centroid_error_by_stage": cent_err_s,
                     "division_axis": div_axis_res,
                 }
+                if split_kind == "cv_inner":
+                    rec_out["secondary"]["overlap_by_stage"] = ovp01_s
             fold_per_gen[g_name] = rec_out
         per_embryo[test_e] = fold_per_gen
 
@@ -778,8 +823,9 @@ def _run_unit(task: tuple[str, dict[str, Any]]) -> dict[str, Any]:
             "db_train_embryos": sorted(ctx["p4_train_embryos_by_unit"][fold_id]),
             "p3_mean_train_embryos": sorted(train_es),
             "R_source_embryos": list(getattr(r_gen, "train_embryos", train_es)),
-            "real_nn_p01_embryos": sorted(ctx["embryos"]),
+            "real_nn_p01_embryos": train_es if split_kind == "cv_inner" else sorted(ctx["embryos"]),
             "outer_test_embryo": unit.get("outer_test_embryo", unit["eval_embryos"][0]),
+            **({"real_nn_p01": real_nn_p01} if split_kind == "cv_inner" else {}),
         },
     }
 
@@ -1101,6 +1147,36 @@ def _validate_specs(specs: list[GeneratorSpec], split_kind: str) -> None:
         raise ValueError("outer split requires an L0 reference spec")
 
 
+def _aggregate_cv_inner(
+    units: list[dict[str, Any]], specs: list[GeneratorSpec], rs_tables: dict[str, Any],
+    stages: tuple[int, ...] = STAGES_MIN,
+) -> dict[str, Any]:
+    nan = float("nan")
+    records = {unit["fold_id"]: unit["per_embryo"] for unit in units}
+    # A missing CV stage contributes no P1 value, and is excluded from its macro mean.
+    complete_units = [
+        {**unit, "per_embryo": {
+            embryo: {
+                name: {**rec, "rmse_by_stage": {**dict.fromkeys(stages, nan), **rec["rmse_by_stage"]}}
+                for name, rec in by_name.items()
+            }
+            for embryo, by_name in unit["per_embryo"].items()
+        }}
+        for unit in units
+    ]
+    result = _aggregate_inner(complete_units, specs, rs_tables, stages)
+    for row in result["rows"]:
+        rec = records[row["fold_id"]][row["embryo"]][row["generator"]]
+        for key, source in (
+            ("p3_local_by_stage", rec),
+            ("overlap_by_stage", rec["secondary"]),
+            ("envelope_oob_by_stage", rec["secondary"]),
+        ):
+            values = source.get(key, {})
+            row[key] = {stage: values.get(stage, nan) for stage in stages}
+    return result
+
+
 def evaluate(
     specs: list[GeneratorSpec],
     split_kind: str,
@@ -1111,8 +1187,20 @@ def evaluate(
     lock_path: str | Path | None = None,
     supplement_path: str | Path = DEFAULT_SUPPLEMENT_PATH,
     max_workers: int = 1,
+    units: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a parameterized generator list under the M2 split guard."""
+    if split_kind == "cv_inner":
+        if units is None or folds is not None:
+            raise ValueError("cv_inner requires units and does not accept folds")
+        if not any(spec.name == "L0" for spec in specs):
+            raise ValueError("cv_inner requires an L0 reference spec named 'L0'")
+        if any(spec.name == "R" for spec in specs):
+            raise ValueError("cv_inner injects R automatically")
+        if any(spec.M != 16 for spec in specs):
+            raise ValueError("cv_inner requires M=16 for every supplied spec")
+    elif units is not None:
+        raise ValueError("units are only supported for cv_inner")
     reason = check_guard(specs, split_kind, frame, confirmatory, lock_path, supplement_path)
     if data is None:
         raise ValueError("data is required")
@@ -1121,26 +1209,29 @@ def evaluate(
     if not any(spec.name == "R" for spec in spec_list):
         spec_list.insert(0, m1_baseline_specs()[0])
 
-    all_folds = build_loocv_folds(data.embryos)
-    fold_ids = list(range(len(all_folds))) if folds is None else [int(fold_id) for fold_id in folds]
-    units: list[dict[str, Any]] = []
-    for fold_id in fold_ids:
-        fold = all_folds[fold_id]
-        if split_kind == "outer":
-            units.append({
-                "fold_id": int(fold_id),
-                "train_embryos": sorted(fold["train_embryos"]),
-                "eval_embryos": [str(fold["test_embryo"])],
-                "outer_test_embryo": str(fold["test_embryo"]),
-            })
-        else:
-            t_e, i_e, v_e = build_inner_split(fold_id, data.embryos)
-            units.append({
-                "fold_id": int(fold_id),
-                "train_embryos": i_e,
-                "eval_embryos": v_e,
-                "outer_test_embryo": str(fold["test_embryo"]),
-            })
+    if units is not None:
+        validate_cv_units(units, data)
+    else:
+        all_folds = build_loocv_folds(data.embryos)
+        fold_ids = list(range(len(all_folds))) if folds is None else [int(fold_id) for fold_id in folds]
+        units = []
+        for fold_id in fold_ids:
+            fold = all_folds[fold_id]
+            if split_kind == "outer":
+                units.append({
+                    "fold_id": int(fold_id),
+                    "train_embryos": sorted(fold["train_embryos"]),
+                    "eval_embryos": [str(fold["test_embryo"])],
+                    "outer_test_embryo": str(fold["test_embryo"]),
+                })
+            else:
+                t_e, i_e, v_e = build_inner_split(fold_id, data.embryos)
+                units.append({
+                    "fold_id": int(fold_id),
+                    "train_embryos": i_e,
+                    "eval_embryos": v_e,
+                    "outer_test_embryo": str(fold["test_embryo"]),
+                })
     ctx = _build_context(data, units, frame, spec_list, split_kind)
     tasks = [(frame, unit) for unit in units]
     if max_workers <= 1:
@@ -1169,6 +1260,8 @@ def evaluate(
     }
     if split_kind == "outer":
         out["frames"] = {frame: _aggregate_outer(unit_results, spec_list, frame, data.rs_tables, data.seeds)}
+    elif split_kind == "cv_inner":
+        out["cv_inner"] = _aggregate_cv_inner(unit_results, spec_list, data.rs_tables)
     else:
         out["inner"] = _aggregate_inner(unit_results, spec_list, data.rs_tables)
     return out

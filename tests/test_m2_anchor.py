@@ -465,3 +465,24 @@ def test_gn03_residual_deviation_accumulates_displacement_across_calls():
     twice = residual_deviation(train, result, params)
     np.testing.assert_array_equal(twice.det_disp, expected + expected)
     np.testing.assert_array_equal(twice.sigma_z, ((delta - expected) - expected).std(axis=0))
+
+
+@pytest.mark.slow
+def test_t05_real_t0_birth_tables_match_reference():
+    from embryo4d.baselines.base import prepare_train_tables
+    from embryo4d.eval.cv_inner import CV_I0, cv_units
+
+    data = load_harness_data(allowed_embryos=CV_I0)
+    columns = ("ABa", "ABp", "EMS", "P2")
+    partitions = [CV_I0, *(unit["train_embryos"] for unit in cv_units())]
+    expected = [
+        (-11.815, -13.205, -10.425, -11.120), (-13.205, -13.205, -10.425, -11.815),
+        (-10.425, -13.205, -10.425, -10.425), (-11.815, -13.205, -10.425, -11.120),
+    ]
+    for embryos, reference in zip(partitions, expected, strict=True):
+        tables = prepare_train_tables(data.traj_df, data.cells_df, data.events_df, embryos, "centered", "B2")
+        anchor = CausalAnchor.fit(tables, "median_beff_v1")
+        assert set(anchor.t0_birth) == set(columns)
+        assert anchor.t0_birth_info["cells_without_record"] == []
+        assert all("default_30" not in counts for counts in anchor.t0_birth_info["dur_source"].values())
+        assert [anchor.t0_birth[cell] for cell in columns] == pytest.approx(reference, abs=1e-3)
