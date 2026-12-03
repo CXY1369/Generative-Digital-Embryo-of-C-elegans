@@ -1275,10 +1275,15 @@ def test_m2_generator_GN04_weight_metadata_and_legacy_extras(cv_generator_bundle
     def load_weights():
         return _fit_repulsion_gen(_repulsion_gen(cv_generator_bundle, 56, **generator_options), cv_generator_bundle)
 
-    gen = load_weights()
+    schema_probe = _repulsion_gen(cv_generator_bundle, 56, **generator_options)
+    schema_probe.anchor = anchor
+    assert schema_probe._expected_weight_metadata(embryos) == division
+    assert schema_probe._expected_migration_metadata(embryos, deviation.sigma_z, fitted) == migration
+    try:
+        gen = load_weights()
+    except ValueError as exc:
+        pytest.fail(f"valid {mode} weight metadata was rejected: {exc}", pytrace=False)
     assert gen.anchor.t0_birth == anchor.t0_birth
-    assert gen._expected_weight_metadata(embryos) == division
-    assert gen._expected_migration_metadata(embryos, deviation.sigma_z, fitted) == migration
     for metadata_path, metadata, key, changed in (
         (div_json, division, "cv_seed_base", 12),
         (div_json, division, "seed_config", 12),
