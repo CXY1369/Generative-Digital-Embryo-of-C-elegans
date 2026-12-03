@@ -1,4 +1,4 @@
-"""Phase A split, data-boundary and scoring checks for the M2 CV harness."""
+"""Split, data-boundary, scoring, and decision checks for M2 cross-validation."""
 
 from dataclasses import replace
 import builtins
@@ -388,6 +388,125 @@ def test_cv10_aggregation_adds_stage_metrics_and_preserves_inner_rows():
     assert row["p1_delta_vs_R_macro"] == 1.0
 
 
+@pytest.mark.slow
+def test_cv11_production_fold_fits_ignore_poisoned_holdout_and_forbidden_files(tmp_path, monkeypatch):
+    from embryo4d.config import load_config
+    from embryo4d.eval.cv_inner import CV_I0, cv_unit
+    from embryo4d.manifest import sha256_file
+    from scripts import run_m2_cv as driver
+
+    cfg = load_config()
+    unit = cv_unit(3)
+    holdout = unit["eval_embryos"][0]
+    expected = set(unit["train_embryos"])
+    _, _, validation = harness.build_inner_split(0, cfg.embryos)
+    real_envelopes = cfg.derived_dir / "m1" / "embryo_envelope"
+    data_tables = {name: pd.read_csv(cfg.derived_dir / f"{name}.csv") for name in ("trajectories", "events")}
+    forbidden = set()
+    opened = set()
+    fits = []
+
+    def track(function):
+        def wrapped(path, *args, **kwargs):
+            if isinstance(path, (str, Path)):
+                opened.add(Path(path))
+            return function(path, *args, **kwargs)
+        return wrapped
+
+    original_fit_inputs = driver.fit_inputs
+    original_fit = driver.M2Generator.fit
+
+    def check_fit_inputs(training, anchors, events):
+        assert {frame.embryo for frame in training.frames} == expected, "U14 must fit on J_3"
+        assert set(anchors) == set(events["embryo"]) == expected
+        return original_fit_inputs(training, anchors, events)
+
+    def check_m2_fit(gen, tables, registration, *args, **kwargs):
+        operator, = kwargs["fit_operators"]
+        assert set(tables.events["embryo"]) == expected, f"{operator} events must come from J_3"
+        assert set(tables.trajectories["embryo"]) == set(tables.cells["embryo"]) == expected
+        assert set(registration["train_envelopes"]) == expected
+        fits.append((operator, gen.division_base, gen.noise_prior, gen.reversion, gen.pi))
+        return original_fit(gen, tables, registration, *args, **kwargs)
+
+    monkeypatch.setattr(driver, "fit_inputs", check_fit_inputs)
+    monkeypatch.setattr(driver.M2Generator, "fit", check_m2_fit)
+    monkeypatch.setattr(builtins, "open", track(builtins.open))
+    monkeypatch.setattr(Path, "read_text", track(Path.read_text))
+    monkeypatch.setattr(pd, "read_csv", track(pd.read_csv))
+
+    def run(phase, poison):
+        folder = tmp_path / phase
+        derived = folder / "derived"
+        envelopes = derived / "m1" / "embryo_envelope"
+        envelopes.mkdir(parents=True)
+        stats = folder / "stat"
+        for embryo in (*CV_I0, *validation, "Sample04"):
+            (stats / embryo).mkdir(parents=True)
+            stat = stats / embryo / f"{embryo}_Stat.csv"
+            envelope = envelopes / f"{embryo}.json"
+            if embryo not in CV_I0:
+                forbidden.update((stat, envelope))
+            if embryo not in CV_I0 and poison:
+                stat.write_text("invalid Stat", encoding="utf-8")
+                envelope.write_text("{invalid JSON", encoding="utf-8")
+            else:
+                stat.symlink_to(cfg.dataset_g_dir / embryo / stat.name)
+                if embryo == holdout and poison:
+                    payload = json.loads((real_envelopes / envelope.name).read_text())
+                    payload["semi_axes_um"] = [10 * value for value in payload["semi_axes_um"]]
+                    envelope.write_text(json.dumps(payload), encoding="utf-8")
+                else:
+                    envelope.symlink_to(real_envelopes / envelope.name)
+        fate = derived / "sample04_fate_h.json"
+        forbidden.add(fate)
+        if poison:
+            fate.write_text("{invalid fate", encoding="utf-8")
+        else:
+            fate.symlink_to(cfg.derived_dir / fate.name)
+        (derived / "cells.csv").symlink_to(cfg.derived_dir / "cells.csv")
+        for name, table in data_tables.items():
+            if poison:
+                columns = ("ap", "lr", "dv") if name == "trajectories" else tuple(
+                    f"d{i}_birth_{axis}" for i in (1, 2) for axis in ("ap", "lr", "dv")
+                )
+                table = table.copy()
+                table.loc[table["embryo"] == holdout, list(columns)] += 1000
+            table.to_csv(derived / f"{name}.csv", index=False)
+        config = folder / "paths.yaml"
+        settings = yaml.safe_load(cfg.config_path.read_text())
+        settings["paths"].update(derived_dir=str(derived), dataset_g_dir=str(stats))
+        config.write_text(yaml.safe_dump(settings), encoding="utf-8")
+        return driver.run_cv_fold_fits(
+            3, str(config), folder / "fit", epochs_mig=1, epochs_div=1,
+            arms=("C_t0", "N0", "N1", "T1", "D2"),
+        )
+
+    try:
+        original = run("original", False)
+        poisoned = run("poisoned", True)
+    finally:
+        assert forbidden.isdisjoint(opened), "CV opened an outer-validation or Sample04 file"
+
+    assert len(fits) == 12  # Each checkout fits four migration components and two division components.
+    assert len(set(fits)) == 6
+    for item in (original, poisoned):
+        assert set(item["fit_audit"]["R_source_embryos"]) == expected
+        assert set(item["fit_audit"]["L0_source_embryos"]) == expected
+        assert set(item["fit_audit"]["p4_train_embryos"]) == expected
+        assert item["fit_audit"]["sisters_by_frame_count"] > 0
+        assert item["weights"]["N1"]["mig"]["metadata"]["noise_prior"]["lambda_curve"]
+    for key in ("table_hashes", "training_input_sha256", "repulsion_fit", "kappa", "fit_audit"):
+        assert original[key] == poisoned[key], key
+    for key in ("repulsion_fit_path", "kappa_path"):
+        assert sha256_file(original[key]) == sha256_file(poisoned[key]), key
+    for arm, operators in original["weights"].items():
+        for op, checkpoint in operators.items():
+            match = poisoned["weights"][arm][op]
+            assert checkpoint["metadata"] == match["metadata"], (arm, op)
+            assert checkpoint["sha256"] == match["sha256"], (arm, op)
+
+
 @pytest.fixture(scope="module")
 def cv_rules():
     path = Path(__file__).resolve().parents[1] / "configs/m2/cv_rules_v107.yaml"
@@ -687,62 +806,6 @@ def test_DG02_eta_uses_per_axis_variance_and_whitens_only_displacement():
     assert distorted["ratio"] == pytest.approx(white["ratio"], abs=0.02)
 
 
-def _diagnostic_state(pos, frame=0, t_min=0.0, embryo="E"):
-    from embryo4d.models.features import CellAttrs, FrameState
-
-    values = np.asarray(pos, dtype=np.float64)
-    n = len(values)
-    attrs = CellAttrs(tuple(f"cell{i}" for i in range(n)), np.ones(n, dtype=int), np.zeros(n), np.zeros(n, dtype=bool))
-    return FrameState(embryo, frame, t_min, attrs, values)
-
-
-def _isotropic_diagnostic_fixture():
-    rng = np.random.default_rng(20261202)
-    states = [_diagnostic_state(rng.normal(size=(50, 3)), frame) for frame in range(400)]
-    displacements = list(rng.normal(size=(400, 50, 3)))
-    return states, displacements, [np.arange(50)] * 400
-
-
-def test_DG01_eta_separates_radial_transverse_and_isotropic_noise():
-    from embryo4d.eval.cv_diagnostics import eta_fingerprint
-
-    state = _diagnostic_state([[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0]])
-    radial = np.array([[1.0, 0, 0], [-1.0, 0, 0]])
-    tangent = np.array([[0.0, 1.0, 0], [0.0, -1.0, 0]])
-    moving = [np.array([0, 1])] * 2
-    rs = eta_fingerprint([state, state], [radial, -radial], moving)
-    ts = eta_fingerprint([state, state], [tangent, -tangent], moving)
-    assert rs["eta_par"] > 0.0 and rs["eta_perp"] == 0.0
-    assert ts["eta_perp"] > 0.0 and ts["eta_par"] == 0.0
-
-    states, dd, moving = _isotropic_diagnostic_fixture()
-    iso = eta_fingerprint(states, dd, moving)
-    assert iso["n_states"] == 400
-    assert iso["n_pairs"] > 1000
-    assert iso["eta_par"] == pytest.approx(1.0, abs=0.05)
-    assert iso["eta_perp"] == pytest.approx(1.0, abs=0.05)
-
-
-def test_DG02_eta_uses_per_axis_variance_and_whitens_only_displacement():
-    from embryo4d.eval.cv_diagnostics import eta_fingerprint
-
-    state = _diagnostic_state([[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0]])
-    dd = [np.array([[1., 2., 3.], [-1., -2., -3.]]), np.array([[-2., 1., 0.], [2., -1., 0.]])]
-    result = eta_fingerprint([state, state], dd, [np.array([0, 1])] * 2)
-    # Var(-2, 4) = 9 and mean(v_f) = (14/3 + 5/3) / 2.
-    assert result["eta_par"] == pytest.approx(27.0 / 19.0)
-    assert result["eta_perp"] == pytest.approx(42.0 / 19.0)
-
-    states, dd, moving = _isotropic_diagnostic_fixture()
-    shifted = eta_fingerprint(states, [part + [10., -10., 0.] for part in dd], moving)
-    assert shifted["eta_par"] == pytest.approx(1.0, abs=0.05)
-    assert shifted["eta_perp"] == pytest.approx(1.0, abs=0.05)
-    white = eta_fingerprint(states, dd, moving, whiten=True)
-    distorted = eta_fingerprint(states, [part * [1., 1., 3.] for part in dd], moving, whiten=True)
-    assert distorted["n_pairs"] == white["n_pairs"]
-    assert distorted["ratio"] == pytest.approx(white["ratio"], abs=0.02)
-
-
 def test_DG03_multistep_matches_truth_by_embryo_and_original_frame_number():
     from dataclasses import replace
 
@@ -916,3 +979,119 @@ def test_DG03_fold_diagnostics_score_holdout_and_calibrate_on_training_only():
     assert result["division"]["C_t0"][0]["fold"] == 3
     assert result["multistep"]["C_t0"]["H"][1]["truth_missing"]
     assert result["iv"]["0-20"]["all"]["beta_by_arm"]["C_t0"]["beta"] == pytest.approx(-0.1)
+
+
+def test_CV12_driver_reuses_cache_and_invalidates_changed_fit_inputs(tmp_path, monkeypatch):
+    import torch
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from scripts import run_m2_cv as driver
+
+    calls = []
+
+    def train(fold, arm, kind, request, cache_dir, cancel_file, *, data):
+        calls.append((arm, request))
+        metadata = {field: request[field] for field in ("seed", "train_embryos", "epochs")}
+        return driver._save_weight(
+            cache_dir, kind, request, metadata, {"weight": torch.ones(3)},
+            [0.1] * request["epochs"], {},
+        )
+
+    monkeypatch.setattr(driver, "_fit_component", train)
+    # Equal seeds isolate the explicit fold portion of the key from the seed stream.
+    monkeypatch.setattr(driver, "cv_seed", lambda s, stream: 123)
+    unit = driver.cv_unit(1)
+    fold = driver.FoldInputs(None, unit, tmp_path, tmp_path / "cache", "head", 1, 1, "train-sha",
+                             {}, {"path": "repulsion.json", "sha256": "repulsion-sha"}, None, {})
+    cache = fold.weights_dir / "cv/s1"
+    cache.mkdir(parents=True)
+    request = driver._weight_request(fold, "mig", driver.ARMS["C_t0"])
+    partial = cache / f".mig_{driver._hash(request)}.index.json.tmp"
+    partial.write_bytes(b"truncated")
+
+    first = driver._train_component(fold, "C_t0", driver.ARMS["C_t0"], "mig")
+    repeat = driver._train_component(fold, "C_t0", driver.ARMS["C_t0"], "mig")
+    division_arm = driver._train_component(fold, "D2", driver.ARMS["D2"], "mig")
+    assert not first["reused"] and repeat["reused"] and division_arm["reused"]
+    assert first["key"] == repeat["key"] == division_arm["key"]
+    assert first["sha256"] == repeat["sha256"] == division_arm["sha256"]
+    assert len(calls) == 1 and partial.read_bytes() == b"truncated"
+
+    changes = (
+        replace(fold, unit={**unit, "cv_fold": 2}),
+        replace(fold, epochs_mig=2),
+        replace(fold, unit={**unit, "train_embryos": unit["train_embryos"][:-1]}),
+        replace(fold, input_sha256="changed-train-sha"),
+    )
+    keys = {first["key"]}
+    for changed in changes:
+        result = driver._train_component(changed, "C_t0", driver.ARMS["C_t0"], "mig")
+        assert not result["reused"]
+        assert result["key"] not in keys
+        keys.add(result["key"])
+    assert len(calls) == 5
+
+
+def test_RU09_driver_reparents_reversion_after_division_entry_fails(cv_rules, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from scripts import run_m2_cv as driver
+
+    folds = {s: SimpleNamespace(unit=driver.cv_unit(s)) for s in decision.CV_HOLDOUT}
+    run = driver._CVRun(SimpleNamespace(), SimpleNamespace(start=0), folds, cv_rules)
+    for arm, p3 in (("C_t0", .10), ("L0", .08), ("N0", .07), ("D1", .075),
+                    ("T1", .075), ("T2", .099), ("c59", .08), ("c60", .052)):
+        metrics = _rule_metrics(arm, overlap=.01 if arm == "N0" else .03, p3_10_40=p3)
+        run.metrics[arm] = {(row.fold, row.embryo): row for row in metrics}
+        run.fingerprints[arm] = {row.fold: row for row in _rule_fingerprints(arm)}
+    for arm in ("truth", "N1", "N2"):
+        run.metrics[arm] = {(row.fold, row.embryo): row for row in _rule_metrics(arm)}
+        run.fingerprints[arm] = {row.fold: row for row in _rule_fingerprints(arm)}
+
+    slopes = {"C_t0": .04, "T1": -.06, "T2": .02, "N0": -.02, "c59": -.05, "c60": -.09}
+
+    def diagnostics(_stage, arms, kinds):
+        results = {s: {} for s in folds}
+        if "iv" in kinds:
+            model = {arm: _rule_iv(slopes[arm]) for arm in arms}
+            for result in results.values():
+                result["iv"] = {
+                    window: {"all": {"beta_true": _rule_iv(-.12), "beta_by_arm": model}}
+                    for window in ("0-20", "20-40")
+                }
+        if "division" in kinds:
+            for s, result in results.items():
+                result["division"] = {
+                    arm: [
+                        {"embryo": embryo, "window": window, "midpoint_error": error,
+                         "separation_error": error, "spacing_lower_tail": .1}
+                        for embryo in folds[s].unit["eval_embryos"]
+                        for window, error in (("0-10", 1.), ("10-40", .9 if arm == "D1" else 1.), ("100-200", 1.))
+                    ]
+                    for arm in arms
+                }
+        return results
+
+    assessed_against = []
+
+    def assess(child, parent, axis, rules, beta=None, **kwargs):
+        assessed_against.append((axis, parent[0].arm, beta))
+        return decision.entry_validation_pass(child, parent, axis, rules, beta, **kwargs)
+
+    monkeypatch.setattr(run, "train", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(run, "score", lambda *_args: None)
+    monkeypatch.setattr(run, "diagnose", diagnostics)
+    monkeypatch.setattr(driver, "entry_validation_pass", assess)
+    chain = run.run()
+    assert [(entry["configuration"], entry["parent"]) for entry in chain] == [
+        ("c57", None), ("c58", "c57"), ("c60", "c58"),
+    ]
+    assert assessed_against == [
+        ("division", "N0", None),
+        ("reversion", "N0", {
+            "window": (0, 20), "beta_true": dict.fromkeys(folds, -.12),
+            "beta_parent": dict.fromkeys(folds, -.02), "beta_child": dict.fromkeys(folds, -.09),
+        }),
+    ]
+    assert chain[-1]["recipe"] == driver.ARMS["N0"] | driver.ARM_CHANGES["T1"]
