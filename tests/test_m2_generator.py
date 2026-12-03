@@ -1063,3 +1063,245 @@ def test_m2_generator_G8_repulsion_file_hash_and_alpha(repulsion_bundle, monkeyp
     gen = _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, repulsion_fit=str(path)), repulsion_bundle)
     assert gen.repulsion_fit_result.alpha == 0.91
     assert calls == []
+
+
+@pytest.mark.parametrize("switches", [
+    {"pi": "short_range_exclusion_v1"},
+    {"noise_prior": "bond_precision_v1"},
+    {"edge_geometry": "dynamic_proposal_v1"},
+    {"division_base": "anchor_midpoint_v1"},
+    {"reversion": "kappa_piecewise_v1"},
+    {"loss_weighting": "time_window_equal_v1"},
+    {"t0_birth": "typo"},
+])
+def test_m2_generator_GN01_new_model_switches_require_ct0(repulsion_bundle, switches):
+    _, tables, registration = repulsion_bundle
+    with pytest.raises(ValueError, match="t0_birth"):
+        _repulsion_gen(repulsion_bundle, 56, **switches)._validate_fit(tables, registration, "B2", "centered")
+    if "t0_birth" not in switches:
+        _repulsion_gen(repulsion_bundle, 56, t0_birth="median_beff_v1", **switches)._validate_fit(
+            tables, registration, "B2", "centered",
+        )
+
+
+def test_m2_generator_GN01_ct0_whitelist_accepts_chains_and_requires_repulsion(repulsion_bundle):
+    _, tables, registration = repulsion_bundle
+    ct0 = {"t0_birth": "median_beff_v1"}
+    for switches in (
+        {},
+        {"noise_prior": "bond_precision_v1", "edge_geometry": "dynamic_proposal_v1", "pi": "short_range_exclusion_v1"},
+        {"noise_prior": "bond_precision_v1", "division_base": "anchor_midpoint_sep_prior_v1"},
+        {"pi": "short_range_exclusion_v1", "division_base": "anchor_midpoint_v1", "loss_weighting": "time_window_equal_v1"},
+    ):
+        _repulsion_gen(repulsion_bundle, 56, **ct0, **switches)._validate_fit(tables, registration, "B2", "centered")
+    with pytest.raises(ValueError, match="repulsion"):
+        _repulsion_gen(repulsion_bundle, 56, **ct0, pi="short_range_exclusion_v1", repulsion="none")._validate_fit(
+            tables, registration, "B2", "centered",
+        )
+    with pytest.raises(ValueError, match="Stage B implementation: pi"):
+        _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, 56, **ct0, pi="short_range_exclusion_v1"), repulsion_bundle)
+
+
+@pytest.mark.parametrize(("controls", "migration_seed", "division_seed"), [
+    ({"seed_config": 57}, 20261130 + 110000 + 57, 20261130 + 110000 + 50),
+    ({"cv_seed_base": 20262202}, 20262203, 20262204),
+])
+def test_m2_generator_GN02_training_seed_controls(repulsion_bundle, monkeypatch, controls, migration_seed, division_seed):
+    calls = {}
+    original_division_fit = DivisionOperator.fit
+    original_migration_fit = MigrationOperator.fit
+
+    def record_division(self, *args, **kwargs):
+        calls["division"] = kwargs["seed"]
+        return original_division_fit(self, *args, **kwargs)
+
+    def record_migration(self, *args, **kwargs):
+        calls["migration"] = kwargs["seed"]
+        return original_migration_fit(self, *args, **kwargs)
+
+    monkeypatch.setattr(DivisionOperator, "fit", record_division)
+    monkeypatch.setattr(MigrationOperator, "fit", record_migration)
+    gen = _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, 54, **controls), repulsion_bundle)
+    assert calls == {"division": division_seed, "migration": migration_seed}
+    trained = repulsion_bundle[2]["train_embryos"]
+    migration = gen._expected_migration_metadata(trained, gen.migration_op.sigma_z)
+    division = gen._expected_weight_metadata(trained)
+    assert migration["seed"] == migration_seed
+    assert division["seed"] == division_seed
+    assert {key: migration[key] for key in controls} == controls
+    if "seed_config" in controls:
+        assert "seed_config" not in division
+    else:
+        assert division["cv_seed_base"] == controls["cv_seed_base"]
+
+
+def test_m2_generator_GN02_seed_controls_are_mutually_exclusive(repulsion_bundle):
+    with pytest.raises(ValueError, match="seed_config.*cv_seed_base"):
+        _fit_repulsion_gen(
+            _repulsion_gen(repulsion_bundle, 54, seed_config=57, cv_seed_base=20262202), repulsion_bundle,
+        )
+
+
+def test_m2_generator_GN02_bootstrap_seed_reaches_fit_and_validates_file(repulsion_bundle, monkeypatch, tmp_path):
+    from embryo4d.models import generator
+
+    original_fit = generator.fit_repulsion
+    calls = []
+
+    def record(inputs, **kwargs):
+        result = original_fit(inputs, **kwargs)
+        calls.append((kwargs.get("seed"), result))
+        return result
+
+    monkeypatch.setattr(generator, "fit_repulsion", record)
+    controls = {"cv_seed_base": 20262202}
+    # The short fixture lacks later r0 windows, so U14 records its seed on a scientific stop.
+    with pytest.raises(generator.RepulsionStop, match="r0_empty_bin"):
+        _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, 56, **controls), repulsion_bundle)
+    assert len(calls) == 1
+    received_seed, result = calls[0]
+    assert received_seed == result.boot_seed == 20262207
+
+    path = tmp_path / "repulsion_fit.json"
+    path.write_text(json.dumps(result.to_json() | {"boot_seed": 20261231}), encoding="utf-8")
+    with pytest.raises(ValueError, match="repulsion_fit mismatch for boot_seed"):
+        _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, 56, repulsion_fit=str(path), **controls), repulsion_bundle)
+    path.write_text(json.dumps(result.to_json()), encoding="utf-8")
+    with pytest.raises(generator.RepulsionStop, match="r0_empty_bin"):
+        _fit_repulsion_gen(_repulsion_gen(repulsion_bundle, 56, repulsion_fit=str(path), **controls), repulsion_bundle)
+    assert len(calls) == 1
+
+
+@pytest.fixture
+def cv_generator_bundle(repulsion_bundle):
+    _, tables, registration = repulsion_bundle
+    embryos = ["Sample05", "Sample06"]
+    names = dict(zip(registration["train_embryos"], embryos, strict=True))
+    tables = dataclasses.replace(
+        tables,
+        trajectories=tables.trajectories.assign(embryo=tables.trajectories["embryo"].map(names)),
+        cells=tables.cells.assign(embryo=tables.cells["embryo"].map(names)),
+        events=tables.events.assign(embryo=tables.events["embryo"].map(names)),
+        last_frames={names[key]: frame for key, frame in tables.last_frames.items()},
+    )
+    tables.cells.loc[tables.cells["birth_frame"] == 0, "birth_t_min"] = -5.0
+    registration = {
+        "train_embryos": embryos,
+        "train_envelopes": {names[key]: value for key, value in registration["train_envelopes"].items()},
+    }
+    return embryos, tables, registration
+
+
+def test_m2_generator_GN05_explicit_training_embryos_skip_inner_split(cv_generator_bundle, monkeypatch):
+    from embryo4d.models import generator
+
+    def unexpected_split(*args):
+        pytest.fail("explicit training embryos must bypass build_inner_split")
+
+    monkeypatch.setattr(generator, "build_inner_split", unexpected_split)
+    embryos, tables, registration = cv_generator_bundle
+    valid = _repulsion_gen(cv_generator_bundle, 54, expected_train_embryos=embryos[::-1])
+    assert valid._validate_fit(tables, registration, "B2", "centered")[0] == embryos
+    with pytest.raises(ValueError, match="training embryo sets do not match"):
+        _repulsion_gen(cv_generator_bundle, 54, expected_train_embryos=embryos[:1])._validate_fit(
+            tables, registration, "B2", "centered",
+        )
+    with pytest.raises(ValueError, match="CV_I0"):
+        _repulsion_gen(cv_generator_bundle, 54, expected_train_embryos=["Sample04"])._validate_fit(
+            tables, registration, "B2", "centered",
+        )
+    leaked_events = dataclasses.replace(tables, events=tables.events.assign(embryo="Sample07"))
+    with pytest.raises(ValueError, match="training embryo sets do not match"):
+        valid._validate_fit(leaked_events, registration, "B2", "centered")
+
+
+@pytest.mark.parametrize("mode", ["legacy", "cv", "preview"])
+def test_m2_generator_GN04_weight_metadata_and_legacy_extras(cv_generator_bundle, tmp_path, mode):
+    from embryo4d.models import generator
+    from embryo4d.models.anchor import build_deviation_set
+    from embryo4d.models.division import DivisionNet
+    from embryo4d.models.repulsion import residual_deviation
+
+    embryos, tables, registration = cv_generator_bundle
+    rule = "zero" if mode == "legacy" else "median_beff_v1"
+    controls = {"expected_train_embryos": embryos, "t0_birth": rule}
+    if mode == "cv":
+        controls["cv_seed_base"] = 20262202
+    elif mode == "preview":
+        controls["seed_config"] = 57
+    training = build_training_set(tables, registration["train_envelopes"])
+    loo = loo_causal_anchors(tables, rule)
+    fitted = _fake_repulsion_fit(generator.fit_inputs(training, loo, tables.events))
+    if mode == "cv":
+        fitted = dataclasses.replace(fitted, boot_seed=20262207)
+    deviation = residual_deviation(training, build_deviation_set(training, loo), fitted.params())
+    repulsion_path = tmp_path / "repulsion_fit.json"
+    repulsion_path.write_text(json.dumps(fitted.to_json()), encoding="utf-8")
+    division_path = tmp_path / "div_C2_c50.pt"
+    migration_path = tmp_path / "mig_C2_c56.pt"
+    torch.save(DivisionNet("C2", hidden=8).state_dict(), division_path)
+    torch.save(MigrationNet("C2", hidden=8, deviation_input=True, edge_deviation=True).state_dict(), migration_path)
+    generator_options = {
+        **controls, "repulsion_fit": str(repulsion_path), "division_weights": str(division_path),
+        "migration_weights": str(migration_path),
+    }
+
+    division = {
+        "group": "C2", "seed": 20261130 + 110000 + 50, "epochs": 1, "sigma_aug_um": 0.5,
+        "train_embryos": embryos, "hidden": 8,
+    }
+    migration = {
+        "group": "C2", "seed": 20261130 + 110000 + 56, "epochs": 1, "sigma_aug_um": 0.5,
+        "train_embryos": embryos, "hidden": 8, "sigma_z": deviation.sigma_z.tolist(),
+        "multistep": False, "finetune": None, "migration_target": "clean", "migration_input": "anchor_deviation",
+        "extra_dim": 8, "edge_deviation": True, "loss_weighting": "frame", "repulsion": fitted.metadata(),
+        "pos_scale_um": 10.0, "anchor": {"kind": "l0_causal", "train": "leave_one_embryo_out", "inference": "full_table"},
+    }
+    anchor = CausalAnchor.fit(tables, rule)
+    if rule != "zero":
+        assert anchor.t0_birth == dict.fromkeys(["AB", "P1", "EMS", "P2"], -5.0)
+        migration["t0_birth"] = {"rule": rule, "table": anchor.t0_birth, "info": anchor.t0_birth_info}
+    if mode == "cv":
+        division.update(seed=20262204, cv_seed_base=20262202)
+        migration.update(seed=20262203, cv_seed_base=20262202)
+    elif mode == "preview":
+        migration.update(seed=20261130 + 110000 + 57, seed_config=57)
+    legacy_extras = {"commit": "df0bccf", "loss_curve": [1.0], "train_seconds": 0.01}
+    div_json = division_path.with_suffix(".json")
+    mig_json = migration_path.with_suffix(".json")
+    div_json.write_text(json.dumps(division | legacy_extras), encoding="utf-8")
+    mig_json.write_text(json.dumps(migration | legacy_extras), encoding="utf-8")
+
+    def load_weights():
+        return _fit_repulsion_gen(_repulsion_gen(cv_generator_bundle, 56, **generator_options), cv_generator_bundle)
+
+    gen = load_weights()
+    assert gen.anchor.t0_birth == anchor.t0_birth
+    assert gen._expected_weight_metadata(embryos) == division
+    assert gen._expected_migration_metadata(embryos, deviation.sigma_z, fitted) == migration
+    for metadata_path, metadata, key, changed in (
+        (div_json, division, "cv_seed_base", 12),
+        (div_json, division, "seed_config", 12),
+        (mig_json, migration, "cv_seed_base", 12),
+        (mig_json, migration, "seed_config", 12),
+        (mig_json, migration, "t0_birth", None),
+    ):
+        corrupted = metadata.copy()
+        if key in corrupted:
+            del corrupted[key]
+            metadata_path.write_text(json.dumps(corrupted | legacy_extras), encoding="utf-8")
+            with pytest.raises(ValueError, match=f"metadata mismatch for {key}"):
+                load_weights()
+        corrupted[key] = changed
+        metadata_path.write_text(json.dumps(corrupted | legacy_extras), encoding="utf-8")
+        with pytest.raises(ValueError, match=f"metadata mismatch for {key}"):
+            load_weights()
+        metadata_path.write_text(json.dumps(metadata | legacy_extras), encoding="utf-8")
+
+    mig_json.write_text(json.dumps(migration | {"train_embryos": ["Sample05", "Sample07"]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="metadata mismatch for train_embryos"):
+        load_weights()
+    mig_json.write_text(json.dumps(migration | legacy_extras), encoding="utf-8")
+    div_json.write_text(json.dumps(division | {"train_embryos": ["Sample05", "Sample07"]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="division weight metadata mismatch for train_embryos"):
+        load_weights()

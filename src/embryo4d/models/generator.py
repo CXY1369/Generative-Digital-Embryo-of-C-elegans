@@ -23,7 +23,7 @@ from embryo4d.eval.anonymize import (
 )
 from embryo4d.eval.harness_m2 import build_inner_split
 from embryo4d.models.division import DivisionOperator
-from embryo4d.models.anchor import CausalAnchor, build_deviation_set, centered_anchor, loo_causal_anchors
+from embryo4d.models.anchor import T0_BIRTH_RULES, CausalAnchor, build_deviation_set, centered_anchor, loo_causal_anchors
 from embryo4d.models.features import (
     DT_MIN,
     GROUPS,
@@ -49,6 +49,20 @@ from embryo4d.models.repulsion import (
     repulsion_displacement,
     residual_deviation,
 )
+
+V107_MIG_META_KEYS = {
+    "t0_birth", "pi", "noise_prior", "edge_geometry", "reversion",
+    "loss_weighting_table", "seed_config", "cv_seed_base",
+}
+V107_DIV_META_KEYS = {"division_base", "head", "dropped", "seed_config", "cv_seed_base"}
+
+_STAGE_B_SWITCH_VALUES = {
+    "pi": ("none", "short_range_exclusion_v1"),
+    "noise_prior": ("none", "bond_precision_v1"),
+    "edge_geometry": ("static", "dynamic_proposal_v1"),
+    "division_base": ("mother_pos", "anchor_midpoint_v1", "anchor_midpoint_sep_prior_v1"),
+    "reversion": ("none", "kappa_piecewise_v1"),
+}
 
 
 class _L2VelocityMigration:
@@ -239,6 +253,15 @@ class M2Generator(BaseGenerator):
         repulsion: str = "none",
         loss_weighting: str = "row",
         repulsion_fit: str | None = None,
+        t0_birth: str = "zero",
+        pi: str = "none",
+        noise_prior: str = "none",
+        edge_geometry: str = "static",
+        division_base: str = "mother_pos",
+        reversion: str = "none",
+        seed_config: int | None = None,
+        cv_seed_base: int | None = None,
+        expected_train_embryos: Sequence[str] | None = None,
     ) -> None:
         self.group = str(group)
         self.division = str(division)
@@ -262,6 +285,19 @@ class M2Generator(BaseGenerator):
         self.repulsion = str(repulsion)
         self.loss_weighting = str(loss_weighting)
         self.repulsion_fit = repulsion_fit
+        self.t0_birth = str(t0_birth)
+        self.pi = str(pi)
+        self.noise_prior = str(noise_prior)
+        self.edge_geometry = str(edge_geometry)
+        self.division_base = str(division_base)
+        self.reversion = str(reversion)
+        if seed_config is not None and cv_seed_base is not None:
+            raise ValueError("seed_config and cv_seed_base are mutually exclusive")
+        self.seed_config = None if seed_config is None else int(seed_config)
+        self.cv_seed_base = None if cv_seed_base is None else int(cv_seed_base)
+        self.expected_train_embryos = (
+            None if expected_train_embryos is None else tuple(sorted(str(x) for x in expected_train_embryos))
+        )
         self.repulsion_fit_result: RepulsionFit | None = None
         self.anchor: CausalAnchor | None = None
         self.l2: L2Generator | None = None
@@ -272,6 +308,12 @@ class M2Generator(BaseGenerator):
         self.migration_loss_curve: list[float] = []
         self.finetune_result: dict[str, object] | None = None
         self.envelope_axes = np.ones(3, dtype=np.float64)
+
+    def _stage_b_switches(self) -> list[str]:
+        active = [name for name, values in _STAGE_B_SWITCH_VALUES.items() if getattr(self, name) != values[0]]
+        if self.loss_weighting == "time_window_equal_v1":
+            active.append("loss_weighting")
+        return active
 
     def _validate_fit(
         self,
@@ -293,13 +335,33 @@ class M2Generator(BaseGenerator):
             raise ValueError(f"unsupported migration_target: {self.migration_target!r}")
         if self.migration_input not in {"position", "anchor_deviation"}:
             raise ValueError(f"unsupported migration_input: {self.migration_input!r}")
-        if (self.edge_deviation, self.repulsion, self.loss_weighting) not in {
-            (False, "none", "row"),
-            (True, "none", "row"),
-            (True, REPULSION_FORM, "row"),
-            (True, REPULSION_FORM, "frame"),
-        }:
-            raise ValueError("unsupported combination of edge_deviation, repulsion, and loss_weighting")
+        if self.t0_birth not in T0_BIRTH_RULES:
+            raise ValueError(f"unsupported t0_birth: {self.t0_birth!r}")
+        for name, values in _STAGE_B_SWITCH_VALUES.items():
+            value = getattr(self, name)
+            if value not in values:
+                raise ValueError(f"unsupported {name}: {value!r}")
+        if self.t0_birth == "zero" and not self._stage_b_switches() and self.loss_weighting in {"row", "frame"}:
+            if (self.edge_deviation, self.repulsion, self.loss_weighting) not in {
+                (False, "none", "row"),
+                (True, "none", "row"),
+                (True, REPULSION_FORM, "row"),
+                (True, REPULSION_FORM, "frame"),
+            }:
+                raise ValueError("unsupported combination of edge_deviation, repulsion, and loss_weighting")
+        else:
+            if self.t0_birth != "median_beff_v1":
+                raise ValueError("v1.0.7 model switches require t0_birth='median_beff_v1'")
+            if self.repulsion != REPULSION_FORM:
+                raise ValueError(f"v1.0.7 model switches require repulsion={REPULSION_FORM!r}")
+            if not (
+                self.group == "C2" and self.migration_input == "anchor_deviation" and self.edge_deviation
+                and self.loss_weighting in {"frame", "time_window_equal_v1"}
+            ):
+                raise ValueError(
+                    "v1.0.7 model switches require group C2, migration_input='anchor_deviation', "
+                    "edge_deviation=True, and loss_weighting='frame' or 'time_window_equal_v1'"
+                )
         if self.edge_deviation and (self.group != "C2" or self.migration_input != "anchor_deviation"):
             raise ValueError("edge_deviation requires group C2 and migration_input='anchor_deviation'")
         if self.repulsion_fit is not None and self.repulsion == "none":
@@ -339,8 +401,25 @@ class M2Generator(BaseGenerator):
         if not isinstance(envelopes, dict):
             raise ValueError("registration must contain train_envelopes")
         envelope_embryos = sorted(str(x) for x in envelopes)
-        _, inner_embryos, _ = build_inner_split(self.fold_id, list(self.all_embryos))
-        expected = sorted(str(x) for x in inner_embryos)
+        if self.expected_train_embryos is None:
+            _, inner_embryos, _ = build_inner_split(self.fold_id, list(self.all_embryos))
+            expected = sorted(str(x) for x in inner_embryos)
+        else:
+            from embryo4d.eval.cv_inner import CV_I0
+
+            expected = list(self.expected_train_embryos)
+            outside_i0 = set(expected) - set(CV_I0)
+            if outside_i0:
+                raise ValueError(f"expected_train_embryos must be a subset of CV_I0: {sorted(outside_i0)}")
+            # Cells, events and last-frame maps can also affect the fitted anchor.
+            for source, embryos in (
+                ("cells", train_tables.cells["embryo"]),
+                ("events", train_tables.events["embryo"]),
+                ("last_frames", train_tables.last_frames),
+            ):
+                extras = set(map(str, embryos)) - set(expected)
+                if extras:
+                    raise ValueError(f"training embryo sets do not match: {source} contains {sorted(extras)}")
         if not (train_from_tables == registered == envelope_embryos == expected):
             raise ValueError(
                 "training embryo sets do not match: "
@@ -355,17 +434,28 @@ class M2Generator(BaseGenerator):
         return path.with_suffix(".json")
 
     def _expected_weight_metadata(self, train_embryos: Sequence[str]) -> dict[str, Any]:
-        return {
+        metadata = {
             "group": self.group,
-            "seed": self._seed(self.base_c),
+            "seed": self._division_seed(),
             "epochs": self.epochs_div,
             "sigma_aug_um": self.sigma_aug_um,
             "train_embryos": sorted(str(x) for x in train_embryos),
             "hidden": self.hidden,
         }
+        if self.cv_seed_base is not None:
+            metadata["cv_seed_base"] = self.cv_seed_base
+        return metadata
 
     def _seed(self, config: int) -> int:
         return 20261130 + 10000 * GROUPS[self.group].generator_idx + 100 * self.fold_id + int(config)
+
+    def _division_seed(self) -> int:
+        return self._seed(self.base_c) if self.cv_seed_base is None else self.cv_seed_base + 2
+
+    def _migration_seed(self, config: int) -> int:
+        if self.cv_seed_base is not None:
+            return self.cv_seed_base + 1
+        return self._seed(config if self.seed_config is None else self.seed_config)
 
     def _expected_migration_metadata(
         self, train_embryos: Sequence[str], sigma_z: np.ndarray, repulsion_fit: RepulsionFit | None = None,
@@ -373,17 +463,17 @@ class M2Generator(BaseGenerator):
         finetune = None
         if self.multistep:
             finetune = {
-                "seed": self._seed(self.c),
+                "seed": self._migration_seed(self.c),
                 "steps": 2000,
                 "n_start": 4,
                 "horizon": 4,
                 "lr": 1e-4,
-                "division_seed": self._seed(self.base_c),
+                "division_seed": self._division_seed(),
                 "division_epochs": self.epochs_div,
             }
-        return {
+        metadata = {
             "group": self.group,
-            "seed": self._seed(self.c if self.migration_input == "anchor_deviation" else self.base_c),
+            "seed": self._migration_seed(self.c if self.migration_input == "anchor_deviation" else self.base_c),
             "epochs": self.epochs_mig,
             "sigma_aug_um": self.sigma_aug_mig_um,
             "train_embryos": sorted(str(x) for x in train_embryos),
@@ -407,6 +497,32 @@ class M2Generator(BaseGenerator):
                 "inference": "full_table",
             },
         }
+        if self.t0_birth != "zero":
+            if self.anchor is None or self.anchor.t0_birth is None:
+                raise ValueError("t0_birth metadata requires the fitted anchor")
+            metadata["t0_birth"] = {
+                "rule": self.t0_birth,
+                "table": dict(self.anchor.t0_birth),
+                "info": self.anchor.t0_birth_info,
+            }
+        if self.seed_config is not None:
+            metadata["seed_config"] = self.seed_config
+        if self.cv_seed_base is not None:
+            metadata["cv_seed_base"] = self.cv_seed_base
+        return metadata
+
+    @staticmethod
+    def _validate_v107_weight_metadata(
+        operator: str, keys: set[str], metadata: dict[str, Any], expected: dict[str, Any],
+    ) -> None:
+        for key in sorted(keys):
+            if key not in expected:
+                if key in metadata:
+                    raise ValueError(f"{operator} weight metadata mismatch for {key}: unexpected key")
+                continue
+            value = json.loads(json.dumps(expected[key]))
+            if key not in metadata or metadata[key] != value:
+                raise ValueError(f"{operator} weight metadata mismatch for {key}: {metadata.get(key)!r} != {value!r}")
 
     def fit(
         self,
@@ -418,6 +534,9 @@ class M2Generator(BaseGenerator):
         fit_start = time.perf_counter()
         self.repulsion_fit_result = None
         train_embryos, envelopes = self._validate_fit(train_tables, registration, mode, frame)
+        stage_b_switches = self._stage_b_switches()
+        if stage_b_switches:
+            raise ValueError(f"model switches require Stage B implementation: {', '.join(stage_b_switches)}")
         self.l2 = None
         self.migration_plug = None
         self.anchor = None
@@ -433,13 +552,14 @@ class M2Generator(BaseGenerator):
         self.envelope_axes = training.envelope_axes.copy()
         deviation_train = None
         if self.migration_input == "anchor_deviation":
-            self.anchor = CausalAnchor.fit(train_tables)
-            loo = loo_causal_anchors(train_tables)
+            self.anchor = CausalAnchor.fit(train_tables, self.t0_birth)
+            loo = loo_causal_anchors(train_tables, self.t0_birth)
             deviation_train = build_deviation_set(training, loo)
             if self.repulsion != "none":
                 inputs = fit_inputs(training, loo, train_tables.events)
+                boot_seed = ALPHA_BOOT_SEED if self.cv_seed_base is None else self.cv_seed_base + 5
                 if self.repulsion_fit is None:
-                    result = fit_repulsion(inputs)
+                    result = fit_repulsion(inputs) if self.cv_seed_base is None else fit_repulsion(inputs, seed=boot_seed)
                 else:
                     payload = json.loads(Path(self.repulsion_fit).read_text(encoding="utf-8"))
                     expected_fit = {
@@ -447,7 +567,7 @@ class M2Generator(BaseGenerator):
                         "train_embryos": list(inputs.train_embryos),
                         "input_sha256": inputs.input_sha256,
                         "n_boot": ALPHA_N_BOOT,
-                        "boot_seed": ALPHA_BOOT_SEED,
+                        "boot_seed": boot_seed,
                     }
                     for key, value in expected_fit.items():
                         if payload.get(key) != value:
@@ -457,7 +577,7 @@ class M2Generator(BaseGenerator):
                     raise RepulsionStop(", ".join(result.stop_reasons))
                 self.repulsion_fit_result = result
                 deviation_train = residual_deviation(training, deviation_train, result.params())
-        seed = int(self._seed(self.base_c))
+        seed = self._division_seed()
         if self.division != "m2":
             self.division_op = None
         else:
@@ -469,7 +589,10 @@ class M2Generator(BaseGenerator):
                     raise ValueError(f"division_weights requires .pt and matching metadata: {weight_path}")
                 metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
                 expected = self._expected_weight_metadata(train_embryos)
+                self._validate_v107_weight_metadata("division", V107_DIV_META_KEYS, metadata, expected)
                 for key, value in expected.items():
+                    if key in V107_DIV_META_KEYS:
+                        continue
                     if metadata.get(key) != value:
                         raise ValueError(f"division weight metadata mismatch for {key}: {metadata.get(key)!r} != {value!r}")
                 state_dict = torch.load(weight_path, map_location="cpu")
@@ -503,6 +626,7 @@ class M2Generator(BaseGenerator):
                     train_embryos, training.sigma_z if deviation_train is None else deviation_train.sigma_z,
                     self.repulsion_fit_result,
                 )
+                self._validate_v107_weight_metadata("migration", V107_MIG_META_KEYS, metadata, expected)
                 defaults = {"edge_deviation": False, "loss_weighting": "row", "repulsion": None}
                 if self.migration_input == "position":
                     defaults.update({
@@ -512,7 +636,7 @@ class M2Generator(BaseGenerator):
                         "anchor": None,
                     })
                 for key, value in expected.items():
-                    if key == "migration_target":
+                    if key == "migration_target" or key in V107_MIG_META_KEYS:
                         continue
                     actual = metadata.get(key, defaults.get(key))
                     if actual != value:
@@ -537,7 +661,7 @@ class M2Generator(BaseGenerator):
                     training,
                     sigma_aug_um=self.sigma_aug_mig_um,
                     epochs=self.epochs_mig,
-                    seed=self._seed(self.c if self.migration_input == "anchor_deviation" else self.base_c),
+                    seed=self._migration_seed(self.c if self.migration_input == "anchor_deviation" else self.base_c),
                     target_mode=self.migration_target,
                     deviation=deviation_train,
                     loss_weighting=self.loss_weighting,
@@ -551,7 +675,7 @@ class M2Generator(BaseGenerator):
                         steps=2000,
                         n_start=4,
                         horizon=4,
-                        seed=self._seed(self.c),
+                        seed=self._migration_seed(self.c),
                         lr=1e-4,
                         weight_decay=1e-4,
                     )
