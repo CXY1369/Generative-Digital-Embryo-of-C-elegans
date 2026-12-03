@@ -1558,3 +1558,30 @@ def test_RV05_DE07_real_fit_calibrates_n1_after_t1_and_adds_base_once(repulsion_
     np.testing.assert_allclose(trace["dd_det"], rep + rev, rtol=0., atol=1e-12)
     raw = state.pos + anchor_delta + trace["dd_flow"] + rep + rev
     np.testing.assert_allclose(actual.pos, raw - raw.mean(axis=0), rtol=0., atol=1e-12)
+
+
+def test_cv_fit_can_train_each_head_with_real_epoch_callbacks(repulsion_bundle, tmp_path):
+    _, tables, registration = repulsion_bundle
+    never_read = tmp_path / "absent_repulsion_fit.json"
+    div = _repulsion_gen(repulsion_bundle, 56, repulsion_fit=str(never_read), t0_birth="median_beff_v1")
+    seen = []
+
+    def callback(operator, epoch, net):
+        assert all(torch.isfinite(parameter).all() for parameter in net.parameters())
+        seen.append((operator, epoch))
+
+    div.fit(tables, registration, "B2", "centered", fit_operators=frozenset({"division"}), on_epoch_end=callback)
+    assert seen == [("division", 1)]
+    assert div.migration_op is None and div.division_op is not None
+    assert len(div.division_loss_curve) == 1
+    assert not div.migration_loss_curve
+    assert "division" in div.fit_stage_seconds and "repulsion" not in div.fit_stage_seconds
+
+    seen.clear()
+    mig = _repulsion_gen(repulsion_bundle, 53)
+    mig.fit(tables, registration, "B2", "centered", fit_operators=frozenset({"migration"}), on_epoch_end=callback)
+    assert seen == [("migration", 1)]
+    assert mig.migration_op is not None and mig.division_op is None
+    assert len(mig.migration_loss_curve) == 1
+    assert not mig.division_loss_curve
+    assert "migration" in mig.fit_stage_seconds and "division" not in mig.fit_stage_seconds

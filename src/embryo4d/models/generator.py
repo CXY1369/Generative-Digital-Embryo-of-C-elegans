@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 import numpy as np
 import pandas as pd
@@ -323,6 +324,7 @@ class M2Generator(BaseGenerator):
         self.migration_loss_curve: list[float] = []
         self.finetune_result: dict[str, object] | None = None
         self.envelope_axes = np.ones(3, dtype=np.float64)
+        self.fit_stage_seconds: dict[str, float] = {}
 
     def _stage_b_switches(self) -> list[str]:
         active = [name for name, values in _STAGE_B_SWITCH_VALUES.items() if getattr(self, name) != values[0]]
@@ -580,8 +582,20 @@ class M2Generator(BaseGenerator):
         registration: dict[str, Any],
         mode: str,
         frame: str,
+        *,
+        fit_operators: frozenset[str] | None = None,
+        on_epoch_end: Callable[[str, int, torch.nn.Module], None] | None = None,
     ) -> None:
         fit_start = time.perf_counter()
+        known_operators = {"migration", "division"}
+        if fit_operators is not None and (not fit_operators or not fit_operators <= known_operators):
+            raise ValueError("fit_operators must be a nonempty subset of migration and division")
+        selected = known_operators if fit_operators is None else fit_operators
+        fit_migration = "migration" in selected
+        fit_division = "division" in selected
+        if self.multistep and selected != known_operators:
+            raise ValueError("multistep requires fitting both operators")
+        self.fit_stage_seconds = {}
         self.repulsion_fit_result = None
         train_embryos, envelopes = self._validate_fit(train_tables, registration, mode, frame)
         self.l2 = None
@@ -599,14 +613,20 @@ class M2Generator(BaseGenerator):
         self.migration_loss_curve = []
         self.finetune_result = None
 
+        stage_start = time.perf_counter()
         training = build_training_set(train_tables, envelopes)
+        self.fit_stage_seconds["training_tables"] = time.perf_counter() - stage_start
         self.envelope_axes = training.envelope_axes.copy()
         deviation_train = None
-        if self.migration_input == "anchor_deviation":
+        if self.migration_input == "anchor_deviation" and (fit_migration or self.division_base != "mother_pos"):
+            stage_start = time.perf_counter()
             self.anchor = CausalAnchor.fit(train_tables, self.t0_birth)
             loo = loo_causal_anchors(train_tables, self.t0_birth)
+            self.fit_stage_seconds["anchors"] = time.perf_counter() - stage_start
+        if fit_migration and self.migration_input == "anchor_deviation":
             deviation_train = build_deviation_set(training, loo)
             if self.repulsion != "none":
+                stage_start = time.perf_counter()
                 inputs = fit_inputs(training, loo, train_tables.events)
                 boot_seed = ALPHA_BOOT_SEED if self.cv_seed_base is None else self.cv_seed_base + 5
                 if self.repulsion_fit is None:
@@ -626,13 +646,16 @@ class M2Generator(BaseGenerator):
                     result = RepulsionFit.from_json(payload)
                 if result.stop_reasons:
                     raise RepulsionStop(", ".join(result.stop_reasons))
+                self.fit_stage_seconds["repulsion"] = time.perf_counter() - stage_start
                 self.repulsion_fit_result = result
                 if self.reversion != "none":
+                    stage_start = time.perf_counter()
                     deviation_train = residual_deviation(training, deviation_train, result.params(), recompute_sigma=False)
                     self.kappa_fit_result = fit_kappa(training, loo)
                     deviation_train = reversion_residual(
                         training, deviation_train, self.kappa_fit_result["kappa_table"], loo, result.params(),
                     )
+                    self.fit_stage_seconds["reversion"] = time.perf_counter() - stage_start
                 else:
                     deviation_train = residual_deviation(training, deviation_train, result.params())
                 if self.pi != "none":
@@ -640,9 +663,10 @@ class M2Generator(BaseGenerator):
 
                     self.pi_params = exclusion_params_from_fit(result)
         seed = self._division_seed()
-        if self.division != "m2":
+        if self.division != "m2" or not fit_division:
             self.division_op = None
         else:
+            stage_start = time.perf_counter()
             self.division_op = DivisionOperator(self.group, hidden=self.hidden)
             division_options = {}
             if self.division_base != "mother_pos":
@@ -667,6 +691,8 @@ class M2Generator(BaseGenerator):
                 self.division_op.net.load_state_dict(state_dict)
                 self.division_op.net.eval()
             else:
+                if on_epoch_end is not None:
+                    division_options["on_epoch_end"] = partial(on_epoch_end, "division")
                 self.division_loss_curve = self.division_op.fit(
                     training,
                     sigma_aug_um=self.sigma_aug_um,
@@ -674,8 +700,9 @@ class M2Generator(BaseGenerator):
                     seed=seed,
                     **division_options,
                 )
+            self.fit_stage_seconds["division"] = time.perf_counter() - stage_start
 
-        if self.migration == "m2":
+        if self.migration == "m2" and fit_migration:
             self.migration_op = MigrationOperator(
                 self.group,
                 hidden=self.hidden,
@@ -684,14 +711,17 @@ class M2Generator(BaseGenerator):
             )
             self.migration_op.dynamic_edges = self.edge_geometry != "static"
             if self.noise_prior != "none":
+                stage_start = time.perf_counter()
                 assert deviation_train is not None
                 self.noise_prior_fit = fit_lambda(training, deviation_train, _moving_cells_by_frame(training))
                 self.migration_op.noise_lambda = self.noise_prior_fit["lambda"]
+                self.fit_stage_seconds["noise_prior"] = time.perf_counter() - stage_start
             if self.pi_params is not None:
                 from embryo4d.models.exclusion import sisters_by_train_frame
 
                 self.migration_op.exclusion = self.pi_params
                 self.migration_op.sisters_by_frame = sisters_by_train_frame(training, train_tables)
+            stage_start = time.perf_counter()
             if self.migration_weights is not None:
                 weight_path = Path(self.migration_weights)
                 metadata_path = self._weight_metadata_path(weight_path)
@@ -745,6 +775,7 @@ class M2Generator(BaseGenerator):
                     target_mode=self.migration_target,
                     deviation=deviation_train,
                     loss_weighting=self.loss_weighting,
+                    **({"on_epoch_end": partial(on_epoch_end, "migration")} if on_epoch_end is not None else {}),
                 )
                 if self.multistep:
                     assert self.division_op is not None
@@ -759,6 +790,7 @@ class M2Generator(BaseGenerator):
                         lr=1e-4,
                         weight_decay=1e-4,
                     )
+            self.fit_stage_seconds["migration"] = time.perf_counter() - stage_start
         else:
             self.migration_op = None
         self.last_fit_seconds[(self.group, self.division)] = time.perf_counter() - fit_start
@@ -1071,7 +1103,7 @@ class M2Generator(BaseGenerator):
 
     def rollout_from(
         self, start_state: FrameState, test_inputs: B2TestInputs, n_steps: int, seed: int,
-        sampling_mode: str | None = None,
+        sampling_mode: str | None = None, *, traces: list[dict] | None = None,
     ) -> list[FrameState]:
         """Start a new rollout at a true frame, using grid indices for generated frames."""
         grid0 = int(round(start_state.t_min / DT_MIN))
@@ -1094,7 +1126,12 @@ class M2Generator(BaseGenerator):
                 self.sampling_mode = sampling_mode
             for grid in range(grid0, grid0 + n_steps):
                 divisions, disappear = cursor.pop_until((grid + 1) * DT_MIN)
-                frame = self._step(frame, divisions, disappear, rngs, test_inputs)
+                if traces is None:
+                    frame = self._step(frame, divisions, disappear, rngs, test_inputs)
+                else:
+                    trace = {}
+                    frame = self._step(frame, divisions, disappear, rngs, test_inputs, trace=trace)
+                    traces.append(trace)
                 trajectory.append(frame)
         finally:
             self.sampling_mode = original_mode
