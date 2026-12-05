@@ -3,6 +3,9 @@
 from collections import Counter
 from copy import deepcopy
 from dataclasses import replace
+from datetime import datetime, timezone
+from functools import partial
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -240,6 +243,108 @@ def test_gt10_bootstrap_weights_repeated_clusters_and_uses_linear_quantiles(gate
                              method="linear")
     assert np.array_equal(gate._cluster_interval(pairs), expected)
     assert np.array_equal(gate._cluster_interval(list(reversed(pairs))), expected)
+
+
+WINDOW_END = "2026-12-05T05:00:00-08:00"
+
+
+def test_gt11a_run_deadline_is_json_serializable(gate, tmp_path):
+    parser = gate._parser()
+    command = ["run", "--output-dir", str(tmp_path), "--a2a-rows", str(tmp_path / "a2a.json"),
+               "--window-end"]
+    args = parser.parse_args([*command, WINDOW_END])
+    params = json.loads(json.dumps(gate.cv._jsonable(vars(args)), allow_nan=False))
+    assert params["window_end"] == WINDOW_END
+    with pytest.raises(SystemExit) as error:
+        parser.parse_args([*command, "2026-12-05T05:00:00"])
+    assert error.value.code == 2
+    deadline = gate._deadline(args)
+    assert isinstance(deadline, datetime) and deadline.tzinfo is not None
+    assert deadline == datetime(2026, 12, 5, 13, 0, tzinfo=timezone.utc)
+    timing = parser.parse_args(["timing", "--output-dir", str(tmp_path)])
+    assert gate._deadline(timing) is None
+    assert gate._deadline(SimpleNamespace(window_end=None)) is None
+
+
+@pytest.fixture
+def gate_run_setup(gate, tmp_path, monkeypatch):
+    units = [gate._gate_unit(EMBRYOS, k) for k in range(17)]
+    rows = _rows(units)
+    threshold = _threshold()
+    raw = threshold["thr_cov90"] - 0.054
+    g2_values, coverage_values = [], []
+    for row in rows:
+        if row["generator"] != "R":
+            continue
+        row.update(threshold["g2_thr"], coverage_90_macro=raw)
+        if row["seed_block"] == 1:
+            identity = {key: row[key] for key in ("fold_id", "embryo")}
+            g2_values.append({**identity, **threshold["g2_thr"]})
+            coverage_values.append({**identity, "coverage_90_macro": raw})
+    threshold.update(raw=raw, offset=0.054, g2_values=g2_values, values=coverage_values)
+    folds = [{"unit": u, "status": "completed", "rows": [r for r in rows if r["fold_id"] == u["fold_id"]]}
+             for u in units]
+    a2a = tmp_path / "a2a.json"
+    a2a.write_text(json.dumps({"rows": [r for r in folds[0]["rows"] if r["generator"] == "c60"]}),
+                   encoding="utf-8")
+    output = tmp_path / "run"
+    command = ["run", "--output-dir", str(output), "--window-end", WINDOW_END, "--a2a-rows", str(a2a)]
+    monkeypatch.setattr(gate, "GATE_ROOT", tmp_path)
+    # The production function's default root was bound when it was defined.
+    monkeypatch.setattr(gate, "_reserve_gate", partial(gate._reserve_gate, gate_root=tmp_path))
+    monkeypatch.setattr(gate, "_frozen_inputs", lambda *args: (gate.RECIPE, threshold, {}))
+    monkeypatch.setattr(gate, "_gate_data", lambda config: SimpleNamespace(input_paths=[]))
+    return SimpleNamespace(command=command, output=output, folds=folds)
+
+
+def test_gt11b_run_writes_manifest_and_gate_summaries(gate, gate_run_setup, monkeypatch):
+    setup = gate_run_setup
+
+    def fake_timed_folds(args, journal, recipe, *, previous):
+        assert previous is None
+        # Keep the first manifest write that happens before any real fold dispatch.
+        with journal.phase("training"):
+            return setup.folds
+
+    monkeypatch.setattr(gate, "_timed_folds", fake_timed_folds)
+    assert gate.main(setup.command) == 0
+    manifest = gate.cv._read(setup.output / "manifest.json")
+    assert manifest["status"] == "completed"
+    assert manifest["params"]["window_end"] == WINDOW_END
+    assert manifest["phases"]["training"]["status"] == "completed"
+    assert gate.cv._read(setup.output / "gate_summary.json")["status"] == "completed"
+    assert (setup.output / "gate_summary.md").is_file()
+    assert (setup.output / "gate_started.json").is_file()
+
+
+def test_gt11c_run_resumes_after_infrastructure_failure(gate, gate_run_setup, monkeypatch):
+    setup = gate_run_setup
+
+    def interrupted(args, journal, recipe, *, previous):
+        assert previous is None
+        with journal.phase("training"):
+            journal.output("fold_0.json", setup.folds[0])
+            (setup.output / "cancel_gate").touch()
+            raise OSError("simulated infrastructure failure")
+
+    monkeypatch.setattr(gate, "_timed_folds", interrupted)
+    assert gate.main(setup.command) == 1
+    manifest_path = setup.output / "manifest.json"
+    manifest = gate.cv._read(manifest_path)
+    assert manifest["status"] == "infrastructure_error"
+    assert manifest["error"] == "simulated infrastructure failure"
+    start_marker = setup.output / "gate_started.json"
+    marker_before_resume = start_marker.read_bytes()
+
+    def resumed(args, journal, recipe, *, previous):
+        assert previous == setup.folds[:1]
+        assert not (setup.output / "cancel_gate").exists()
+        return previous + setup.folds[1:]
+
+    monkeypatch.setattr(gate, "_timed_folds", resumed)
+    assert gate.main([*setup.command, "--resume", str(setup.output)]) == 0
+    assert gate.cv._read(manifest_path)["status"] == "completed"
+    assert start_marker.read_bytes() == marker_before_resume
 
 
 @pytest.fixture

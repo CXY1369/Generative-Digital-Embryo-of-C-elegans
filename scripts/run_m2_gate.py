@@ -929,7 +929,7 @@ def _timed_folds(args, journal, recipe, *, previous=None):
     ids = [k for k in args.folds if k not in completed]
     items = [(args.config, k, args.output_dir, args.weights_dir, journal.record["head"], recipe, cancel)
              for k in ids]
-    deadline = getattr(args, "window_end", None)
+    deadline = _deadline(args)
     with _MemorySampler() as memory, ProcessPoolExecutor(
         max_workers=args.workers, mp_context=multiprocessing.get_context("spawn"), initializer=cv._init_worker
     ) as pool:
@@ -1017,7 +1017,12 @@ def _parse_deadline(value):
     stamp = datetime.fromisoformat(value)
     if stamp.tzinfo is None:
         raise argparse.ArgumentTypeError("use an ISO timestamp with timezone offset")
-    return stamp
+    return stamp.isoformat()
+
+
+def _deadline(args):
+    window_end = getattr(args, "window_end", None)
+    return None if window_end is None else datetime.fromisoformat(window_end)
 
 
 def _parser():
