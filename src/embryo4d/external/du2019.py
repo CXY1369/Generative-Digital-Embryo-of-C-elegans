@@ -1,8 +1,11 @@
-"""Du 2019 lineage tracks and body-axis coordinates for the six open embryos."""
+"""Du 2019 lineage tracks and guarded body-axis coordinate access."""
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
 from pathlib import Path
 import re
 
@@ -37,7 +40,52 @@ _CHIRALITY_PAIRS = (("ABal", "ABar"), ("ABpl", "ABpr"))
 
 
 class SealedDataError(RuntimeError):
-    """Coordinates are unavailable outside the open Du group."""
+    """Coordinates are unavailable for this embryo without valid authorization."""
+
+
+@dataclass(frozen=True, eq=False)
+class Unsealed:
+    lock_sha256: str
+    marker_path: Path
+
+
+_ISSUED: set[Unsealed] = set()
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_ISSUED.clear)
+
+
+def issue_unsealed(lock_sha256: str, marker_path: Path) -> Unsealed:
+    """Consume the single opening attempt before issuing in-process access."""
+    parent = marker_path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    try:
+        stream = open(marker_path, "x", encoding="utf-8")
+    except FileExistsError as exc:
+        raise FileExistsError(f"已经开封过: {marker_path}") from exc
+    with stream:
+        json.dump({
+            "lock_sha256": lock_sha256,
+            "started_utc": datetime.now(timezone.utc).isoformat(),
+            "pid": os.getpid(),
+        }, stream)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    issued = Unsealed(lock_sha256, marker_path)
+    _ISSUED.add(issued)
+    return issued
+
+
+def _check_coordinate_access(embryo: str, unsealed: Unsealed | None) -> None:
+    if embryo not in DU_ALL:
+        raise SealedDataError(f"{embryo}: coordinates are unavailable")
+    if embryo not in DU_OPEN and not any(issued is unsealed for issued in _ISSUED):
+        raise SealedDataError(f"{embryo}: coordinates are unavailable")
 
 
 def _track_path(embryo: str) -> Path:
@@ -79,10 +127,9 @@ def read_du_names(embryo: str) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["embryo", "frame", "cell"])
 
 
-def read_du_coordinates(embryo: str) -> pd.DataFrame:
-    """Load open-group tracks in micrometers."""
-    if embryo not in DU_OPEN:
-        raise SealedDataError(f"{embryo}: coordinates are unavailable")
+def read_du_coordinates(embryo: str, *, unsealed: Unsealed | None = None) -> pd.DataFrame:
+    """Load tracks in micrometers after verifying coordinate access."""
+    _check_coordinate_access(embryo, unsealed)
     track = read_du_names(embryo)
     points = []
     with _track_path(embryo).open(encoding="utf-8") as stream:
@@ -97,6 +144,63 @@ def read_du_coordinates(embryo: str) -> pd.DataFrame:
 
 
 @dataclass(frozen=True)
+class DuAxes:
+    embryo: str
+    frame_t0: int
+    axis_frames: list[int]
+    rotation_3x3: np.ndarray
+    traj_df: pd.DataFrame
+
+
+class AxisGeometryError(ValueError):
+    """One of the registered geometric failures of the body-axis fit."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
+
+
+def _geometry_reason(error: ValueError | RuntimeError) -> str | None:
+    message = str(error)
+    if isinstance(error, ValueError):
+        if message.startswith("No frame contains all four founder cells"):
+            return "no_four_cell_frame"
+        if message.startswith("frame_t0=") and "disagrees with min(ABa_end=" in message:
+            return "t0_mismatch"
+        if message.startswith("Zero-norm vector encountered"):
+            return "zero_norm"
+        if "expected 1 foreground row" in message:
+            return "t0_foreground_rows"
+    if isinstance(error, RuntimeError) and "body-axis rotation failed SO(3) check" in message:
+        return "not_so3"
+    return None
+
+
+def axes_from_coordinates(embryo: str, data: pd.DataFrame) -> DuAxes:
+    try:
+        frame_t0, axis_frames, _ = find_t0_and_axis_frames(data)
+    except (ValueError, RuntimeError) as exc:
+        reason = _geometry_reason(exc)
+        if reason is None:
+            raise
+        raise AxisGeometryError(reason) from exc
+    data["t_min"] = (data.frame - frame_t0) * DT_DU
+    origin = data.loc[(data.frame == frame_t0) & data.cell.isin(FOUR_CELLS), _SEG].mean()
+    origin_row = dict(zip(["fg_x", "fg_y", "fg_z"], origin, strict=True))
+    foreground = pd.DataFrame([dict(frame=frame_t0, fg_n_voxels=0, **origin_row)])
+    try:
+        transform = compute_body_axis_transform(embryo, data, foreground)
+    except (ValueError, RuntimeError) as exc:
+        reason = _geometry_reason(exc)
+        if reason is None:
+            raise
+        raise AxisGeometryError(reason) from exc
+    data[_AXES] = transform.transform(data[_SEG].to_numpy())
+    traj = data[["embryo", "cell", "frame", "t_min", *_AXES]]
+    return DuAxes(embryo, frame_t0, axis_frames, transform.rotation_3x3, traj)
+
+
+@dataclass(frozen=True)
 class DuEmbryo:
     embryo: str
     frame_t0: int
@@ -108,18 +212,9 @@ class DuEmbryo:
     builder_notes: dict[str, int]
 
 
-def build_du_embryo(embryo: str) -> DuEmbryo:
-    data = read_du_coordinates(embryo)
-    frame_t0, axis_frames, _ = find_t0_and_axis_frames(data)
-    data["t_min"] = (data.frame - frame_t0) * DT_DU
-    origin = data.loc[(data.frame == frame_t0) & data.cell.isin(FOUR_CELLS), _SEG].mean()
-    origin_row = dict(zip(["fg_x", "fg_y", "fg_z"], origin, strict=True))
-    transform = compute_body_axis_transform(
-        embryo, data, pd.DataFrame([dict(frame=frame_t0, fg_n_voxels=0, **origin_row)])
-    )
-    data[_AXES] = transform.transform(data[_SEG].to_numpy())
-    traj = data[["embryo", "cell", "frame", "t_min", *_AXES]]
-    built = build_embryo_cells_and_events(embryo, traj, frame_t0, dt_min=DT_DU)
+def tables_from_axes(axes: DuAxes) -> DuEmbryo:
+    traj = axes.traj_df
+    built = build_embryo_cells_and_events(axes.embryo, traj, axes.frame_t0, dt_min=DT_DU)
     notes = {
         name: len(getattr(built, name))
         for name in (
@@ -128,8 +223,13 @@ def build_du_embryo(embryo: str) -> DuEmbryo:
         )
     }
     traj = traj.sort_values(["frame", "cell"], kind="mergesort").reset_index(drop=True)
-    return DuEmbryo(embryo, frame_t0, axis_frames, transform.rotation_3x3, traj,
-                    built.cells_df, built.events_df, notes)
+    return DuEmbryo(axes.embryo, axes.frame_t0, axes.axis_frames, axes.rotation_3x3,
+                    traj, built.cells_df, built.events_df, notes)
+
+
+def build_du_embryo(embryo: str, *, unsealed: Unsealed | None = None) -> DuEmbryo:
+    data = read_du_coordinates(embryo, unsealed=unsealed)
+    return tables_from_axes(axes_from_coordinates(embryo, data))
 
 
 @dataclass(frozen=True)
@@ -140,17 +240,20 @@ class DuTables:
     embryos: dict[str, DuEmbryo]
 
 
-def build_du_tables(embryos: Sequence[str]) -> DuTables:
-    for embryo in embryos:
-        if embryo not in DU_OPEN:
-            raise SealedDataError(f"{embryo}: coordinates are unavailable")
-    built = {embryo: build_du_embryo(embryo) for embryo in embryos}
+def concat_du(embryos: Sequence[DuEmbryo]) -> DuTables:
+    built = {item.embryo: item for item in embryos}
     return DuTables(
         pd.concat([e.traj_df for e in built.values()], ignore_index=True),
         pd.concat([e.cells_df for e in built.values()], ignore_index=True),
         pd.concat([e.events_df for e in built.values()], ignore_index=True),
         built,
     )
+
+
+def build_du_tables(embryos: Sequence[str], *, unsealed: Unsealed | None = None) -> DuTables:
+    for embryo in embryos:
+        _check_coordinate_access(embryo, unsealed)
+    return concat_du([build_du_embryo(embryo, unsealed=unsealed) for embryo in dict.fromkeys(embryos)])
 
 
 def du_train_tables(tables: DuTables, embryos: Sequence[str]) -> TrainTables:

@@ -2,6 +2,7 @@
 from copy import deepcopy
 import importlib
 import inspect
+import json
 from pathlib import Path
 
 import numpy as np
@@ -107,9 +108,186 @@ def test_mixed_batch_guard(du, no_file_reads):
 
 def test_no_coordinate_bypass(du):
     for func in (du.read_du_coordinates, du.build_du_embryo, du.build_du_tables):
-        assert len(inspect.signature(func).parameters) == 1
+        target, unsealed = inspect.signature(func).parameters.values()
+        assert target.name in {"embryo", "embryos"}
+        assert unsealed.name == "unsealed"
+        assert unsealed.kind is inspect.Parameter.KEYWORD_ONLY
+        assert unsealed.default is None
+    assert tuple(inspect.signature(du.read_du_names).parameters) == ("embryo",)
     source = inspect.getsource(du)
     assert not any(token in source for token in ("environ", "getenv", "argparse", "sys.argv"))
+
+
+def test_fabricated_permission_does_not_open_file(du, raw, monkeypatch, tmp_path):
+    marker = tmp_path / "UNSEALED.json"
+    marker.write_text(json.dumps({"lock_sha256": "synthetic"}), encoding="utf-8")
+    write_du(raw, "EMB07", "1\tABa\t100\t200\t30\n")
+    permission = du.Unsealed("synthetic", marker)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("The fabricated permission must fail before opening any file")
+
+    monkeypatch.setattr(Path, "open", unexpected)
+    monkeypatch.setattr("builtins.open", unexpected)
+    monkeypatch.setattr(pd, "read_csv", unexpected)
+    with pytest.raises(du.SealedDataError):
+        du.read_du_coordinates("EMB07", unsealed=permission)
+    with pytest.raises(du.SealedDataError):
+        du.build_du_embryo("EMB07", unsealed=permission)
+    with pytest.raises(du.SealedDataError):
+        du.build_du_tables(["EMB01", "EMB07"], unsealed=permission)
+
+
+@pytest.mark.parametrize("existing", [b"", b"{broken", b'{"lock_sha256": "synthetic"}'])
+def test_existing_marker_is_never_replaced(du, tmp_path, existing):
+    marker = tmp_path / "UNSEALED.json"
+    marker.write_bytes(existing)
+    issued = set(du._ISSUED)
+    with pytest.raises(FileExistsError, match="已经开封过"):
+        du.issue_unsealed("synthetic", marker)
+    assert marker.read_bytes() == existing
+    assert du._ISSUED == issued
+
+
+def test_issued_permission_opens_only_a_known_embryo(du, raw, tmp_path):
+    marker = tmp_path / "confirmed" / "UNSEALED.json"
+    write_du(raw, "EMB07", "1\tABa\t100\t200\t30\n")
+    permission = du.issue_unsealed("synthetic", marker)
+    record = json.loads(marker.read_text(encoding="utf-8"))
+    assert record["lock_sha256"] == "synthetic"
+    assert record["pid"] == du.os.getpid()
+    assert record["started_utc"].endswith("+00:00")
+    coords = du.read_du_coordinates("EMB07", unsealed=permission)
+    assert coords.to_records(index=False).tolist() == [("EMB07", "ABa", 1, 22.0, 44.0, 30.0)]
+    with pytest.raises(du.SealedDataError):
+        du.read_du_coordinates("EMB99", unsealed=permission)
+
+
+def test_marker_has_one_successful_issuing_attempt(du, tmp_path):
+    marker = tmp_path / "UNSEALED.json"
+    first = du.issue_unsealed("synthetic", marker)
+    marker_bytes = marker.read_bytes()
+    issued = set(du._ISSUED)
+    assert any(token is first for token in issued)
+    with pytest.raises(FileExistsError, match="已经开封过"):
+        du.issue_unsealed("different", marker)
+    assert du._ISSUED == issued
+    assert marker.read_bytes() == marker_bytes
+
+
+@pytest.mark.parametrize("failed_sync", [1, 2])
+def test_sync_failure_consumes_attempt_without_issuing(du, monkeypatch, tmp_path, failed_sync):
+    marker = tmp_path / "UNSEALED.json"
+    issued = set(du._ISSUED)
+    syncs = []
+
+    def fail_sync(fd):
+        syncs.append(fd)
+        if len(syncs) == failed_sync:
+            raise OSError("injected fsync failure")
+
+    monkeypatch.setattr(du.os, "fsync", fail_sync)
+    with pytest.raises(OSError, match="injected fsync failure"):
+        du.issue_unsealed("synthetic", marker)
+    assert marker.is_file()
+    assert du._ISSUED == issued
+    with pytest.raises(FileExistsError, match="已经开封过"):
+        du.issue_unsealed("synthetic", marker)
+    assert len(syncs) == failed_sync
+    assert du._ISSUED == issued
+
+
+@pytest.mark.parametrize(("operation", "error", "reason"), [
+    ("find_t0_and_axis_frames", ValueError("No frame contains all four founder cells {ABa}"), "no_four_cell_frame"),
+    ("find_t0_and_axis_frames", ValueError("frame_t0=3 disagrees with min(ABa_end=5, ABp_end=6)"), "t0_mismatch"),
+    ("compute_body_axis_transform", ValueError("Zero-norm vector encountered"), "zero_norm"),
+    ("compute_body_axis_transform", RuntimeError("EMB01: body-axis rotation failed SO(3) check"), "not_so3"),
+    ("compute_body_axis_transform", ValueError("EMB01: expected 1 foreground row for frame_t0=1"), "t0_foreground_rows"),
+    ("find_t0_and_axis_frames", ValueError("unrecognized t0 failure"), None),
+    ("compute_body_axis_transform", ValueError("unrecognized rotation failure"), None),
+    ("compute_body_axis_transform", ValueError("EMB01: body-axis rotation failed SO(3) check"), None),
+])
+def test_only_registered_axis_exceptions_are_geometric(du, monkeypatch, operation, error, reason):
+    data = pd.DataFrame({
+        "cell": list(FOUR_CELLS), "frame": 1,
+        "seg_x": [0.0, 1.0, -1.0, 0.0], "seg_y": [-1.0, 0.0, 0.0, 1.0],
+        "seg_z": 0.0,
+    })
+
+    def reject(*args):
+        raise error
+
+    monkeypatch.setattr(du, operation, reject)
+    if reason is None:
+        with pytest.raises(ValueError) as exc:
+            du.axes_from_coordinates("EMB01", data)
+        assert exc.value is error
+    else:
+        with pytest.raises(du.AxisGeometryError) as exc:
+            du.axes_from_coordinates("EMB01", data)
+        assert exc.value.reason == reason
+
+
+def test_du_axis_and_tables_match_task_a_golden(du, raw, monkeypatch):
+    write_du(raw, "EMB01", """1\tP2\t50\t150\t30
+1\tEMS\t-50\t50\t30
+1\tABp\t150\t50\t30
+1\tABa\t50\t-50\t30
+2\tP2\t50\t200\t30
+2\tEMS\t-50\t100\t30
+2\tABp\t150\t100\t30
+2\tABa\t50\t0\t30
+3\tP2\t50\t200\t30
+3\tEMS\t-50\t100\t30
+3\tABp\t150\t100\t30
+3\tABar\t100\t150\t33
+3\tABal\t0\t50\t29
+""")
+    transform = du.compute_body_axis_transform
+    origins = []
+
+    def record_origin(*args):
+        result = transform(*args)
+        origins.append(result.origin_um.tolist())
+        return result
+
+    monkeypatch.setattr(du, "compute_body_axis_transform", record_origin)
+    got = du.build_du_embryo("EMB01")
+    assert got.frame_t0 == 2
+    assert got.axis_frames == [1, 2]
+    assert origins == [[11.0, 22.0, 30.0]]
+    np.testing.assert_array_equal(got.rotation_3x3, [[0, 1, 0], [0, 0, 1], [1, 0, 0]])
+    # Captured from the task A implementation at 5f45601 before the refactor.
+    traj = pd.DataFrame([
+        ("EMB01", "ABa", 1, -1.25, -33.0, 0.0, 0.0),
+        ("EMB01", "ABp", 1, -1.25, -11.0, 0.0, 22.0),
+        ("EMB01", "EMS", 1, -1.25, -11.0, 0.0, -22.0),
+        ("EMB01", "P2", 1, -1.25, 11.0, 0.0, 0.0),
+        ("EMB01", "ABa", 2, 0.0, -22.0, 0.0, 0.0),
+        ("EMB01", "ABp", 2, 0.0, 0.0, 0.0, 22.0),
+        ("EMB01", "EMS", 2, 0.0, 0.0, 0.0, -22.0),
+        ("EMB01", "P2", 2, 0.0, 22.0, 0.0, 0.0),
+        ("EMB01", "ABal", 3, 1.25, -11.0, -1.0, -11.0),
+        ("EMB01", "ABar", 3, 1.25, 11.0, 3.0, 11.0),
+        ("EMB01", "ABp", 3, 1.25, 0.0, 0.0, 22.0),
+        ("EMB01", "EMS", 3, 1.25, 0.0, 0.0, -22.0),
+        ("EMB01", "P2", 3, 1.25, 22.0, 0.0, 0.0),
+    ], columns=["embryo", "cell", "frame", "t_min", "ap", "lr", "dv"])
+    cells = pd.DataFrame([
+        ("EMB01", "ABa", "", "AB", 2, "ap", 1, 2, np.nan, 0.625, np.nan, "divided"),
+        ("EMB01", "ABal", "ABa", "AB", 3, "lr", 3, 3, 0.625, np.nan, np.nan, "recording_end"),
+        ("EMB01", "ABar", "ABa", "AB", 3, "lr", 3, 3, 0.625, np.nan, np.nan, "recording_end"),
+        ("EMB01", "ABp", "", "AB", 2, "ap", 1, 3, np.nan, np.nan, np.nan, "recording_end"),
+        ("EMB01", "EMS", "", "", 2, "none", 1, 3, np.nan, np.nan, np.nan, "recording_end"),
+        ("EMB01", "P2", "", "", 2, "none", 1, 3, np.nan, np.nan, np.nan, "recording_end"),
+    ], columns=CELLS)
+    events = pd.DataFrame([
+        ("EMB01", "ABa", "ABal", "ABar", "lr", 2, 3, 0.625,
+         -22.0, 0.0, 0.0, -11.0, -1.0, -11.0, 11.0, 3.0, 11.0),
+    ], columns=EVENTS)
+    pd.testing.assert_frame_equal(got.traj_df, traj, check_exact=True)
+    pd.testing.assert_frame_equal(got.cells_df, cells, check_exact=True)
+    pd.testing.assert_frame_equal(got.events_df, events, check_exact=True)
 
 
 def test_integer_coordinates_and_voxel_scaling(du, raw):
@@ -315,6 +493,26 @@ def test_scoring_reuses_samples_and_uses_stagewise_arithmetic(mf):
                 assert before.keys() == after.keys()
                 for cell in before:
                     np.testing.assert_array_equal(before[cell], after[cell])
+
+
+def test_p1_with_nonzero_reference_error_and_distinct_stage_scales(mf):
+    def positions(separation):
+        return {"a": np.zeros(3), "b": np.array([separation, 0.0, 0.0])}
+
+    stages = (10, 20)
+    truth = {s: positions(0.0) for s in stages}
+    samples = {
+        "R": {10: [positions(2.0)] * 2, 20: [positions(4.0)] * 2},
+        "g": {10: [positions(6.0)] * 2, 20: [positions(10.0)] * 2},
+    }
+    reference, prediction = mf.score_samples(
+        samples, truth, {s: [("a", "b")] for s in stages}, {10: 4.0, 20: 8.0},
+        {s: 1.0 for s in stages}, {s: 2 for s in stages}, embryo="synthetic", stages=stages,
+    )
+    assert reference["rmse_by_stage"] == {10: 1.0, 20: 2.0}
+    assert prediction["rmse_by_stage"] == {10: 3.0, 20: 5.0}
+    assert prediction["p1_delta_vs_R_by_stage"] == {10: 0.5, 20: 0.375}
+    assert prediction["p1_delta_vs_R_macro"] == 0.4375
 
 
 def test_short_samples_do_not_enter_overlap_average(mf):
