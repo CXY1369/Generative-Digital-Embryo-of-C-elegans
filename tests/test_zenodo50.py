@@ -238,6 +238,15 @@ def test_decision_boundaries(z, mean, lower, neg_blocks, batches, k, expected):
     assert z.decide(mean, lower, 45, [-1] * neg_blocks + [0] * (4 - neg_blocks), batches, k) == expected
 
 
+@pytest.mark.parametrize("n,n_lower,expected", [
+    (44, 29, "中间"), (44, 30, "过关"),
+    (43, 28, "中间"), (43, 29, "过关"),
+    (31, 20, "中间"), (31, 21, "过关"),
+])
+def test_decision_rounds_required_embryos_up(z, n, n_lower, expected):
+    assert z.decide(-0.03, n_lower, n, [-0.03] * 4, 8, 11) == expected
+
+
 def test_cluster_se_flip_and_empty_batch(z):
     from itertools import product
 
@@ -293,6 +302,28 @@ def test_commit_points_reject_tampering(z, committed):
     assert z._valid_eligibility(path, inv) is None
     eligible_file.write_text(json.dumps({**payload, "bad": float("nan")}))
     assert z._valid_eligibility(path, inv) is None
+
+
+@pytest.mark.parametrize("n", [29, 30])
+def test_minimum_eval_embryos_requires_thirty(z, archive, tmp_path, n):
+    inv = z.inventory(archive)
+    opened = [dict(embryo=e, result=z.expected_open_result(e)) for e in z.OPEN]
+    evaluation = inv.loc[inv.group == "eval"]
+    first_in_each_batch = evaluation.groupby("session").head(1).embryo
+    remaining = evaluation.loc[~evaluation.embryo.isin(first_in_each_batch), "embryo"]
+    qualified = set([*first_in_each_batch, *remaining][:n])
+    evaluated = [
+        dict(embryo=r.embryo, session=r.session, result="合格" if r.embryo in qualified else "手性不合格")
+        for r in evaluation.itertuples()
+    ]
+
+    z.write_eligibility(tmp_path, opened, evaluated, inv)
+    eligibility = z.read_json(tmp_path / "eligibility.json")
+    assert eligibility["n"] == n and eligibility["k"] == 11
+    if n == 29:
+        assert eligibility["status"] == "不完整"
+    else:
+        assert "status" not in eligibility
 
 
 def test_status_priority_and_fold_failure(z, committed):
