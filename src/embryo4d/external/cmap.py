@@ -4,6 +4,9 @@ from __future__ import annotations
 from collections import Counter
 import csv
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
 from math import isfinite
 import os
 from pathlib import Path
@@ -132,12 +135,72 @@ def _filename(embryo, frame):
     return f"{embryo}_{frame:03d}_nucLoc.csv"
 
 
-def _check_coordinate_access(embryo):
-    if embryo not in OPEN:
-        raise SealedDataError("coordinates are unavailable")
+@dataclass(frozen=True, eq=False)
+class _Access:
+    root: Path
+    marker: Path
+    marker_sha256: str
 
 
-def _read_file(path, *, header=HEADER, coordinates=False):
+class StartupFailure(RuntimeError):
+    pass
+
+
+_ISSUED: list[_Access] = []
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_ISSUED.clear)
+
+
+def open_once(lock_path, lock_sha256, *, marker_path=MARKER_PATH, root=RAW_DIR) -> _Access:
+    root = checked_path(root)
+    if os.path.islink(marker_path):
+        raise FileExistsError(marker_path)
+    marker = checked_path(marker_path)
+    if marker.is_relative_to(RAW_DIR) or marker.is_relative_to(root) or marker.is_relative_to(SAMPLE04_DIR):
+        raise StartupFailure("The marker must be outside the raw data root")
+    if root == RAW_DIR:
+        if marker != MARKER_PATH:
+            raise StartupFailure("Registered data require the registered marker")
+        try:
+            from . import cmap_final
+
+            cmap_final.verify_lock(lock_path, lock_sha256)
+        except Exception as error:
+            raise StartupFailure(f"Lock verification failed: {error}") from error
+    elif marker == MARKER_PATH or marker.is_relative_to(BASE_DIR):
+        raise StartupFailure("Fake roots require a marker outside the registered output directory")
+    if not re.fullmatch(r"[0-9a-f]{64}", lock_sha256):
+        raise ValueError("Invalid lock digest")
+    data = json.dumps({"lock_sha256": lock_sha256, "utc": datetime.now(timezone.utc).isoformat()},
+                      sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    descriptor = os.open(marker.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    access = _Access(root, marker, sha256(data).hexdigest())
+    _ISSUED.append(access)
+    return access
+
+
+def _check_coordinate_access(embryo, access=None, root=RAW_DIR):
+    if embryo in OPEN:
+        return
+    if embryo in EVAL and any(token is access for token in _ISSUED) and access.root == checked_path(root):
+        try:
+            if access.marker.is_file() and sha256_file(access.marker) == access.marker_sha256:
+                return
+        except OSError:
+            pass
+    raise SealedDataError("coordinates are unavailable")
+
+
+def _read_file(path, *, header=HEADER, coordinates=False, access=None, root=None):
     path = checked_path(path)
     sample04 = any(path == checked_path(SAMPLE04_DIR / _filename("Sample04", f)) for f in (5, 30)) if (
         header == SAMPLE04_HEADER
@@ -146,7 +209,10 @@ def _read_file(path, *, header=HEADER, coordinates=False):
     if not sample04 and header != HEADER:
         raise CmapFormatError(path, 0, "unsupported_header")
     if coordinates and not sample04:
-        _check_coordinate_access(embryo)
+        root = checked_path(path.parent.parent if root is None else root)
+        if not path.is_relative_to(root / embryo):
+            raise CmapFormatError(path, 0, "embryo_file")
+        _check_coordinate_access(embryo, access, root)
     match = re.fullmatch(rf"{re.escape(embryo)}_([0-9]{{3}})_nucLoc\.csv", path.name)
     if not match:
         raise CmapFormatError(path, 0, "filename")
@@ -179,7 +245,7 @@ def _read_file(path, *, header=HEADER, coordinates=False):
 
 def _rows(embryo, *, coordinates: bool, root=RAW_DIR, access=None):
     if coordinates:
-        _check_coordinate_access(embryo)
+        _check_coordinate_access(embryo, access, root)
     if embryo not in OPEN + EVAL:
         raise CmapFormatError("dataset", 0, "unknown_embryo")
     root = checked_path(root)
@@ -194,7 +260,7 @@ def _rows(embryo, *, coordinates: bool, root=RAW_DIR, access=None):
         path = checked_path(entry)
         if not path.is_relative_to(directory) or path != entry or not path.name.startswith(f"{embryo}_"):
             raise CmapFormatError(entry, 0, "embryo_file")
-        yield path.name, _read_file(path, coordinates=coordinates)
+        yield path.name, _read_file(path, coordinates=coordinates, access=access, root=root)
 
 
 def note_kind(note):
