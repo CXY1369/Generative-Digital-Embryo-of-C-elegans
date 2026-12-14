@@ -18,6 +18,30 @@ def cell_step(n_voxels: int) -> int:
     return max(2, math.ceil(radius / 10))
 
 
+def _triangle_edges(faces):
+    edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]), axis=0)
+    edges.sort(axis=1)
+    return edges
+
+
+def _signed_six_volume(vertices, faces):
+    a, b, c = (vertices[faces] - vertices.mean(axis=0)).transpose(1, 0, 2)
+    return np.einsum('ij,ij->', a, np.cross(b, c))
+
+
+def closed_oriented(vertices, faces):
+    if not len(vertices) or not len(faces):
+        return None
+    edges = _triangle_edges(faces)
+    _, frequency = np.unique(edges[:, 0].astype(np.int64) * len(vertices) + edges[:, 1], return_counts=True)
+    if not np.all(frequency == 2):
+        return None
+    six_volume = _signed_six_volume(vertices, faces)
+    if six_volume == 0:
+        return None
+    return faces[:, [0, 2, 1]] if six_volume < 0 else faces
+
+
 def _label_mesh(label, mask, lo, step):
     hi = lo + np.array(mask.shape) - 1
     for stride in range(step, 0, -1):
@@ -30,21 +54,10 @@ def _label_mesh(label, mask, lo, step):
             if not any(phrase in str(exc).lower() for phrase in ('surface level', 'no surface')):
                 raise
             continue
-        if not len(vertices) or not len(faces):
-            continue
-        edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]), axis=0)
-        edges.sort(axis=1)
-        _, frequency = np.unique(edges[:, 0].astype(np.int64) * len(vertices) + edges[:, 1], return_counts=True)
-        if not np.all(frequency == 2):
-            continue
         vertices = vertices.astype(np.float64) + start
-        a, b, c = (vertices[faces] - vertices.mean(axis=0)).transpose(1, 0, 2)
-        six_volume = np.einsum('ij,ij->', a, np.cross(b, c))
-        if six_volume == 0:
-            continue
-        if six_volume < 0:
-            faces = faces[:, [0, 2, 1]]
-        return vertices, faces, stride
+        faces = closed_oriented(vertices, faces)
+        if faces is not None:
+            return vertices, faces, stride
     raise ValueError(f'No closed nonzero-volume mesh for label {label}')
 
 
@@ -55,7 +68,9 @@ def cell_mesh(labels, label, step) -> tuple[np.ndarray, np.ndarray, int]:
     return _label_mesh(label, labels[region] == label, np.array([axis.start for axis in region]), step)
 
 
-def frame_meshes(labels, name_dict, voxel_um, rotation, origin_um) -> list[dict]:
+def frame_meshes(labels, name_dict, voxel_um, rotation, origin_um, *, mesher=None) -> list[dict]:
+    if mesher is None:
+        mesher = _label_mesh
     meshes = []
     regions = find_objects(labels)
     bbox_labels = {i for i, region in enumerate(regions, 1) if region is not None}
@@ -64,7 +79,7 @@ def frame_meshes(labels, name_dict, voxel_um, rotation, origin_um) -> list[dict]
         mask = labels[region] == label
         n_voxels = int(np.count_nonzero(mask))
         lo = np.array([axis.start for axis in region])
-        vertices, faces, step = _label_mesh(label, mask, lo, cell_step(n_voxels))
+        vertices, faces, step = mesher(label, mask, lo, cell_step(n_voxels))
         meshes.append(dict(
             label=label, name=name_dict.get(label), n_voxels=n_voxels, step=step,
             vertices=voxel_to_body(vertices, voxel_um, rotation, origin_um).astype(np.float32),

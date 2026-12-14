@@ -38,8 +38,11 @@ def write_glb(path, meshes, *, extras) -> int:
             attrs.append(index)
         index = len(document['meshes'])
         document['meshes'].append({'primitives': [{'attributes': {'POSITION': attrs[0]}, 'indices': attrs[1]}]})
+        node_extras = {k: mesh[k] for k in ('label', 'n_voxels', 'step')}
+        if mesh.get('fallback_raw'):
+            node_extras['fallback_raw'] = True
         document['nodes'].append(dict(mesh=index, name=mesh['name'] or f"unnamed_{mesh['label']}",
-                                      extras={k: mesh[k] for k in ('label', 'n_voxels', 'step')}))
+                                      extras=node_extras))
         document['scenes'][0]['nodes'].append(index)
     if binary:
         document['buffers'].append({'byteLength': len(binary)})

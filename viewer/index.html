@@ -71,18 +71,22 @@
         </section>
         <section class="panel controls">
           <h2>图层</h2>
-          <label class="switch"><input id="nuclei" type="checkbox">细胞核</label>
+          <label class="switch"><input id="nuclei" type="checkbox">细胞核（穿透叠加，不表示前后）</label>
           <label class="switch"><input id="translucent" type="checkbox">半透明表面</label>
+          <label class="switch"><input id="ab8" type="checkbox" checked>AB 细分着色</label>
           <label for="clip" class="clip-title"><span>沿 DV 剖切</span><output id="clip-value">关闭</output></label>
           <input id="clip" type="range" min="-40" max="40" step="0.25" value="40">
+          <p class="layer-note" id="clip-note" hidden>半透明时不显示切面</p>
+          <p class="layer-note" id="shadow-status" role="status">柔和阴影：科学模式关闭</p>
         </section>
         <section class="panel legend">
           <h2>谱系着色</h2>
           <ul id="lineage-legend"></ul>
+          <p class="layer-note" id="legend-note">色相和深浅只区分谱系分支（a 支较深、p 支较浅），不表示信号或状态。细胞身份以侧栏文字为准。</p>
         </section>
       </aside>
     </div>
-    <footer>真实分割 · Sample04 · CShaper（Cao 等 2020）。表面经降采样，每个细胞单独提取；细胞之间的缝隙或穿插可能来自显示上的近似，不能据此判断空腔或是否接触。</footer>
+    <footer>真实分割 · Sample04 · CShaper（Cao 等 2020）。表面经降采样，每个细胞单独提取；细胞之间的缝隙或穿插可能来自显示上的近似，不能据此判断空腔或是否接触。细胞之间的暗线来自光影和显示网格，不能据此判断膜、间隙或接触。展示模式的光影和材质是显示效果；切面是显示网格的截面，不是组织切片。</footer>
   </main>
 </body>
 </html>
