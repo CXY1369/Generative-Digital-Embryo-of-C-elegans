@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>几何基线 · 胚胎演示</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./demo.css">
+  <script type="importmap">
+    {"imports":{"three":"./vendor/three-0.170.0/build/three.module.js"}}
+  </script>
+  <script type="module" src="./demo.js"></script>
+</head>
+<body>
+  <main class="workspace">
+    <header class="masthead">
+      <h1>几何基线</h1>
+      <a class="back-link" href="./index.html">返回分割查看器</a>
+    </header>
+    <div class="layout">
+      <section class="viewer" aria-label="三维视图与时间轴">
+        <div id="view">
+          <p id="view-status" role="status">正在加载几何基线…</p>
+        </div>
+        <div class="timeline">
+          <div class="timeline-heading">
+            <span id="frame-readout" aria-live="polite"></span>
+            <span id="frame-total"></span>
+          </div>
+          <div class="track">
+            <input id="timeline" type="range" min="0" max="0" value="0" aria-label="演示帧" disabled>
+          </div>
+          <div class="timeline-footer">
+            <button type="button" id="export" disabled>导出 PNG</button>
+          </div>
+        </div>
+      </section>
+      <aside class="inspector" aria-label="视图设置与细胞信息">
+        <section class="panel">
+          <h2>当前选中</h2>
+          <p id="selection-name">点击网格选中细胞</p>
+          <dl id="cell-fields" hidden>
+            <dt>谱系组</dt><dd id="cell-group"></dd>
+            <dt>母细胞</dt><dd id="cell-mother"></dd>
+            <dt>演示内首末帧</dt><dd id="cell-span"></dd>
+          </dl>
+        </section>
+        <section class="panel controls">
+          <h2>图层</h2>
+          <label for="clip" class="clip-title"><span>沿 DV 剖切</span><output id="clip-value">关闭</output></label>
+          <input id="clip" type="range" min="-40" max="40" step="0.25" value="40" disabled>
+          <p class="layer-note">细胞核穿透叠加，位置大小不表示区域体积。</p>
+        </section>
+      </aside>
+    </div>
+    <footer>不能据网格缝隙判断接触。切面显示网格的截面。</footer>
+  </main>
+</body>
+</html>
