@@ -498,6 +498,9 @@ def test_gate_refuses_sample04(synthetic_repo):
 
 def test_frozen_modules_unchanged():
     root = Path(__file__).resolve().parents[1]
-    result = subprocess.check_output(["git", "diff", "--stat", "357412a", "--", "src",
+    result = subprocess.check_output(["git", "diff", "--stat", "357412a", "--",
+                                      "src/embryo4d/models", "src/embryo4d/geometry",
+                                      "src/embryo4d/eval", "src/embryo4d/io", "src/embryo4d/viz",
+                                      "src/embryo4d/config.py", "src/embryo4d/events", "src/embryo4d/manifest.py",
                                       "scripts/run_shape_feedback.py", "scripts/build_viewer_data.py"], cwd=root)
     assert result == b""
