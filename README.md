@@ -6,9 +6,14 @@ An in-progress project for generating whole, lineage-resolved 4D *C. elegans* em
 
 - M0: data registration, body-axis coordinates, event/trajectory tables, and quality control complete.
 - M1: stereotypy audit, baselines, and embryo-level evaluation suite complete.
-- M2 Level 1: division and neighbour-aware migration operators are implemented; evaluation is in progress.
+- M2 Level 1: division and neighbour-aware migration operators implemented and evaluated on a pre-registered internal gate; this stage is closed.
+- Nuclear-position follow-ups: pre-registered one-shot tests of neighbour-correlated lookup baselines on external tracking datasets, and of pairwise nuclear mechanics.
+- Level 2 (cell shapes): power-diagram reconstruction, foreground screen and shape-feedback dynamics evaluated on CShaper segmentations.
+- Data harmonization: a common-format export of the open embryos from all sources (field dictionary, QC index), with no cross-source rescaling.
+- Visualization: a browser viewer for a real embryo over a draggable timeline, and a geometry-baseline demo (`viewer/`).
+- In progress: the CMap within-set confirmation (pre-unsealing checks done; wild-type coordinates still sealed) and the paper.
 
-Model numbers and M2 results are preliminary.
+Results are unpublished; registered verdicts and their limits will be reported in the paper.
 
 ## Repository layout
 
@@ -16,6 +21,7 @@ Model numbers and M2 results are preliminary.
 - `scripts/`: analysis and experiment runners.
 - `tests/`: unit and integration tests.
 - `configs/`: experiment configuration templates.
+- `viewer/`: static browser viewer (three.js) and demo pages; display data is generated locally and not tracked.
 
 The source imaging data and generated run outputs are not included in this repository. See the project documentation and local data workspace for dataset-specific instructions.
 
