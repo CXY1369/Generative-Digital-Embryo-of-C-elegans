@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>R1 单胚原型 · CShaper</title>
+  <script type="importmap">
+    {"imports":{"three":"/vendor/three-0.170.0/build/three.module.js"}}
+  </script>
+  <script type="module" src="/mainline.js"></script>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; color: #edf5f9; background: #111820; }
+    body { margin: 0; }
+    main { max-width: 1600px; margin: auto; padding: clamp(14px, 3vw, 34px); }
+    h1 { margin: 0 0 8px; font-size: clamp(1.4rem, 4vw, 2.4rem); }
+    h2 { margin: 0; font-size: 1rem; }
+    header { position: sticky; top: 0; z-index: 1; padding: 10px 0; background: #111820; }
+    #notice { margin: 0; padding: 10px 14px; background: #362d20; border-left: 3px solid #ecc281; }
+    #panels { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    article { background: #192733; border: 1px solid #334553; border-radius: 12px; overflow: hidden; }
+    article h2, article p { padding: 12px 12px 0; }
+    article p { margin: 0; min-height: 2.8em; color: #bcd0db; font-size: .85rem; }
+    .view { width: 100%; height: clamp(220px, 28vw, 440px); }
+    .view canvas { display: block; width: 100%; height: 100%; }
+    .controls { margin: 16px 0; display: grid; grid-template-columns: auto minmax(30px, 1fr) auto;
+      gap: 12px; align-items: center; }
+    #status { min-height: 1.5em; color: #c0d1db; }
+    #frame { accent-color: #75b8ec; width: 100%; }
+    button { background: #8bcaff; color: #111820; font: inherit; font-weight: 600; border: 0;
+      border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+    button:disabled { opacity: .6; cursor: default; }
+    @media (max-width: 730px) {
+      #panels { grid-template-columns: 1fr; }
+      .controls output { grid-column: 1 / -1; }
+      .view { height: min(45vh, 330px); }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>R1 单胚原型 <span id="sample"></span></h1>
+      <p id="notice">R1 原型·开发数据·非验证结果；细胞形状由核位置做幂图划分得到，不是弹性细胞</p>
+    </header>
+    <section class="controls" aria-label="共同时间轴">
+      <button id="play" type="button" disabled>播放</button>
+      <input id="frame" type="range" min="0" max="0" value="0" aria-label="观察帧" disabled>
+      <output id="readout" for="frame">等待数据</output>
+    </section>
+    <div id="panels">
+      <article id="force_on"><h2>预测 · 开力</h2><p></p><div class="view"></div></article>
+      <article id="force_off"><h2>预测 · 关力</h2><p></p><div class="view"></div></article>
+      <article id="observed"><h2>观测 · 膜分割</h2><p></p><div class="view"></div></article>
+    </div>
+    <p id="status" role="status">正在加载</p>
+  </main>
+</body>
+</html>
