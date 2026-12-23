@@ -1,0 +1,16 @@
+.back-link { color: var(--accent); font-size: .9rem; white-space: nowrap; }
+#frame-total { font-size: .82rem; color: var(--muted); padding: 0; }
+#export { color: var(--accent); }
+#cell-fields { grid-template-columns: minmax(0, auto) 1fr; }
+.status-in-canvas {
+  width: 1px;
+  height: 1px;
+  padding: 0 !important;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (max-width: 480px) {
+  #view { min-height: 410px; }
+}

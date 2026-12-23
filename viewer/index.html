@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Sample04 · 胚胎分割查看器</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
+  <script type="importmap">
+    {"imports":{"three":"./vendor/three-0.170.0/build/three.module.js"}}
+  </script>
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <main class="workspace">
+    <header class="masthead">
+      <div>
+        <p class="dataset">CShaper <span>／</span> Sample04</p>
+        <h1>胚胎分割查看器</h1>
+      </div>
+      <div class="modes" role="group" aria-label="显示模式">
+        <button type="button" id="science" aria-pressed="true">科学模式</button>
+        <button type="button" id="presentation" aria-pressed="false">展示模式</button>
+      </div>
+    </header>
+
+    <div class="layout">
+      <section class="viewer" aria-label="三维视图与时间轴">
+        <div id="view">
+          <div class="axes" aria-label="场景坐标轴">
+            <span id="axis-ap">+AP</span><span id="axis-dv">+DV</span><span id="axis-lr">−LR</span>
+          </div>
+          <div class="scale" id="scale"><span>10 µm</span><div id="scale-bar"></div></div>
+          <output id="tooltip" hidden></output>
+          <p id="view-status" role="status">正在加载 Sample04…</p>
+        </div>
+        <div class="timeline">
+          <div class="timeline-heading">
+            <span id="frame-readout" aria-live="polite">等待首帧</span>
+            <span id="target" role="status"></span>
+          </div>
+          <div class="track">
+            <div id="division-ticks" aria-hidden="true"></div>
+            <input id="timeline" type="range" min="1" max="150" value="1" aria-label="帧" disabled>
+          </div>
+          <div class="timeline-footer">
+            <button type="button" id="play" disabled>播放</button>
+            <label for="rate">速度</label>
+            <select id="rate">
+              <option value="1">0.5×</option><option value="2" selected>1×</option><option value="4">2×</option>
+            </select>
+            <span id="frame-total"></span>
+            <span class="tick-key"><i></i> 分裂发生帧</span>
+          </div>
+        </div>
+      </section>
+
+      <aside class="inspector" aria-label="视图设置与细胞信息">
+        <section class="panel">
+          <h2>当前选中</h2>
+          <p id="selection-name">点击网格选中细胞</p>
+          <p id="selection-state" aria-live="polite"></p>
+          <dl id="cell-fields" hidden>
+            <dt>谱系组</dt><dd id="cell-group"></dd>
+            <dt>母细胞</dt><dd id="cell-mother"></dd>
+            <dt>出生帧</dt><dd id="cell-birth"></dd>
+            <dt>结束帧</dt><dd id="cell-end"></dd>
+          </dl>
+          <p id="division-time"></p>
+        </section>
+        <section class="panel controls">
+          <h2>图层</h2>
+          <label class="switch"><input id="nuclei" type="checkbox">细胞核（穿透叠加，不表示前后）</label>
+          <label class="switch"><input id="translucent" type="checkbox">半透明表面</label>
+          <label class="switch"><input id="ab8" type="checkbox" checked>AB 细分着色</label>
+          <label for="clip" class="clip-title"><span>沿 DV 剖切</span><output id="clip-value">关闭</output></label>
+          <input id="clip" type="range" min="-40" max="40" step="0.25" value="40">
+          <p class="layer-note" id="clip-note" hidden>半透明时不显示切面</p>
+          <p class="layer-note" id="shadow-status" role="status">柔和阴影：科学模式关闭</p>
+        </section>
+        <section class="panel legend">
+          <h2>谱系着色</h2>
+          <ul id="lineage-legend"></ul>
+          <p class="layer-note" id="legend-note">色相和深浅只区分谱系分支（a 支较深、p 支较浅），不表示信号或状态。细胞身份以侧栏文字为准。</p>
+        </section>
+      </aside>
+    </div>
+    <footer>真实分割 · Sample04 · CShaper（Cao 等 2020）。表面经降采样，每个细胞单独提取；细胞之间的缝隙或穿插可能来自显示上的近似，不能据此判断空腔或是否接触。细胞之间的暗线来自光影和显示网格，不能据此判断膜、间隙或接触。展示模式的光影和材质是显示效果；切面是显示网格的截面，不是组织切片。</footer>
+  </main>
+</body>
+</html>
